@@ -109,6 +109,12 @@ public final class DadaJpegSaver {
             BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, bo);
             int rawMax = Math.max(bo.outWidth, bo.outHeight);
             boolean front = (rawMax == 3264);
+            if (front) {
+                // Xiaomi 15 Front Camera 1 has SENSOR_ORIENTATION=270 (vs Rear 90):
+                // compensate 180° vertical inversion while preserving horizontal selfie mirroring
+                orientation = ((orientation % 360) + 540) % 360;
+            }
+            boolean nightMode = readNightModeActive();
             float z = readLastZoomRatio();
 
             String focalFrac;
@@ -149,14 +155,14 @@ public final class DadaJpegSaver {
 
             boolean isTeleOptical = (!front && z >= 2.50f && rawMax < 8000);
             boolean applyStyle = ("0".equals(dualStyle) || "1".equals(dualStyle) || "2".equals(dualStyle));
-            if (applyStyle || watermarkOn || isTeleOptical) {
+            if (applyStyle || watermarkOn || isTeleOptical || front || nightMode) {
                 BitmapFactory.Options decOpts = new BitmapFactory.Options();
                 decOpts.inMutable = true;
                 decOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
                 Bitmap decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, decOpts);
                 if (decoded != null) {
                     Bitmap work = decoded;
-                    if ((watermarkOn || isTeleOptical) && orientation != 0) {
+                    if ((watermarkOn || isTeleOptical || front) && orientation != 0) {
                         Matrix m = new Matrix();
                         m.postRotate(orientation);
                         Bitmap rotated = Bitmap.createBitmap(
@@ -183,7 +189,11 @@ public final class DadaJpegSaver {
                     }
 
                     // In-place 64-row strip Hasselblad style + crisp dehaze/clarity (<5 MB peak extra RAM even at 50MP!)
-                    applyHasselbladStyleInPlace(work, dualStyle);
+                    if (nightMode) {
+                        applyNightEnhanceInPlace(work);
+                    } else {
+                        applyHasselbladStyleInPlace(work, dualStyle);
+                    }
 
                     if (watermarkOn) {
                         if (Math.max(work.getWidth(), work.getHeight()) >= 6000) {
@@ -265,6 +275,7 @@ public final class DadaJpegSaver {
             sLastSavedUri = uri;
             sLastSavedMime = "image/jpeg";
             Log.i(TAG, "save: committed " + total + "B uri=" + uri + " style=" + dualStyle
+                    + " night=" + nightMode + " front=" + front + " exifOrient=" + finalExifOrient
                     + " wm=" + watermarkOn + " wmTemplate=" + wmStyleApplied
                     + " iso=" + iso + " exp=" + formatShutter(exposureNs));
 
@@ -855,6 +866,107 @@ public final class DadaJpegSaver {
             Log.w(TAG, "applyTeleParallaxCrop failed: " + t);
             return src;
         }
+    }
+
+    private static boolean readNightModeActive() {
+        try {
+            Class<?> c = Class.forName("com.oplus.ocs.camera.common.util.DadaCameraEnhancer");
+            return c.getField("sIsNightMode").getBoolean(null);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * Memory-safe in-place low-light Night pipeline (3-row rolling edge-preserving shadow denoise
+     * + smooth shadow-lifting LUT with highlight roll-off protection + subtle warm-neutral clarity).
+     * Peak extra RAM < 2 MB; produces genuine measurable shadow brightness lift & cleaner darks.
+     */
+    private static void applyNightEnhanceInPlace(Bitmap bmp) {
+        final int w = bmp.getWidth();
+        final int h = bmp.getHeight();
+        if (w <= 2 || h <= 2) return;
+
+        // 1. Build 256-entry shadow-lifting Night LUT (lifts shadows/mid-shadows cleanly, protects highlights)
+        final int[] lut = new int[256];
+        for (int i = 0; i < 256; i++) {
+            double u = i / 255.0;
+            // Smooth shadow lift: +20..35 luma in shadows while keeping 0 anchored and 255 unclipped
+            double lift = 0.62 * Math.pow(u, 0.68) + 0.38 * u;
+            // Gentle mid-tone S-curve to preserve depth and prevent flatness
+            double s = lift * lift * (3.0 - 2.0 * lift);
+            double y = 0.88 * lift + 0.12 * s;
+            int v = (int) Math.round(y * 255.0);
+            lut[i] = v < 0 ? 0 : (v > 255 ? 255 : v);
+        }
+
+        // 2. Rolling 3-row edge-preserving dark-region denoise + shadow lift + mild saturation balance
+        int[] prev = new int[w];
+        int[] curr = new int[w];
+        int[] next = new int[w];
+        int[] out = new int[w];
+
+        bmp.getPixels(prev, 0, w, 0, 0, w, 1);
+        bmp.getPixels(curr, 0, w, 0, 0, w, 1);
+
+        for (int y = 0; y < h; y++) {
+            if (y + 1 < h) {
+                bmp.getPixels(next, 0, w, 0, y + 1, w, 1);
+            } else {
+                System.arraycopy(curr, 0, next, 0, w);
+            }
+
+            for (int x = 0; x < w; x++) {
+                int c = curr[x];
+                int r = (c >> 16) & 0xff;
+                int g = (c >> 8) & 0xff;
+                int b = c & 0xff;
+                int luma = (54 * r + 183 * g + 19 * b) >> 8;
+
+                // Edge-preserving bilateral-like 5-tap denoise ONLY in dark/shadow pixels (luma < 96)
+                if (luma < 96 && x > 0 && x + 1 < w) {
+                    int n0 = prev[x], n1 = next[x], n2 = curr[x - 1], n3 = curr[x + 1];
+                    int sr = r * 2, sg = g * 2, sb = b * 2, wt = 2;
+                    int[] nb = new int[]{n0, n1, n2, n3};
+                    for (int k = 0; k < 4; k++) {
+                        int nc = nb[k];
+                        int nr = (nc >> 16) & 0xff;
+                        int ng = (nc >> 8) & 0xff;
+                        int nbv = nc & 0xff;
+                        int diff = Math.abs(nr - r) + Math.abs(ng - g) + Math.abs(nbv - b);
+                        if (diff < 48) {
+                            sr += nr; sg += ng; sb += nbv; wt++;
+                        }
+                    }
+                    r = sr / wt;
+                    g = sg / wt;
+                    b = sb / wt;
+                }
+
+                // Shadow lift LUT
+                int lr = lut[r];
+                int lg = lut[g];
+                int lb = lut[b];
+
+                // Mild saturation retention (1.12x) so lifted shadows don't look washed out
+                int nl = (54 * lr + 183 * lg + 19 * lb) >> 8;
+                lr = nl + (((lr - nl) * 112) / 100);
+                lg = nl + (((lg - nl) * 112) / 100);
+                lb = nl + (((lb - nl) * 110) / 100);
+                if (lr < 0) lr = 0; else if (lr > 255) lr = 255;
+                if (lg < 0) lg = 0; else if (lg > 255) lg = 255;
+                if (lb < 0) lb = 0; else if (lb > 255) lb = 255;
+
+                out[x] = 0xff000000 | (lr << 16) | (lg << 8) | lb;
+            }
+            bmp.setPixels(out, 0, w, 0, y, w, 1);
+
+            int[] tmp = prev;
+            prev = curr;
+            curr = next;
+            next = tmp;
+        }
+        Log.i(TAG, "applyNightEnhanceInPlace: enhanced " + w + "x" + h + " low-light shadow lift + denoise");
     }
 
     private static int toExifOrientation(int degrees) {

@@ -1,0 +1,201 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<packages>
+	<default-grant-permissions package="com.coloros.weather.service">
+		<permission name="android.permission.ACCESS_FINE_LOCATION"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.statistics.rom">
+		<permission name="android.permission.ACCESS_COARSE_LOCATION"/>
+		<permission name="android.permission.ACCESS_FINE_LOCATION"/>
+		<permission name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.heytap.quicksearchbox">
+		<permission name="android.permission.READ_CONTACTS"/>
+		<permission name="android.permission.READ_SMS"/>
+		<permission name="android.permission.READ_CALENDAR"/>
+		<permission name="android.permission.READ_EXTERNAL_STORAGE"/>
+		<permission name="android.permission.WRITE_EXTERNAL_STORAGE"/>
+		<permission name="android.permission.READ_MEDIA_IMAGES"/>
+		<permission name="android.permission.READ_MEDIA_AUDIO"/>
+		<permission name="android.permission.READ_MEDIA_VIDEO"/>
+		<permission name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"/>
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.engineercamera">
+		<permission name="android.permission.CAMERA"/>
+		<permission name="android.permission.RECORD_AUDIO"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.cast">
+		<permission name="android.permission.ACCESS_COARSE_LOCATION"/>
+		<permission name="android.permission.READ_EXTERNAL_STORAGE"/>
+		<permission name="android.permission.READ_MEDIA_IMAGES"/>
+		<permission name="android.permission.READ_MEDIA_AUDIO"/>
+		<permission name="android.permission.READ_MEDIA_VIDEO"/>
+		<permission name="android.permission.RECORD_AUDIO"/>
+		<permission name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+		<permission name="android.permission.NEARBY_WIFI_DEVICES"/>
+		<permission name="android.permission.ACCESS_LOCAL_NETWORK"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.ipemanager">
+		<permission name="android.permission.BLUETOOTH_SCAN"/>
+		<permission name="android.permission.BLUETOOTH_CONNECT"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.yuemeng.speechsuite">
+		<permission name="android.permission.READ_EXTERNAL_STORAGE"/>
+		<permission name="android.permission.WRITE_EXTERNAL_STORAGE"/>
+		<permission name="android.permission.RECORD_AUDIO"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.coloros.operationManual">
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.vdc">
+		<permission name="android.permission.ACCESS_FINE_LOCATION"/>
+		<permission name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+		<permission name="android.permission.ACCESS_COARSE_LOCATION"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.heytap.cloud" sha256-cert-digest="03c89daffa92c8084821603398f748fd2ff7d02964894684c1200010e12203c7">
+		<permission name="com.android.permission.GET_INSTALLED_APPS"/>
+		<permission name="android.permission.PACKAGE_USAGE_STATS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.games" sha256-cert-digest="B0A9BBFC05EEE5E7D0A2C97C030586E15BB3301152078F54473BB82DF6D8C818">
+		<permission name="android.permission.BLUETOOTH_CONNECT"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.xifan.drama" sha256-cert-digest="D82F6B0A272295AEF23AC4BBD339346E54C3EC0F8BD975B9A5C8C7323D977B68">
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.heytap.htms">
+		<permission name="android.permission.ACCESS_FINE_LOCATION"/>
+		<permission name="android.permission.ACCESS_COARSE_LOCATION"/>
+		<permission name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+		<permission name="android.permission.BLUETOOTH_CONNECT"/>
+		<permission name="android.permission.READ_PHONE_STATE"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.metis">
+		<permission name="com.android.permission.GET_INSTALLED_APPS"/>
+		<permission name="android.permission.ACTIVITY_RECOGNITION"/>
+		<permission name="android.permission.ACCESS_COARSE_LOCATION"/>
+		<permission name="android.permission.ACCESS_FINE_LOCATION"/>
+		<permission name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+		<permission name="android.permission.RECEIVE_SMS"/>
+		<permission name="android.permission.READ_CALL_LOG"/>
+		<permission name="android.permission.READ_PHONE_STATE"/>
+		<permission name="android.permission.READ_CALENDAR"/>
+		<permission name="android.permission.BLUETOOTH_CONNECT"/>
+		<permission name="android.permission.BLUETOOTH_SCAN"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.coloros.assistantscreen">
+		<permission name="android.permission.READ_MEDIA_IMAGES"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.riderMode" sha256-cert-digest="64AAFAF1D5BC9155A9E417A849E4F8EDA1D0D1341667C28ED7C443C76F820B9A">
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+		<permission name="android.permission.ACCESS_COARSE_LOCATION"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.dmp">
+		<permission name="android.permission.READ_CALENDAR"/>
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.finshell.wallet" sha256-cert-digest="7F68E808C85FC6F97F63197AAD345A904242145EF4499310F90F8D0653E855BE">
+		<permission name="com.android.permission.GET_INSTALLED_APPS"/>
+		<permission name="android.permission.RECEIVE_SMS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.coloros.digitalwellbeing">
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.aiunit">
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.account">
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.coloros.accessibilityassistant">
+		<permission name="android.permission.RECORD_AUDIO"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.heytap.speechassist">
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.os.callservice">
+		<permission name="android.permission.READ_PHONE_STATE"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.pantanal.ums">
+		<permission name="android.permission.RECEIVE_SMS"/>
+		<permission name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+		<permission name="android.permission.READ_SMS"/>
+		<permission name="android.permission.READ_CALENDAR"/>
+		<permission name="android.permission.ACCESS_COARSE_LOCATION"/>
+		<permission name="android.permission.ACCESS_FINE_LOCATION"/>
+		<permission name="android.permission.WRITE_EXTERNAL_STORAGE"/>
+		<permission name="android.permission.READ_EXTERNAL_STORAGE"/>
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.nearme.instant.platform">
+		<permission name="android.permission.BLUETOOTH_SCAN"/>
+		<permission name="android.permission.BLUETOOTH_CONNECT"/>
+		<permission name="android.permission.NEARBY_WIFI_DEVICES"/>
+		<permission name="android.permission.ACCESS_FINE_LOCATION"/>
+		<permission name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.coloros.childrenspace">
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.coloros.scenemode">
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.melody" sha256-cert-digest="C9305EE38A28E5EE0E469B7F66164AF4DC680D6141B8F56A090E6DE25578B651">
+		<permission name="android.permission.BLUETOOTH_CONNECT"/>
+		<permission name="android.permission.BLUETOOTH_SCAN"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.coloros.backuprestore" sha256-cert-digest="159E6F37C336F2F41272542DBC1DC85721DD567ED4AC68AC13F2E43003CE0DCE">
+		<permission name="android.permission.NEARBY_WIFI_DEVICES"/>
+		<permission name="android.permission.BLUETOOTH_CONNECT"/>
+		<permission name="android.permission.BLUETOOTH_ADVERTISE"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.coloros.bootreg">
+		<permission name="android.permission.READ_PHONE_STATE"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.devicehub">
+		<permission name="android.permission.BLUETOOTH_SCAN"/>
+		<permission name="android.permission.BLUETOOTH_CONNECT"/>
+		<permission name="android.permission.BLUETOOTH_ADVERTISE"/>
+		<permission name="android.permission.NEARBY_WIFI_DEVICES"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.ocar">
+		<permission name="android.permission.BLUETOOTH_CONNECT"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.ebadge" sha256-cert-digest="C9305EE38A28E5EE0E469B7F66164AF4DC680D6141B8F56A090E6DE25578B651">
+		<permission name="android.permission.BLUETOOTH_CONNECT"/>
+		<permission name="android.permission.BLUETOOTH_SCAN"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.heytap.accessory">
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+		<permission name="android.permission.ACCESS_FINE_LOCATION"/>
+		<permission name="android.permission.ACCESS_LOCAL_NETWORK"/>
+		<permission name="android.permission.NEARBY_WIFI_DEVICES"/>
+		<permission name="android.permission.BLUETOOTH_CONNECT"/>
+		<permission name="android.permission.BLUETOOTH_ADVERTISE"/>
+		<permission name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+		<permission name="android.permission.BLUETOOTH_SCAN"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.framework.network.drs">
+		<permission name="android.permission.ACCESS_COARSE_LOCATION"/>
+		<permission name="android.permission.ACCESS_FINE_LOCATION"/>
+		<permission name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+	</default-grant-permissions>
+	<default-grant-permissions package="com.oplus.camera">
+		<permission name="android.permission.CAMERA"/>
+		<permission name="android.permission.RECORD_AUDIO"/>
+		<permission name="android.permission.ACCESS_COARSE_LOCATION"/>
+		<permission name="android.permission.ACCESS_FINE_LOCATION"/>
+		<permission name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+		<permission name="android.permission.READ_MEDIA_IMAGES"/>
+		<permission name="android.permission.READ_MEDIA_VIDEO"/>
+		<permission name="android.permission.READ_MEDIA_AUDIO"/>
+		<permission name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"/>
+		<permission name="android.permission.READ_EXTERNAL_STORAGE"/>
+		<permission name="android.permission.WRITE_EXTERNAL_STORAGE"/>
+		<permission name="android.permission.BLUETOOTH_CONNECT"/>
+		<permission name="android.permission.BLUETOOTH_SCAN"/>
+		<permission name="android.permission.BLUETOOTH_ADVERTISE"/>
+		<permission name="android.permission.POST_NOTIFICATIONS"/>
+		<permission name="android.permission.ACCESS_LOCAL_NETWORK"/>
+	</default-grant-permissions>
+</packages>
+<!-- Timestamp 2026-09-01T15:52:14 #1786461 -->

@@ -136,6 +136,30 @@ def patch_sdk():
     print("  [OK] Hooked DadaCameraEnhancer.interceptJpeg50MP into ConsumerImpl.lambda$pictureProcess$39()")
 
     # 1e. Hook HighPixelMode.getSurfaceSize & needAddToTarget for clean 2-stream 8192x6144 JPEG 50MP capture
+    #     AND NightMode.getSurfaceSize -> markNightModeActive() + NightMode.createRequestTag() -> super (fixes 3x mPreviewResult.get().intValue() NPE!)
+    nm_sdk = sdk_dir / "smali/com/oplus/ocs/camera/producer/mode/NightMode.smali"
+    nmtxt = nm_sdk.read_text(encoding="utf-8")
+    old_nm = """.method public getSurfaceSize(Lcom/oplus/ocs/camera/common/parameter/SdkCameraDeviceConfig;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/util/List;
+    .registers 33"""
+    new_nm = old_nm + """
+
+    invoke-static {}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->markNightModeActive()V"""
+    assert old_nm in nmtxt, "NightMode.getSurfaceSize anchor not found!"
+    nmtxt = nmtxt.replace(old_nm, new_nm, 1)
+    old_crt = """.method public createRequestTag(Ljava/lang/String;Ljava/lang/Object;Landroid/os/Handler;Ljava/lang/String;Lcom/oplus/ocs/camera/metadata/parameter/PreviewParameter$Builder;Lcom/oplus/ocs/camera/ProducerConsumerInterfaceContract$ConsumerInterface;)Lcom/oplus/ocs/camera/common/util/CameraRequestTag;
+    .registers 8
+
+    .line 506
+    invoke-super/range {p0 .. p6}, Lcom/oplus/ocs/camera/producer/mode/PhotoMode;->createRequestTag(Ljava/lang/String;Ljava/lang/Object;Landroid/os/Handler;Ljava/lang/String;Lcom/oplus/ocs/camera/metadata/parameter/PreviewParameter$Builder;Lcom/oplus/ocs/camera/ProducerConsumerInterfaceContract$ConsumerInterface;)Lcom/oplus/ocs/camera/common/util/CameraRequestTag;
+
+    move-result-object p2"""
+    new_crt = old_crt + """
+
+    return-object p2"""
+    assert old_crt in nmtxt, "NightMode.createRequestTag anchor not found!"
+    nm_sdk.write_text(nmtxt.replace(old_crt, new_crt, 1), encoding="utf-8")
+    print("  [OK] Hooked NightMode.getSurfaceSize(markNightModeActive) & NightMode.createRequestTag(NPE-free super return)")
+
     hp = sdk_dir / "smali/com/oplus/ocs/camera/producer/mode/HighPixelMode.smali"
     hptxt = hp.read_text(encoding="utf-8")
     old_hp_sz = """    .line 113
@@ -234,8 +258,97 @@ def patch_sdk():
     :cond_dada_cam2"""
     assert old_swap in c2txt, "Camera2Impl 0x801d swap anchor not found!"
     c2txt = c2txt.replace(old_swap, new_swap, 1)
+
+    # 3b. Hook DadaCameraEnhancer.sanitizeSessionOpMode into Camera2Impl.createNewSession BEFORE mbQcomHighFrameRate & SessionConfiguration!
+    old_sess = """    :cond_1cc
+    invoke-virtual/range {p1 .. p1}, Lcom/oplus/ocs/camera/producer/device/CameraSessionEntity;->getOperationMode()I
+
+    move-result v3
+
+    const/4 v4, 0x0
+
+    if-ne v10, v3, :cond_1d5
+
+    move v3, v10
+
+    goto :goto_1d6
+
+    :cond_1d5
+    move v3, v4
+
+    :goto_1d6
+    iput-boolean v3, v0, Lcom/oplus/ocs/camera/producer/device/Camera2Impl;->mbQcomHighFrameRate:Z
+
+    .line 3240
+    new-instance v3, Landroid/hardware/camera2/params/SessionConfiguration;
+
+    invoke-virtual/range {p1 .. p1}, Lcom/oplus/ocs/camera/producer/device/CameraSessionEntity;->getOperationMode()I
+
+    move-result v7"""
+    new_sess = """    :cond_1cc
+    invoke-virtual/range {p1 .. p1}, Lcom/oplus/ocs/camera/producer/device/CameraSessionEntity;->getOperationMode()I
+
+    move-result v7
+
+    iget-object v9, v0, Lcom/oplus/ocs/camera/producer/device/Camera2Impl;->mOutputConfigurationMap:Ljava/util/LinkedHashMap;
+
+    move-object/from16 v11, p1
+
+    invoke-static {v11, v7, v9}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->sanitizeSessionOpMode(Ljava/lang/Object;ILjava/util/Map;)I
+
+    move-result v7
+
+    const/4 v4, 0x0
+
+    if-ne v10, v7, :cond_1d5
+
+    move v3, v10
+
+    goto :goto_1d6
+
+    :cond_1d5
+    move v3, v4
+
+    :goto_1d6
+    iput-boolean v3, v0, Lcom/oplus/ocs/camera/producer/device/Camera2Impl;->mbQcomHighFrameRate:Z
+
+    .line 3240
+    new-instance v3, Landroid/hardware/camera2/params/SessionConfiguration;"""
+    assert old_sess in c2txt, "Camera2Impl :cond_1cc SessionConfiguration opMode anchor not found!"
+    c2txt = c2txt.replace(old_sess, new_sess, 1)
+
+    # 3c. Hook DadaCameraEnhancer.mapFrontZoomRatio into Camera2Impl.setZoomRatio for Front 0.8x (1.0x hw) <-> 1x (1.25x hw)
+    old_fzoom = """    const-string v2, "front"
+
+    invoke-virtual {v1, v2}, Ljava/lang/String;->startsWith(Ljava/lang/String;)Z
+
+    move-result v1
+
+    if-eqz v1, :cond_19
+
+    const/high16 v0, 0x3f800000    # 1.0f
+
+    goto :goto_2b"""
+    new_fzoom = """    const-string v2, "front"
+
+    invoke-virtual {v1, v2}, Ljava/lang/String;->startsWith(Ljava/lang/String;)Z
+
+    move-result v1
+
+    if-eqz v1, :cond_19
+
+    invoke-static {p2}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->mapFrontZoomRatio(F)F
+
+    move-result p2
+
+    const/high16 v0, 0x3f800000    # 1.0f
+
+    goto :goto_2b"""
+    assert old_fzoom in c2txt, "Camera2Impl setZoomRatio front branch anchor not found!"
+    c2txt = c2txt.replace(old_fzoom, new_fzoom, 1)
+
     cam2.write_text(c2txt, encoding="utf-8")
-    print("  [OK] Extended Camera2Impl Camera 0<->2 swap to 0x801d (8K) + 0x9004 (50MP SuperHD)")
+    print("  [OK] Patched Camera2Impl (50MP swap + Night/4K-SlowMo sanitizeSessionOpMode + Front 0.8x/1x mapFrontZoomRatio)")
 
     # 4. Null-guard CameraAlgoSwitchConfigUtil$PreviewConfig.<init>(p1) to prevent NPE on modes without APS PreviewConfig
     pcfg = sdk_dir / "smali/com/oplus/ocs/camera/appinterface/adapter/CameraAlgoSwitchConfigUtil$PreviewConfig.smali"
@@ -264,11 +377,11 @@ def patch_sdk():
 
 
 def patch_opluscamera_apk():
-    print("=== [2/4] Patching OplusCamera.apk (classes, classes3, classes7) ===")
+    print("=== [2/4] Patching OplusCamera.apk (classes, classes2, classes3, classes7) ===")
     apk_dir = WORK / "build_apk"
     if apk_dir.exists():
         shutil.rmtree(apk_dir)
-    for dex in ("classes", "classes3", "classes7"):
+    for dex in ("classes", "classes2", "classes3", "classes7"):
         shutil.copytree(WORK / f"live_smali/{dex}", apk_dir / dex)
 
     # 1. Compile DadaCameraConfig into classes
@@ -853,14 +966,150 @@ def patch_opluscamera_apk():
     bm.write_text(bmtxt, encoding="utf-8")
     print("  [OK] Hooked DadaPreviewStyle Hardware ISP TONEMAP_CURVE into BaseMode (startup + live toggle) + GL y0.h/y0.s & dd/e.G2")
 
-    # 4. Replace DadaJpegSaver in classes7 with v6 (1:1 styles + EXIF telemetry + native MasterWatermarkCreator + instant gallery)
+    # 4. Replace DadaJpegSaver in classes7 with v18 (Night low-light enhance + Front 180° fix + Watermark + Telemetry)
     for old_f in (apk_dir / "classes7/com/oplus/camera/util").glob("DadaJpegSaver*.smali"):
         old_f.unlink()
     compile_java_to_smali(WORK / "src/DadaJpegSaver.java", apk_dir / "classes7", "jpegsaver")
-    print("  [OK] Compiled upgraded DadaJpegSaver v2 into classes7")
+    print("  [OK] Compiled upgraded DadaJpegSaver v18 into classes7")
 
-    # 5. Reassemble classes.dex, classes3.dex, classes7.dex and repack OplusCamera.apk
-    for dex in ("classes", "classes3", "classes7"):
+    # 4b. Clamp CaptureProcessor.l() Night burstCapture picture count (CameraRequestTag.A == 0 -> 1)
+    cpf = apk_dir / "classes7/com/oplus/camera/module/processor/captureprocessor/CaptureProcessor.smali"
+    cptxt = cpf.read_text(encoding="utf-8")
+    ws_ln_cp = r"(?:\s*\.line \d+\s*|\s*)*"
+    pat_cp = re.compile(
+        r'(move-object/from16 v3, v17' + ws_ln_cp
+        + r'invoke-direct \{v2, v3\}, Ljava/lang/StringBuilder;-><init>\(Ljava/lang/String;\)V' + ws_ln_cp
+        + r'iget v3, v11, Lcom/oplus/camera/device/CameraRequestTag;->A:I)',
+        re.S,
+    )
+    repl_cp = (
+        r'\1\n\n'
+        r'    if-gtz v3, :cond_dada_pc_ok\n\n'
+        r'    const/4 v3, 0x1\n\n'
+        r'    iput v3, v11, Lcom/oplus/camera/device/CameraRequestTag;->A:I\n\n'
+        r'    :cond_dada_pc_ok'
+    )
+    cptxt, n_cp = pat_cp.subn(repl_cp, cptxt, count=1)
+    assert n_cp == 1, "CaptureProcessor.l() CameraRequestTag.A anchor not found!"
+    cpf.write_text(cptxt, encoding="utf-8")
+    print("  [OK] Clamped CaptureProcessor.l() CameraRequestTag.A <= 0 -> 1 (fixes Night burstCapture count=0)")
+
+    # 4c. Slow Motion 6-mode unlock (720p/1080p/4K @ 120fps/240fps) + real 4x/8x PTS stretch
+    # (a) Bypass protobuf conflict table for pref_slow_video_size_key <-> pref_slow_video_rear_fps_v2_key in classes2/hb/j.smali
+    hbj = apk_dir / "classes2/hb/j.smali"
+    hbjtxt = hbj.read_text(encoding="utf-8")
+    old_hbj = ".method public final c(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z\n    .registers 7\n"
+    new_hbj = """.method public final c(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z
+    .registers 7
+
+    invoke-static {p3, p4}, Lcom/oplus/camera/configure/DadaCameraConfig;->isSlowMoConflictBypass(Ljava/lang/String;Ljava/lang/String;)Z
+
+    move-result v0
+
+    if-eqz v0, :cond_dada_hbj_orig
+
+    const/4 v0, 0x0
+
+    return v0
+
+    :cond_dada_hbj_orig
+"""
+    assert old_hbj in hbjtxt, "hb/j.smali c() anchor not found!"
+    hbjtxt = hbjtxt.replace(old_hbj, new_hbj, 1)
+    old_hbj_b = ".method public final b(Lpa/i;Ljava/lang/String;Ljava/lang/Object;Lhb/h;)Ljava/util/HashMap;\n    .registers 10\n"
+    new_hbj_b = """.method public final b(Lpa/i;Ljava/lang/String;Ljava/lang/Object;Lhb/h;)Ljava/util/HashMap;
+    .registers 10
+
+    invoke-static {p2}, Lcom/oplus/camera/configure/DadaCameraConfig;->isSlowMoKey(Ljava/lang/String;)Z
+
+    move-result v0
+
+    if-eqz v0, :cond_dada_hbjb_orig
+
+    new-instance v0, Ljava/util/HashMap;
+
+    invoke-direct {v0}, Ljava/util/HashMap;-><init>()V
+
+    return-object v0
+
+    :cond_dada_hbjb_orig
+"""
+    assert old_hbj_b in hbjtxt, "hb/j.smali b() anchor not found!"
+    hbjtxt = hbjtxt.replace(old_hbj_b, new_hbj_b, 1)
+    hbj.write_text(hbjtxt, encoding="utf-8")
+
+    # (b) qm/m.smali: expose [120,240] rear FPS list across 720p/1080p/4K and resolve exact captureRate in dk()
+    qmm = apk_dir / "classes7/qm/m.smali"
+    qmmtxt = qmm.read_text(encoding="utf-8")
+    ws_ln = r"(?:\s*\.line \d+\s*|\s*)*"
+    pat_ql = re.compile(
+        r'(sget-object v3, Lcom/oplus/camera/ig\$c;->s4:Lcom/oplus/camera/ig\$b;.*?invoke-virtual \{p0, v5, v3, v4\}, Lcom/oplus/camera/module/BaseMode;->o9\(Ljava/lang/String;Lcom/oplus/camera/ig\$b;Ljava/lang/Object;\)Ljava/lang/Object;' + ws_ln + r'move-result-object v3' + ws_ln + r'check-cast v3, Ljava/lang/String;)',
+        re.S,
+    )
+    qmmtxt, n_ql = pat_ql.subn(r'\1\n\n    const-string v3, "120,240"', qmmtxt, count=1)
+    assert n_ql == 1, "qm/m.smali ql() s4 fps list anchor not found!"
+
+    pat_w0 = re.compile(
+        r'(sget-object v3, Lcom/oplus/camera/ig\$c;->s4:Lcom/oplus/camera/ig\$b;.*?invoke-virtual \{p0, v4, v3, v1\}, Lcom/oplus/camera/module/BaseMode;->o9\(Ljava/lang/String;Lcom/oplus/camera/ig\$b;Ljava/lang/Object;\)Ljava/lang/Object;' + ws_ln + r'move-result-object v1' + ws_ln + r'check-cast v1, Ljava/lang/String;)',
+        re.S,
+    )
+    qmmtxt, n_w0 = pat_w0.subn(r'\1\n\n    const-string v1, "120,240"', qmmtxt, count=1)
+    assert n_w0 == 1, "qm/m.smali w0() s4 fps list anchor not found!"
+
+    pat_dk = re.compile(
+        r'(\.method public final dk\(\)Ljava/lang/Double;.*?invoke-virtual \{p0, v2, v0, v1\}, Lcom/oplus/camera/module/BaseMode;->o9\(Ljava/lang/String;Lcom/oplus/camera/ig\$b;Ljava/lang/Object;\)Ljava/lang/Object;' + ws_ln + r'move-result-object p0' + ws_ln + r'check-cast p0, Ljava/lang/String;)',
+        re.S,
+    )
+    qmmtxt, n_dk = pat_dk.subn(
+        r'\1\n\n    invoke-static {p0}, Lcom/oplus/camera/configure/DadaCameraConfig;->resolveSlowMoCaptureRate(Ljava/lang/String;)Ljava/lang/Double;\n\n    move-result-object p0\n\n    return-object p0',
+        qmmtxt,
+        count=1,
+    )
+    assert n_dk == 1, "qm/m.smali dk() anchor not found!"
+    qmm.write_text(qmmtxt, encoding="utf-8")
+
+    # (c) pm/l0.smali: clamp MediaCodec frame-rate & operating-rate <= 60 for 4K slow-mo (preserving o1=4x/8x!)
+    pml0 = apk_dir / "classes7/pm/l0.smali"
+    pml0txt = pml0.read_text(encoding="utf-8")
+    pat_l0 = re.compile(
+        r'(iget-wide v4, v1, Lpm/k\$f;->j:D\s*(?:\.line \d+\s*)*double-to-int v2, v4\s*(?:\.line \d+\s*)*const-string v4, "frame-rate"\s*(?:\.line \d+\s*)*invoke-virtual \{v0, v4, v2\}, Landroid/media/MediaFormat;->setInteger\(Ljava/lang/String;I\)V\s*(?:\.line \d+\s*)*iget-wide v4, v1, Lpm/k\$f;->j:D\s*(?:\.line \d+\s*)*double-to-int v2, v4\s*(?:\.line \d+\s*)*const-string v4, "operating-rate"\s*(?:\.line \d+\s*)*invoke-virtual \{v0, v4, v2\}, Landroid/media/MediaFormat;->setInteger\(Ljava/lang/String;I\)V)',
+        re.S,
+    )
+    repl_l0 = """iget-wide v4, v1, Lpm/k$f;->j:D
+
+    double-to-int v2, v4
+
+    iget v4, v1, Lpm/k$f;->i:I
+
+    invoke-static {v4, v2}, Lcom/oplus/camera/configure/DadaCameraConfig;->clampSlowMoEncoderFps(II)I
+
+    move-result v2
+
+    const-string v4, "frame-rate"
+
+    invoke-virtual {v0, v4, v2}, Landroid/media/MediaFormat;->setInteger(Ljava/lang/String;I)V
+
+    const-string v4, "operating-rate"
+
+    invoke-virtual {v0, v4, v2}, Landroid/media/MediaFormat;->setInteger(Ljava/lang/String;I)V"""
+    pml0txt, n_l0 = pat_l0.subn(repl_l0, pml0txt, count=1)
+    assert n_l0 == 1, "pm/l0.smali frame-rate/operating-rate anchor not found!"
+    pml0.write_text(pml0txt, encoding="utf-8")
+
+    # (d) pm/k$b.smali: raise slow-mo PTS stretch dt threshold to 100ms (0x186a0 us) so 4K60->4K120/240 and HFR jitter always stretch 4x/8x!
+    pkb = apk_dir / "classes7/pm/k$b.smali"
+    pkbtxt = pkb.read_text(encoding="utf-8")
+    pat_kb = re.compile(
+        r'const-wide v3, 0x412e848000000000L[^\n]*\n(?:\s*\.line \d+\n|\s*\n)*    iget-wide v5, v2, Lpm/k\$f;->j:D\n(?:\s*\.line \d+\n|\s*\n)*    div-double/2addr v3, v5\n(?:\s*\.line \d+\n|\s*\n)*    double-to-long v2, v3',
+        re.S,
+    )
+    pkbtxt, n_kb = pat_kb.subn("const-wide/32 v2, 0x186a0", pkbtxt, count=1)
+    assert n_kb == 1, "pm/k$b.smali PTS threshold anchor not found!"
+    pkb.write_text(pkbtxt, encoding="utf-8")
+    print("  [OK] Patched Slow Motion 6-mode matrix (hb/j + qm/m + pm/l0 + pm/k$b exact 4x/8x PTS stretch)")
+
+    # 5. Reassemble classes.dex, classes2.dex, classes3.dex, classes7.dex and repack OplusCamera.apk
+    for dex in ("classes", "classes2", "classes3", "classes7"):
         run([SMALI, "a", "--api", "35", apk_dir / dex, "-o", apk_dir / f"{dex}.dex"])
 
     repack = apk_dir / "OplusCamera_repack.apk"
@@ -868,7 +1117,7 @@ def patch_opluscamera_apk():
     # Strip old signature files before zipalign+apksigner, preserving all non-sig META-INF/*
     with zipfile.ZipFile(WORK / "live/OplusCamera.apk", "r") as zin, \
          zipfile.ZipFile(repack, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        replace_dex = {f"{d}.dex": (apk_dir / f"{d}.dex").read_bytes() for d in ("classes", "classes3", "classes7")}
+        replace_dex = {f"{d}.dex": (apk_dir / f"{d}.dex").read_bytes() for d in ("classes", "classes2", "classes3", "classes7")}
         for info in zin.infolist():
             fn = info.filename
             if fn.startswith("META-INF/") and (fn.endswith(".SF") or fn.endswith(".RSA") or fn.endswith(".DSA") or fn.endswith(".EC") or fn == "META-INF/MANIFEST.MF"):
@@ -928,12 +1177,37 @@ def patch_configs():
         "microscope_capture_mode",
         "telephoto_capture_mode",
         "xpan_mode",
+        "night_mode",
+        "panorama_mode",
+        "id_photo_mode",
+        "long_exposure_mode",
+        "macro_mode",
+        "movie_mode",
+        "multi_camera_mode",
+        "sticker_mode",
+        "under_water_mode",
     ):
         if safe_zero in mom:
             mom[safe_zero] = "0"
 
     assert fom["video_mode"]["fps"]["video_60fps"] == "0"
     assert mom["high_pixel_mode"] == "0"
+    assert mom["night_mode"] == "0"
+    assert mom["panorama_mode"] == "0"
+
+    # Ensure Night mode usecases configure a standard hardware JPEG capture surface ("capture")
+    # instead of OPPO-only RAW-only surfaces (which Xiaomi CamX drops -> zero capture targets!).
+    ui = cfg.get("usecase_info", {})
+    if "none_sat_night_case" in ui:
+        ui["none_sat_night_case"] = [
+            {"preview": "var_camera"},
+            {"capture": "var_camera"},
+        ]
+    if "front_night_case" in ui:
+        ui["front_night_case"] = [
+            {"preview": "front_main"},
+            {"capture": "front_main"},
+        ]
 
     out_cuc = OUT / "camera_unit_config"
     out_cuc.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")

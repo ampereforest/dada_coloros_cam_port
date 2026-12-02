@@ -2,6 +2,8 @@ package com.oplus.ocs.camera.common.util;
 
 import android.content.Context;
 import android.graphics.ImageFormat;
+import android.graphics.Rect;
+import android.graphics.YuvImage;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.TonemapCurve;
 import android.media.ExifInterface;
@@ -13,10 +15,13 @@ import android.util.Range;
 import android.util.Size;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -39,12 +44,140 @@ public final class DadaCameraEnhancer {
     private static final int HI_RES_MIN_WIDTH = 8000;
 
     private static volatile boolean sActive50MP = false;
+    public static volatile boolean sIsNightMode = false;
+    private static volatile boolean sActive4kSlowMo = false;
+    private static volatile int sTargetSlowMoFps = 0;
     private static volatile TonemapCurve sCrispVideoCurve = null;
     private static volatile TonemapCurve sCrisp60fpsCurve = null;
+    private static volatile TonemapCurve sNightCurve = null;
     private static volatile boolean sLogged60fps = false;
     private static final ExecutorService sSaveExec = Executors.newSingleThreadExecutor();
 
     private DadaCameraEnhancer() {}
+
+    public static TonemapCurve getNightCurve() {
+        TonemapCurve c = sNightCurve;
+        if (c != null) return c;
+        final int n = 33;
+        float[] r = new float[n * 2];
+        float[] g = new float[n * 2];
+        float[] b = new float[n * 2];
+        for (int i = 0; i < n; i++) {
+            double x = (double) i / (double) (n - 1);
+            double srgb = (x <= 0.0031308) ? (12.92 * x) : (1.055 * Math.pow(x, 1.0 / 2.4) - 0.055);
+            // Smooth low-light shadow lift with protected highlight roll-off
+            double lifted = 0.58 * Math.pow(Math.max(0.0, srgb), 0.72) + 0.42 * srgb;
+            float y = (float) Math.max(0.0, Math.min(1.0, lifted));
+            r[i * 2] = (float) x;
+            g[i * 2] = (float) x;
+            b[i * 2] = (float) x;
+            r[i * 2 + 1] = y;
+            g[i * 2 + 1] = y;
+            b[i * 2 + 1] = y;
+        }
+        c = new TonemapCurve(r, g, b);
+        sNightCurve = c;
+        return c;
+    }
+
+    /**
+     * Hooked into Camera2Impl.createNewSession():
+     * 1. Tracks active Night mode cleanly from CameraSessionEntity.getApsTag().mModeName.
+     * 2. Downgrades SESSION_HIGH_SPEED (1) -> SESSION_REGULAR (0) when 4K (3840x2160) is configured
+     *    in Slow Motion so Xiaomi 15 CamX opens hardware-locked 4K60 without aborting.
+     */
+    public static int sanitizeSessionOpMode(Object sessionEntity, int opMode, Map<?, ?> outputMap) {
+        String modeName = "";
+        try {
+            if (sessionEntity != null) {
+                Object apsTag = sessionEntity.getClass().getMethod("getApsTag").invoke(sessionEntity);
+                if (apsTag != null) {
+                    Field f = apsTag.getClass().getField("mModeName");
+                    Object mv = f.get(apsTag);
+                    if (mv != null) modeName = String.valueOf(mv);
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        sIsNightMode = "night_mode".equals(modeName);
+
+        boolean has4kSurface = false;
+        boolean has8000Surface = false;
+        if (outputMap != null) {
+            try {
+                for (Object key : outputMap.keySet()) {
+                    if (key == null) continue;
+                    Object szObj = key.getClass().getMethod("getSize").invoke(key);
+                    if (szObj instanceof Size) {
+                        Size sz = (Size) szObj;
+                        int mx = Math.max(sz.getWidth(), sz.getHeight());
+                        if (mx >= HI_RES_MIN_WIDTH) {
+                            has8000Surface = true;
+                        }
+                        if (mx >= 3840 && mx < HI_RES_MIN_WIDTH) {
+                            has4kSurface = true;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        // Prevent stale 50MP MAX_RES flag from leaking when switching from HASS HI-RES -> NIGHT/PHOTO
+        if (!has8000Surface) {
+            sActive50MP = false;
+        }
+
+        // Resolve Slow Motion target FPS (video_120fps -> 120, video_240fps -> 240)
+        int slowFps = 0;
+        boolean isSlowMode = "slow_video_mode".equals(modeName) || modeName.contains("slow") || opMode == 1;
+        if (isSlowMode && sessionEntity != null) {
+            try {
+                Object cfg = sessionEntity.getClass().getMethod("getConfig").invoke(sessionEntity);
+                if (cfg != null) {
+                    Object param = cfg.getClass().getMethod("getConfigureParameter").invoke(cfg);
+                    if (param != null) {
+                        Class<?> uck = Class.forName("com.oplus.ocs.camera.metadata.UConfigureKeys");
+                        Object fpsKey = uck.getField("VIDEO_FPS").get(null);
+                        Class<?> rkCls = Class.forName("com.oplus.ocs.camera.metadata.RequestKey");
+                        Object fpsVal = param.getClass().getMethod("get", rkCls).invoke(param, fpsKey);
+                        String fs = fpsVal != null ? String.valueOf(fpsVal) : "";
+                        if ("video_240fps".equals(fs) || "240".equals(fs)) slowFps = 240;
+                        else if ("video_120fps".equals(fs) || "120".equals(fs)) slowFps = 120;
+                    }
+                }
+            } catch (Throwable ignored) {}
+            if (slowFps == 0 && ("slow_video_mode".equals(modeName) || modeName.contains("slow"))) {
+                slowFps = 120;
+            }
+        }
+
+        if (isSlowMode && slowFps >= 120) {
+            sActive4kSlowMo = true;
+            sTargetSlowMoFps = 60;
+            Log.i(TAG, "sanitizeSessionOpMode: Slow-Mo (" + modeName + " req=" + slowFps
+                    + ", 4k=" + has4kSurface + ") -> SESSION_REGULAR(0) + locked 60fps readout (4x/8x PTS stretch)");
+            return 0;
+        } else {
+            sActive4kSlowMo = false;
+            sTargetSlowMoFps = 0;
+        }
+        Log.i(TAG, "sanitizeSessionOpMode: mode=" + modeName + " opMode=" + opMode
+                + " night=" + sIsNightMode + " hi50=" + sActive50MP + " slowFps=" + sTargetSlowMoFps);
+        return opMode;
+    }
+
+    /**
+     * Hooked into Camera2Impl.setZoomRatio() for front camera:
+     * Maps UI 0.8x -> hwZoom 1.0f (full uncropped 3264x2448 wide selfie FOV)
+     * and UI 1.0x -> hwZoom 1.25f (cropped portrait selfie FOV).
+     */
+    public static float mapFrontZoomRatio(float uiZoom) {
+        if (uiZoom <= 0.0f) return 1.0f;
+        float hw = uiZoom / 0.8f;
+        if (hw < 1.0f) hw = 1.0f;
+        if (hw > 10.0f) hw = 10.0f;
+        return hw;
+    }
 
     public static TonemapCurve getCrispCurve() {
         TonemapCurve c = sCrispVideoCurve;
@@ -245,11 +378,29 @@ public final class DadaCameraEnhancer {
             Integer intentObj = builder.get(CaptureRequest.CONTROL_CAPTURE_INTENT);
             int intent = (intentObj != null) ? intentObj.intValue() : -1;
 
-            // 1. Universal zero-haze hardware ISP TonemapCurve (detects >=60fps video cleanly)
+            // 1. Universal zero-haze hardware ISP TonemapCurve (detects >=60fps video & Slow-Mo HFR cleanly)
             Range<Integer> fpsRange = builder.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE);
+            int targetSlowFps = sTargetSlowMoFps;
+            if (targetSlowFps >= 60) {
+                fpsRange = new Range<Integer>(Integer.valueOf(targetSlowFps), Integer.valueOf(targetSlowFps));
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
+            } else if (sActive4kSlowMo && fpsRange != null && fpsRange.getUpper() != null && fpsRange.getUpper().intValue() >= 120) {
+                fpsRange = new Range<Integer>(Integer.valueOf(60), Integer.valueOf(60));
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
+            }
             boolean is60fps = (fpsRange != null && fpsRange.getUpper() != null && fpsRange.getUpper().intValue() >= 60);
             Integer tm = builder.get(CaptureRequest.TONEMAP_MODE);
-            if (is60fps) {
+            if (sIsNightMode) {
+                // Genuine low-light Night pipeline: +2 AE EV lift (when user hasn't manually biased EV), HQ NR/Edge, shadow-lifting curve
+                Integer aeComp = builder.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
+                if (aeComp == null || aeComp.intValue() == 0) {
+                    builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(2));
+                }
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+                builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
+                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
+                builder.set(CaptureRequest.TONEMAP_CURVE, getNightCurve());
+            } else if (is60fps) {
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
                 builder.set(CaptureRequest.TONEMAP_CURVE, getCrisp60fpsCurve());
                 if (!sLogged60fps) {
@@ -278,41 +429,118 @@ public final class DadaCameraEnhancer {
         }
     }
 
+    public static void markNightModeActive() {
+        sIsNightMode = true;
+    }
+
+    private static byte[] yuv420ToJpeg(Image image) {
+        final int w = image.getWidth();
+        final int h = image.getHeight();
+        Image.Plane[] planes = image.getPlanes();
+        if (planes == null || planes.length < 3) return null;
+        byte[] nv21 = new byte[w * h * 3 / 2];
+
+        ByteBuffer yBuf = planes[0].getBuffer();
+        int yRowStride = planes[0].getRowStride();
+        int yPixStride = planes[0].getPixelStride();
+        int pos = 0;
+        if (yPixStride == 1 && yRowStride == w) {
+            yBuf.position(0);
+            yBuf.get(nv21, 0, w * h);
+            pos = w * h;
+        } else {
+            byte[] row = new byte[yRowStride];
+            for (int r = 0; r < h; r++) {
+                yBuf.position(r * yRowStride);
+                int len = Math.min(yRowStride, yBuf.remaining());
+                yBuf.get(row, 0, len);
+                for (int c = 0; c < w; c++) {
+                    nv21[pos++] = row[c * yPixStride];
+                }
+            }
+        }
+
+        ByteBuffer uBuf = planes[1].getBuffer();
+        ByteBuffer vBuf = planes[2].getBuffer();
+        int uRowStride = planes[1].getRowStride();
+        int vRowStride = planes[2].getRowStride();
+        int uPixStride = planes[1].getPixelStride();
+        int vPixStride = planes[2].getPixelStride();
+        int cw = w / 2;
+        int ch = h / 2;
+        byte[] uRow = new byte[uRowStride];
+        byte[] vRow = new byte[vRowStride];
+        for (int r = 0; r < ch; r++) {
+            uBuf.position(r * uRowStride);
+            int uLen = Math.min(uRowStride, uBuf.remaining());
+            uBuf.get(uRow, 0, uLen);
+            vBuf.position(r * vRowStride);
+            int vLen = Math.min(vRowStride, vBuf.remaining());
+            vBuf.get(vRow, 0, vLen);
+            for (int c = 0; c < cw; c++) {
+                nv21[pos++] = vRow[c * vPixStride];
+                nv21[pos++] = uRow[c * uPixStride];
+            }
+        }
+
+        YuvImage yuv = new YuvImage(nv21, ImageFormat.NV21, w, h, null);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(w * h / 4);
+        yuv.compressToJpeg(new Rect(0, 0, w, h), 96, baos);
+        return baos.toByteArray();
+    }
+
     /**
      * Hooked into ConsumerImpl.lambda$pictureProcess$39 right after acquireNextImage().
-     * Returns true if a 50MP hardware JPEG was intercepted & queued for DadaJpegSaver (bypassing APS).
+     * Returns true if a 50MP JPEG or Night JPEG/YUV_420_888 still frame was intercepted &
+     * dispatched to DadaJpegSaver (bypassing APS).
      */
     public static boolean interceptJpeg50MP(Image image) {
         if (image == null) return false;
         try {
-            if (image.getFormat() != ImageFormat.JPEG || image.getWidth() < HI_RES_MIN_WIDTH) {
-                return false;
-            }
+            final int fmt = image.getFormat();
             final int w = image.getWidth();
             final int h = image.getHeight();
-            final long ts = image.getTimestamp();
-            Image.Plane[] planes = image.getPlanes();
-            if (planes == null || planes.length == 0) {
-                image.close();
-                return true;
+            final boolean isNight = sIsNightMode;
+            if (isNight) {
+                Log.i(TAG, "interceptJpeg50MP(NIGHT): fmt=" + fmt + " " + w + "x" + h);
             }
-            ByteBuffer buf = planes[0].getBuffer();
-            final byte[] jpegBytes = new byte[buf.remaining()];
-            buf.get(jpegBytes);
-            image.close();
-
+            boolean take50m = (fmt == ImageFormat.JPEG && w >= HI_RES_MIN_WIDTH);
+            boolean takeNight = (isNight && w >= 1920 && (fmt == ImageFormat.JPEG || fmt == ImageFormat.YUV_420_888));
+            if (!take50m && !takeNight) {
+                return false;
+            }
+            final long ts = image.getTimestamp();
+            final byte[] jpegBytes;
             int orientDeg = 0;
-            try {
-                ExifInterface exif = new ExifInterface(new ByteArrayInputStream(jpegBytes));
-                int tag = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
-                if (tag == ExifInterface.ORIENTATION_ROTATE_90) orientDeg = 90;
-                else if (tag == ExifInterface.ORIENTATION_ROTATE_180) orientDeg = 180;
-                else if (tag == ExifInterface.ORIENTATION_ROTATE_270) orientDeg = 270;
-            } catch (Throwable ignored) {}
+            if (fmt == ImageFormat.JPEG) {
+                Image.Plane[] planes = image.getPlanes();
+                if (planes == null || planes.length == 0) {
+                    image.close();
+                    return true;
+                }
+                ByteBuffer buf = planes[0].getBuffer();
+                jpegBytes = new byte[buf.remaining()];
+                buf.get(jpegBytes);
+                image.close();
+                try {
+                    ExifInterface exif = new ExifInterface(new ByteArrayInputStream(jpegBytes));
+                    int tag = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+                    if (tag == ExifInterface.ORIENTATION_ROTATE_90) orientDeg = 90;
+                    else if (tag == ExifInterface.ORIENTATION_ROTATE_180) orientDeg = 180;
+                    else if (tag == ExifInterface.ORIENTATION_ROTATE_270) orientDeg = 270;
+                } catch (Throwable ignored) {}
+            } else {
+                jpegBytes = yuv420ToJpeg(image);
+                image.close();
+                if (jpegBytes == null || jpegBytes.length == 0) {
+                    return true;
+                }
+                orientDeg = 90;
+            }
 
             final int finalOrient = orientDeg;
-            Log.i(TAG, "interceptJpeg50MP: captured " + w + "x" + h + " JPEG (" + jpegBytes.length
-                    + " B, orient=" + finalOrient + "), dispatching to DadaJpegSaver");
+            Log.i(TAG, "interceptJpeg50MP: captured " + w + "x" + h + " fmt=" + fmt + " night=" + isNight
+                    + " (" + jpegBytes.length + " B, orient=" + finalOrient + "), dispatching to DadaJpegSaver");
 
             sSaveExec.execute(() -> {
                 try {

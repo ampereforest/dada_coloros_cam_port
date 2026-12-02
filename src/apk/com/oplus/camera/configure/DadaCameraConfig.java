@@ -96,6 +96,35 @@ public final class DadaCameraConfig {
         W_OVERRIDES.put("com.oplus.feature.face.beauty.custom.menu.support", "true");
         // Use built-in populated ColorOS/Hasselblad Filter carousel instead of online-only portrait_new_style
         W_OVERRIDES.put("com.oplus.feature.portrait.new.style.support", "false");
+
+        // 7. NIGHT Mode: Native Night UI controls (Tripod, Pro Night, Countdown, Multi-Lens)
+        W_OVERRIDES.put("com.oplus.feature.suppernight.support", "true");
+        W_OVERRIDES.put("com.oplus.yuv.night.support", "true");
+        W_OVERRIDES.put("com.oplus.night.tripod.support", "true");
+        W_OVERRIDES.put("com.oplus.night.pro.support", "true");
+        W_OVERRIDES.put("com.oplus.night.mode.shutter.countdown.support", "true");
+        W_OVERRIDES.put("com.oplus.nightmode.support.more.lens.focal", "true");
+        W_OVERRIDES.put("com.oplus.night.mode.max.zoom.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.night.pro.none.sat.tele.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.night.pro.none.sat.wide.support", "true");
+
+        // 8. SLOW MOTION: All 6 Clean Modes (720p/1080p/4K @ 120fps/240fps), zero APS AI interpolation
+        W_OVERRIDES.put("com.oplus.feature.slowvideo.720p.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.slowvideo.1080p.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.slowvideo.4k.support", "true");
+        W_OVERRIDES.put("com.oplus.tunning.4k.hfr.fps", "120");
+        W_OVERRIDES.put("com.oplus.slow.video.720p.default.value", "240");
+        W_OVERRIDES.put("com.oplus.slow.video.1080p.default.value", "240");
+        W_OVERRIDES.put("com.oplus.slow.video.hfr.120fps.videotype", "video_120fps");
+        W_OVERRIDES.put("com.oplus.slow.video.hfr.240fps.videotype", "video_240fps");
+        W_OVERRIDES.put("com.oplus.slow.video.intelligent.high.frame.enable", "false");
+        W_OVERRIDES.put("com.oplus.feature.intelligent.high.frame.support", "false");
+
+        // 9. FRONT SELFIE 0.8x (Full Wide FOV) & 1x Lens/FOV Switch
+        W_OVERRIDES.put("com.oplus.feature.front.camera.auto.zoom.support", "true");
+        W_OVERRIDES.put("com.oplus.camera.front.wide.zoom.min.value", "0.8");
+        W_OVERRIDES.put("com.oplus.feature.front.zoom.force.in.hal", "true");
+        W_OVERRIDES.put("com.oplus.common.video.default.front.zoom.value", "1.0");
     }
 
     private DadaCameraConfig() {}
@@ -146,10 +175,82 @@ public final class DadaCameraConfig {
                 out.add("com.oplus.camera.feature.high_resolution");
                 out.add("com.oplus.camera.feature.zoom");
                 Log.i("DadaCameraConfig", "augmentFeatureSet(" + mode + "): added high_resolution+zoom");
+            } else if ("night_mode".equals(mode)) {
+                out.add("com.oplus.camera.feature.zoom");
+                out.add("com.oplus.camera.feature.night_tripod");
+                out.add("com.oplus.camera.feature.night_pro");
+                out.add("com.oplus.camera.feature.filter");
+                out.add("com.oplus.camera.feature.dual_style_chose");
+                out.add("com.oplus.camera.feature.timer_shutter");
+                out.add("com.oplus.camera.feature.picture_ratio");
+                Log.i("DadaCameraConfig", "augmentFeatureSet(night_mode): added zoom+tripod+pro+filter+style+timer+ratio");
             }
+            // Ensure Front Selfie 0.8x / 1x zoom pills are present on front_main
+            try {
+                Field fCam = protoCfg.getClass().getDeclaredField("mCameraType");
+                fCam.setAccessible(true);
+                Object camObj = fCam.get(protoCfg);
+                if (camObj != null && String.valueOf(camObj).startsWith("front")) {
+                    out.add("com.oplus.camera.feature.zoom");
+                }
+            } catch (Throwable ignored) {}
         } catch (Throwable t) {
             Log.w("DadaCameraConfig", "augmentFeatureSet err: " + t);
         }
+    }
+
+    public static boolean isSlowMoKey(String key) {
+        return key != null && key.contains("slow_video");
+    }
+
+    /**
+     * Hooked into hb/j.c() & hb/j.b(): allows all 6 Slow-Mo combinations (720p/1080p/4K x 120/240fps)
+     * without PMX110 protobuf conflict table downgrading 4K240 -> 1080p or 720p120 -> 240fps.
+     */
+    public static boolean isSlowMoConflictBypass(String keyA, String keyB) {
+        return isSlowMoKey(keyA) && isSlowMoKey(keyB);
+    }
+
+    /**
+     * Hooked into qm/m.dk(): resolves exact Slow-Mo capture rate (120.0 or 240.0) so MediaCodec
+     * and pm/k$b PTS stretcher always apply exact 4x (120fps) or 8x (240fps) slow-motion stretch.
+     */
+    public static Double resolveSlowMoCaptureRate(String orig) {
+        try {
+            Class<?> dmCls = Class.forName("com.oplus.camera.data.DataManager");
+            Object dm = dmCls.getMethod("getInstance").invoke(null);
+            if (dm != null) {
+                Class<?> jda = Class.forName("jd.a");
+                Class<?> dkCls = Class.forName("com.oplus.camera.data.DataKey");
+                // jd.a.f is pref_slow_video_rear_fps_v2_key
+                Object fpsKey = jda.getField("f").get(null);
+                Object val = dmCls.getMethod("b", dkCls, Object.class).invoke(dm, fpsKey, "");
+                if (val != null) {
+                    String s = String.valueOf(val).trim();
+                    if ("120".equals(s) || "240".equals(s)) {
+                        return Double.valueOf(Double.parseDouble(s));
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (orig != null && !orig.isEmpty()) {
+            try {
+                double d = Double.parseDouble(orig);
+                if (d > 0.0) return Double.valueOf(d);
+            } catch (Throwable ignored) {}
+        }
+        return Double.valueOf(240.0);
+    }
+
+    /**
+     * Hooked into pm/l0.smali MediaFormat setup: keeps SM8750 QTI hardware video encoder
+     * synced to locked 60fps SESSION_REGULAR readout across 720p/1080p/4K while preserving o1=4x/8x PTS stretch.
+     */
+    public static int clampSlowMoEncoderFps(int width, int fps) {
+        if (fps > 60) {
+            return 60;
+        }
+        return fps;
     }
 
     /**
