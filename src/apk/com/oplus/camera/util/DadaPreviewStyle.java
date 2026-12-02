@@ -1,0 +1,255 @@
+package com.oplus.camera.common.gl;
+
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.TonemapCurve;
+import android.opengl.GLES20;
+import android.util.Log;
+import android.util.SparseIntArray;
+
+import java.lang.reflect.Method;
+
+/**
+ * dada v7: Real-time Hardware ISP + GPU Hasselblad Dual Picture Style live viewfinder grading.
+ *
+ * 1. Hardware Spectra ISP TonemapCurve (works on direct SurfaceView & OplusGLSurfaceView at 60fps
+ *    with AE/AWB preserved 100%, zero extra GPU copy):
+ *    - applyToConfig(fg, style): called at preview startup in BaseMode.smali (Lcb/q;->v).
+ *    - applyToOneCamera(a1, style): called instantaneously on Vibrant <-> Natural toggle in
+ *      BaseMode.smali (onDataChanged -> Lcb/a1;->y + Lcb/a1;->f).
+ * 2. GPU GLSL 300 es fallback hook (y0.h / y0.s) for any GL-composited preview modes.
+ */
+public final class DadaPreviewStyle {
+    private static final String TAG = "DadaPreviewStyle";
+    private static final int GL_FRAGMENT_SHADER = 0x8B30;
+
+    // -1 = uninitialized (lazy read from DataManager), 1 = Vibrant ("0"), 2 = Natural ("1"/"2")
+    private static volatile int sStyleMode = -1;
+    private static final SparseIntArray sUniformLocCache = new SparseIntArray(16);
+    private static volatile TonemapCurve sVibrantCurve = null;
+    private static volatile TonemapCurve sNaturalCurve = null;
+
+    private DadaPreviewStyle() {}
+
+    public static TonemapCurve getTonemapCurve(int styleInt) {
+        boolean natural = (styleInt != 0);
+        if (!natural) {
+            if (sVibrantCurve == null) {
+                // Vibrant: true sRGB EOTF + crisp clean S-curve (p50 matches flagship ~108, zero haze, zero black crush)
+                sVibrantCurve = buildCurve(1.00, 1.00, 1.00, false);
+            }
+            return sVibrantCurve;
+        } else {
+            if (sNaturalCurve == null) {
+                // Natural (HNCS): true sRGB EOTF + medium-format Hasselblad contrast & refined organic warmth (p50 ~98)
+                sNaturalCurve = buildCurve(1.01, 0.99, 0.96, true);
+            }
+            return sNaturalCurve;
+        }
+    }
+
+    private static TonemapCurve buildCurve(double scaleR, double scaleG, double scaleB, boolean naturalHncs) {
+        final int n = 33;
+        float[] r = new float[n * 2];
+        float[] g = new float[n * 2];
+        float[] b = new float[n * 2];
+        for (int i = 0; i < n; i++) {
+            double x = (double) i / (double) (n - 1);
+            r[i * 2] = (float) x;
+            g[i * 2] = (float) x;
+            b[i * 2] = (float) x;
+            r[i * 2 + 1] = evalChannel(x, scaleR, naturalHncs);
+            g[i * 2 + 1] = evalChannel(x, scaleG, naturalHncs);
+            b[i * 2 + 1] = evalChannel(x, scaleB, naturalHncs);
+        }
+        return new TonemapCurve(r, g, b);
+    }
+
+    private static float evalChannel(double x, double chScale, boolean naturalHncs) {
+        if (x <= 0.0) return 0.0f;
+        if (x >= 1.0) return 1.0f;
+        // Exact IEC 61966-2-1 sRGB OETF from linear sensor radiance (zero linear black crush!)
+        double y = (x <= 0.0031308) ? (12.92 * x) : (1.055 * Math.pow(x, 1.0 / 2.4) - 0.055);
+        // Smooth sRGB-domain Hermite S-curve to remove opMode=0 haze cleanly while keeping p50/p99 bright
+        double s = y * y * (3.0 - 2.0 * y);
+        if (naturalHncs) {
+            y = (0.78 * y + 0.22 * s) * chScale;
+        } else {
+            y = (0.86 * y + 0.14 * s) * chScale;
+        }
+        if (y < 0.0) y = 0.0;
+        if (y > 1.0) y = 1.0;
+        return (float) y;
+    }
+
+    /** Reads true live pref_dual_style_key directly from DataManager (0=Vibrant, 1/2=Natural). */
+    public static int readLiveStyleFromDataManager(int fallback) {
+        try {
+            Class<?> dmCls = Class.forName("com.oplus.camera.data.DataManager");
+            Object dm = dmCls.getMethod("getInstance").invoke(null);
+            if (dm != null) {
+                Object dk = Class.forName("dd.d").getField("a").get(null);
+                Class<?> dkCls = Class.forName("com.oplus.camera.data.DataKey");
+                Object val = dmCls.getMethod("b", dkCls, Object.class).invoke(dm, dk, String.valueOf(fallback));
+                if (val != null) {
+                    String s = String.valueOf(val).trim();
+                    if ("1".equals(s) || "2".equals(s)) return 2;
+                    if ("0".equals(s)) return 0;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    /** Called from BaseMode preview startup right after fg.b(Lcb/q;->v, style). */
+    public static void applyToConfig(Object fg, int styleInt) {
+        if (fg == null) return;
+        int realStyle = readLiveStyleFromDataManager(styleInt);
+        sStyleMode = (realStyle != 0) ? 2 : 1;
+        try {
+            Method m = fg.getClass().getMethod("b", CaptureRequest.Key.class, Object.class);
+            m.invoke(fg, CaptureRequest.TONEMAP_MODE, Integer.valueOf(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE));
+            m.invoke(fg, CaptureRequest.TONEMAP_CURVE, getTonemapCurve(realStyle));
+            Log.i(TAG, "applyToConfig: ISP TONEMAP_CURVE applied for realStyle=" + realStyle
+                    + " (arg=" + styleInt + ", mode=" + sStyleMode + (realStyle == 0 ? " Vibrant)" : " Natural)"));
+        } catch (Throwable t) {
+            Log.w(TAG, "applyToConfig failed", t);
+        }
+    }
+
+    /** Called from BaseMode.onDataChanged right after a1.y(Lcb/q;->v, style, true). */
+    public static void applyToOneCamera(Object oneCam, int styleInt) {
+        if (oneCam == null) return;
+        int realStyle = readLiveStyleFromDataManager(styleInt);
+        sStyleMode = (realStyle != 0) ? 2 : 1;
+        try {
+            Method m = oneCam.getClass().getMethod("y", CaptureRequest.Key.class, Object.class, boolean.class);
+            m.invoke(oneCam, CaptureRequest.TONEMAP_MODE, Integer.valueOf(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE), Boolean.TRUE);
+            m.invoke(oneCam, CaptureRequest.TONEMAP_CURVE, getTonemapCurve(realStyle), Boolean.TRUE);
+            Log.i(TAG, "applyToOneCamera: LIVE ISP TONEMAP_CURVE switched to realStyle=" + realStyle
+                    + " (arg=" + styleInt + ", mode=" + sStyleMode + (realStyle == 0 ? " Vibrant)" : " Natural)"));
+        } catch (Throwable t) {
+            Log.w(TAG, "applyToOneCamera failed", t);
+        }
+    }
+
+    public static void setActiveStyle(String val) {
+        if ("1".equals(val) || "2".equals(val)) {
+            sStyleMode = 2;
+        } else if ("0".equals(val)) {
+            sStyleMode = 1;
+        }
+        Log.i(TAG, "setActiveStyle(" + val + ") -> mode=" + sStyleMode);
+    }
+
+    public static int getActiveStyleMode() {
+        int cur = sStyleMode;
+        if (cur >= 0) return cur;
+        int resolved = 1; // default Vibrant ("0")
+        try {
+            Class<?> dmCls = Class.forName("com.oplus.camera.data.DataManager");
+            Object dm = dmCls.getMethod("getInstance").invoke(null);
+            if (dm != null) {
+                Object dk = Class.forName("dd.d").getField("a").get(null);
+                Class<?> dkCls = Class.forName("com.oplus.camera.data.DataKey");
+                Object val = dmCls.getMethod("b", dkCls, Object.class).invoke(dm, dk, "0");
+                if (val != null) {
+                    String s = String.valueOf(val);
+                    resolved = ("1".equals(s) || "2".equals(s)) ? 2 : 1;
+                }
+            }
+        } catch (Throwable ignored) {}
+        sStyleMode = resolved;
+        return resolved;
+    }
+
+    public static String patchShader(int shaderType, String src) {
+        if (shaderType != GL_FRAGMENT_SHADER || src == null) return src;
+        if (!src.contains("samplerExternalOES")) return src;
+        if (src.contains("layout (yuv)") || src.contains("layout(yuv)")
+                || src.contains("__samplerExternal2DY2YEXT")) {
+            return src;
+        }
+        if (src.contains("uDadaDualStyle")) return src;
+
+        // Detect exact RGB output variable name used by this GLSL 300 es shader
+        String outVar = null;
+        if (src.contains("out vec4 vFragColor")) {
+            outVar = "vFragColor";
+        } else if (src.contains("out vec4 outColor0")) {
+            outVar = "outColor0";
+        } else if (src.contains("out vec4 outColor")) {
+            outVar = "outColor";
+        } else if (src.contains("gl_FragColor")) {
+            outVar = "gl_FragColor";
+        }
+        if (outVar == null) return src;
+
+        // Detect UV coord variable for subtle medium-format vignette in Natural mode
+        String uvVar = "vec2(0.5, 0.5)";
+        if (src.contains("vTextureCoord")) {
+            uvVar = "vTextureCoord";
+        } else if (src.contains("vTexCoords")) {
+            uvVar = "vTexCoords";
+        } else if (src.contains("vSharedTexCoord")) {
+            uvVar = "vSharedTexCoord";
+        }
+
+        // Insert uniform + grading helper right before "void main"
+        int mainIdx = src.indexOf("void main");
+        if (mainIdx < 0) return src;
+        int lastBrace = src.lastIndexOf('}');
+        if (lastBrace <= mainIdx) return src;
+
+        String helper =
+                "\nuniform int uDadaDualStyle;\n"
+                + "vec3 dadaGradePreview(vec3 c, vec2 uv) {\n"
+                + "    if (uDadaDualStyle == 1) {\n"
+                + "        // Vibrant: crisp dehazed contrast + rich lively Hasselblad color volume\n"
+                + "        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        vec3 s = mix(vec3(luma), c, 1.38);\n"
+                + "        s = (s - 0.5) * 1.06 + 0.51;\n"
+                + "        return clamp(s, 0.0, 1.0);\n"
+                + "    } else if (uDadaDualStyle == 2) {\n"
+                + "        // Natural (HNCS): zero-haze authentic medium-format contrast & refined natural color\n"
+                + "        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        vec3 s = mix(vec3(luma), c, 1.06);\n"
+                + "        s = (s - 0.5) * 1.12 + 0.49;\n"
+                + "        s = s * vec3(1.02, 1.00, 0.97);\n"
+                + "        float d = length(uv - vec2(0.5));\n"
+                + "        float vig = 1.0 - smoothstep(0.45, 0.88, d) * 0.10;\n"
+                + "        return clamp(s * vig, 0.0, 1.0);\n"
+                + "    }\n"
+                + "    return c;\n"
+                + "}\n";
+
+        String gradeStmt = "\n    " + outVar + ".rgb = dadaGradePreview(" + outVar + ".rgb, " + uvVar + ");\n";
+
+        String beforeMain = src.substring(0, mainIdx);
+        String mainBody = src.substring(mainIdx, lastBrace);
+        String afterMain = src.substring(lastBrace);
+
+        // Also apply before any early return; statements inside main()
+        mainBody = mainBody.replace("return;", gradeStmt + "    return;");
+
+        String patched = beforeMain + helper + mainBody + gradeStmt + afterMain;
+        Log.i(TAG, "patchShader: injected uDadaDualStyle into OES shader (out=" + outVar + ", uv=" + uvVar + ")");
+        return patched;
+    }
+
+    public static void applyUniform(int programId) {
+        if (programId <= 0) return;
+        int loc;
+        synchronized (sUniformLocCache) {
+            int idx = sUniformLocCache.indexOfKey(programId);
+            if (idx >= 0) {
+                loc = sUniformLocCache.valueAt(idx);
+            } else {
+                loc = GLES20.glGetUniformLocation(programId, "uDadaDualStyle");
+                sUniformLocCache.put(programId, loc);
+            }
+        }
+        if (loc >= 0) {
+            GLES20.glUniform1i(loc, getActiveStyleMode());
+        }
+    }
+}

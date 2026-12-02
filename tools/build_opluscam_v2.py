@@ -313,7 +313,189 @@ def patch_opluscamera_apk():
     idg.write_text(idgtxt, encoding="utf-8")
     print("  [OK] Unlocked front 720p60 in ke/g.smali & id/g.smali (all 6 front video modes enabled)")
 
-    # 4. Replace DadaJpegSaver in classes7 with v2 (styles + EXIF telemetry + Hasselblad watermark + instant gallery)
+    # 3b. Compile DadaPreviewStyle into classes/ and hook live OES viewfinder grading (y0.h, y0.s, dd/e.G2)
+    compile_java_to_smali(WORK / "src/DadaPreviewStyle.java", apk_dir / "classes", "previewstyle")
+
+    y0 = apk_dir / "classes/com/oplus/camera/common/gl/y0.smali"
+    y0txt = y0.read_text(encoding="utf-8")
+    old_y0h = """    invoke-static {p1}, Lcom/oplus/camera/common/gl/y0;->i(I)Ljava/lang/String;
+
+    .line 2
+    .line 3
+    .line 4
+    move-result-object p1
+
+    .line 5
+    invoke-static {p0}, Landroid/opengl/GLES20;->glCreateShader(I)I"""
+    new_y0h = """    invoke-static {p1}, Lcom/oplus/camera/common/gl/y0;->i(I)Ljava/lang/String;
+
+    .line 2
+    .line 3
+    .line 4
+    move-result-object p1
+
+    invoke-static {p0, p1}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->patchShader(ILjava/lang/String;)Ljava/lang/String;
+
+    move-result-object p1
+
+    .line 5
+    invoke-static {p0}, Landroid/opengl/GLES20;->glCreateShader(I)I"""
+    assert old_y0h in y0txt, "y0.smali h() anchor not found!"
+    y0txt = y0txt.replace(old_y0h, new_y0h, 1)
+
+    old_y0s = """.method public final s()V
+    .registers 1
+
+    .line 1
+    iget p0, p0, Lcom/oplus/camera/common/gl/y0;->a:I
+
+    .line 2
+    .line 3
+    invoke-static {p0}, Landroid/opengl/GLES20;->glUseProgram(I)V
+
+    .line 4
+    .line 5
+    .line 6
+    return-void"""
+    new_y0s = """.method public final s()V
+    .registers 1
+
+    .line 1
+    iget p0, p0, Lcom/oplus/camera/common/gl/y0;->a:I
+
+    .line 2
+    .line 3
+    invoke-static {p0}, Landroid/opengl/GLES20;->glUseProgram(I)V
+
+    invoke-static {p0}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->applyUniform(I)V
+
+    .line 4
+    .line 5
+    .line 6
+    return-void"""
+    assert old_y0s in y0txt, "y0.smali s() anchor not found!"
+    y0txt = y0txt.replace(old_y0s, new_y0s, 1)
+    y0.write_text(y0txt, encoding="utf-8")
+
+    dde = apk_dir / "classes3/dd/e.smali"
+    ddetxt = dde.read_text(encoding="utf-8")
+    old_dde = """    sget-object p1, Ldd/d;->a:Lcom/oplus/camera/data/DataKey;
+
+    .line 65
+    .line 66
+    invoke-virtual {p0, p1, p2}, Lcom/oplus/camera/data/DataManager;->g(Lcom/oplus/camera/data/DataKey;Ljava/lang/Object;)V"""
+    new_dde = """    sget-object p1, Ldd/d;->a:Lcom/oplus/camera/data/DataKey;
+
+    .line 65
+    .line 66
+    invoke-virtual {p0, p1, p2}, Lcom/oplus/camera/data/DataManager;->g(Lcom/oplus/camera/data/DataKey;Ljava/lang/Object;)V
+
+    invoke-static {p2}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->setActiveStyle(Ljava/lang/String;)V"""
+    assert old_dde in ddetxt, "dd/e.smali G2() anchor not found!"
+    ddetxt = ddetxt.replace(old_dde, new_dde, 1)
+    dde.write_text(ddetxt, encoding="utf-8")
+
+    # 3c. Hook BaseMode.smali (classes7) startup & live dual-style toggle to push Hardware ISP TONEMAP_CURVE
+    bm = apk_dir / "classes7/com/oplus/camera/module/BaseMode.smali"
+    bmtxt = bm.read_text(encoding="utf-8")
+    old_bm_start = """    sget-object v4, Lcb/q;->v:Landroid/hardware/camera2/CaptureRequest$Key;
+
+    .line 628
+    .line 629
+    invoke-virtual {p0}, Lcom/oplus/camera/module/BaseMode;->i9()I
+
+    .line 630
+    .line 631
+    .line 632
+    move-result v7
+
+    .line 633
+    invoke-static {v7}, Ljava/lang/Integer;->valueOf(I)Ljava/lang/Integer;
+
+    .line 634
+    .line 635
+    .line 636
+    move-result-object v7
+
+    .line 637
+    invoke-interface {p1, v4, v7}, Lcom/oplus/camera/fg;->b(Landroid/hardware/camera2/CaptureRequest$Key;Ljava/lang/Object;)V"""
+    new_bm_start = """    sget-object v4, Lcb/q;->v:Landroid/hardware/camera2/CaptureRequest$Key;
+
+    .line 628
+    .line 629
+    invoke-virtual {p0}, Lcom/oplus/camera/module/BaseMode;->i9()I
+
+    .line 630
+    .line 631
+    .line 632
+    move-result v7
+
+    .line 633
+    invoke-static {v7}, Ljava/lang/Integer;->valueOf(I)Ljava/lang/Integer;
+
+    .line 634
+    .line 635
+    .line 636
+    move-result-object v4
+
+    .line 637
+    sget-object v8, Lcb/q;->v:Landroid/hardware/camera2/CaptureRequest$Key;
+
+    invoke-interface {p1, v8, v4}, Lcom/oplus/camera/fg;->b(Landroid/hardware/camera2/CaptureRequest$Key;Ljava/lang/Object;)V
+
+    invoke-static {p1, v7}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->applyToConfig(Ljava/lang/Object;I)V"""
+    assert old_bm_start in bmtxt, "BaseMode.smali startup dual_style anchor not found!"
+    # Keep v4/v7 untouched without touching v8 (avoid register pressure): call applyToConfig using i9() again cleanly
+    new_bm_start_safe = old_bm_start + """
+
+    invoke-virtual {p0}, Lcom/oplus/camera/module/BaseMode;->i9()I
+
+    move-result v4
+
+    invoke-static {p1, v4}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->applyToConfig(Ljava/lang/Object;I)V"""
+    bmtxt = bmtxt.replace(old_bm_start, new_bm_start_safe, 1)
+
+    old_bm_live = """    iget-object v0, p0, Lcom/oplus/camera/module/BaseMode;->W0:Lcb/a1;
+
+    .line 643
+    .line 644
+    sget-object v6, Lcb/q;->v:Landroid/hardware/camera2/CaptureRequest$Key;
+
+    .line 645
+    .line 646
+    invoke-virtual {p0}, Lcom/oplus/camera/module/BaseMode;->i9()I
+
+    .line 647
+    .line 648
+    .line 649
+    move-result v7
+
+    .line 650
+    invoke-static {v7}, Ljava/lang/Integer;->valueOf(I)Ljava/lang/Integer;
+
+    .line 651
+    .line 652
+    .line 653
+    move-result-object v7
+
+    .line 654
+    const/4 v8, 0x1
+
+    .line 655
+    invoke-virtual {v0, v6, v7, v8}, Lcb/a1;->y(Landroid/hardware/camera2/CaptureRequest$Key;Ljava/lang/Object;Z)V"""
+    new_bm_live = old_bm_live + """
+
+    invoke-virtual {p0}, Lcom/oplus/camera/module/BaseMode;->i9()I
+
+    move-result v6
+
+    invoke-static {v0, v6}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->applyToOneCamera(Ljava/lang/Object;I)V"""
+    assert old_bm_live in bmtxt, "BaseMode.smali live dual_style anchor not found!"
+    bmtxt = bmtxt.replace(old_bm_live, new_bm_live, 1)
+    bm.write_text(bmtxt, encoding="utf-8")
+    print("  [OK] Hooked DadaPreviewStyle Hardware ISP TONEMAP_CURVE into BaseMode (startup + live toggle) + GL y0.h/y0.s & dd/e.G2")
+
+    # 4. Replace DadaJpegSaver in classes7 with v6 (1:1 styles + EXIF telemetry + native MasterWatermarkCreator + instant gallery)
     for old_f in (apk_dir / "classes7/com/oplus/camera/util").glob("DadaJpegSaver*.smali"):
         old_f.unlink()
     compile_java_to_smali(WORK / "src/DadaJpegSaver.java", apk_dir / "classes7", "jpegsaver")
@@ -399,8 +581,13 @@ def patch_configs():
     out_cuc.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
     # Stage PMX110_17.0.1.202 oplus_camera_config & camera_unit_feature_config.protobuf
-    shutil.copyfile(PMX_MNT / "odm/etc/camera/config/oplus_camera_config", OUT / "oplus_camera_config")
-    shutil.copyfile(PMX_MNT / "odm/etc/camera/config/camera_unit_feature_config.protobuf", OUT / "camera_unit_feature_config.protobuf")
+    for fn in ("oplus_camera_config", "camera_unit_feature_config.protobuf"):
+        src_p = PMX_MNT / "odm/etc/camera/config" / fn
+        dst_p = OUT / fn
+        if src_p.is_file():
+            shutil.copyfile(src_p, dst_p)
+        else:
+            assert dst_p.is_file(), f"Missing {dst_p} (and {src_p} not mounted)"
     print("  [OK] Wrote out/camera_unit_config (HAL-safe opMode=0 for video_60fps & high_pixel_mode) + PMX110_17.0.1.202 configs")
 
 
