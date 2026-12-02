@@ -147,12 +147,16 @@ public final class DadaJpegSaver {
             int finalExifOrient = toExifOrientation(orientation);
             String wmStyleApplied = "none";
 
+            boolean isTeleOptical = (!front && z >= 2.50f && rawMax < 8000);
             boolean applyStyle = ("0".equals(dualStyle) || "1".equals(dualStyle) || "2".equals(dualStyle));
-            if (applyStyle || watermarkOn) {
-                Bitmap decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+            if (applyStyle || watermarkOn || isTeleOptical) {
+                BitmapFactory.Options decOpts = new BitmapFactory.Options();
+                decOpts.inMutable = true;
+                decOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                Bitmap decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, decOpts);
                 if (decoded != null) {
                     Bitmap work = decoded;
-                    if (watermarkOn && orientation != 0) {
+                    if ((watermarkOn || isTeleOptical) && orientation != 0) {
                         Matrix m = new Matrix();
                         m.postRotate(orientation);
                         Bitmap rotated = Bitmap.createBitmap(
@@ -161,16 +165,30 @@ public final class DadaJpegSaver {
                             work.recycle();
                             work = rotated;
                         }
-                        finalExifOrient = 1; // upright baked in for native watermark
+                        if (!work.isMutable()) {
+                            Bitmap mut = work.copy(Bitmap.Config.ARGB_8888, true);
+                            work.recycle();
+                            work = mut;
+                        }
+                        finalExifOrient = 1; // upright baked in
                     }
 
-                    Bitmap graded = applyHasselbladStyle(work, dualStyle);
-                    if (graded != work) {
-                        work.recycle();
-                        work = graded;
+                    // Match live viewfinder optical parallax compensation on 2.6x Tele (cid=4 -> cid=2 alignment)
+                    if (isTeleOptical) {
+                        Bitmap aligned = applyTeleParallaxCrop(work);
+                        if (aligned != null && aligned != work) {
+                            work.recycle();
+                            work = aligned;
+                        }
                     }
+
+                    // In-place 64-row strip Hasselblad style + crisp dehaze/clarity (<5 MB peak extra RAM even at 50MP!)
+                    applyHasselbladStyleInPlace(work, dualStyle);
 
                     if (watermarkOn) {
+                        if (Math.max(work.getWidth(), work.getHeight()) >= 6000) {
+                            System.gc();
+                        }
                         String[] outStyle = new String[1];
                         Bitmap wm = applyNativeMasterWatermark(
                                 context, work, focal35, apertureF, exposureNs, iso, outStyle);
@@ -181,7 +199,7 @@ public final class DadaJpegSaver {
                         }
                     }
 
-                    ByteArrayOutputStream baos = new ByteArrayOutputStream(jpeg.length);
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(jpeg.length, 262144));
                     work.compress(Bitmap.CompressFormat.JPEG, 97, baos);
                     work.recycle();
                     finalBytes = baos.toByteArray();
@@ -266,31 +284,28 @@ public final class DadaJpegSaver {
     }
 
     /**
-     * dada v10: Zero-Haze Anti-Foggy + Authentic Hasselblad Dual Picture Style Engine:
-     *  1. Adaptive black-point atmospheric-veil removal (strips CamX opMode=0 lifted shadow haze
-     *     safely using stride-8 p1/p99 histogram without crushing dark/night scenes).
-     *  2. C-infinity Hermite S-curve tone mapping keeping full highlight headroom (zero muddy fog).
-     *  3. Rec.709 luma-preserving Hasselblad color science:
-     *     - "0" (Vibrant): vivid flagship color volume (1.56x), crisp deep blacks, luminous punch.
-     *     - "2" / "1" (Natural / HNCS): authentic Hasselblad medium-format contrast, true-to-life
-     *       restrained color (1.18x), refined warm highlight roll-off, gentle optical vignette.
-     *  4. Lightweight 3x3 luminance micro-contrast clarity pass (eliminates residual flat softness).
+     * dada v12: Memory-Safe In-Place 64-Row Strip Zero-Haze + Hasselblad Dual Picture Style Engine.
+     * Supports full 50MP (8192x6144 = 50.3 MP) with <5 MB peak extra RAM (zero duplicate Bitmap, zero OOM!):
+     *  1. Adaptive black-point veil removal using stride-8 p1/p99 histogram.
+     *  2. C-infinity Hermite S-curve tone mapping keeping full highlight headroom.
+     *  3. Rec.709 luma-preserving Hasselblad color science (Vibrant vs Natural/HNCS).
+     *  4. Rolling 3-row luminance 3x3 micro-contrast clarity (crisp 50MP & 12.5MP detail, zero color halo).
      */
-    private static Bitmap applyHasselbladStyle(Bitmap src, String style) {
-        int w = src.getWidth();
-        int h = src.getHeight();
-        boolean natural = "2".equals(style) || "1".equals(style);
+    private static void applyHasselbladStyleInPlace(Bitmap bmp, String style) {
+        final int w = bmp.getWidth();
+        final int h = bmp.getHeight();
+        if (w <= 2 || h <= 2) return;
+        final boolean natural = "2".equals(style) || "1".equals(style);
+        final boolean isHiRes = Math.max(w, h) >= 6000;
 
-        int[] px = new int[w * h];
-        src.getPixels(px, 0, w, 0, 0, w, h);
-
-        // 1. Stride-8 luma histogram to measure hazy black floor (p1) & highlight ceiling (p99)
+        // 1. Stride-8 luma histogram (1 row buffer = 32 KB at 8192px wide)
+        int[] rowBuf = new int[w];
         int[] hist = new int[256];
         int totalSamples = 0;
         for (int y = 0; y < h; y += 8) {
-            int row = y * w;
+            bmp.getPixels(rowBuf, 0, w, 0, y, w, 1);
             for (int x = 0; x < w; x += 8) {
-                int c = px[row + x];
+                int c = rowBuf[x];
                 int r = (c >> 16) & 0xff;
                 int g = (c >> 8) & 0xff;
                 int b = c & 0xff;
@@ -320,7 +335,7 @@ public final class DadaJpegSaver {
         double blackCut = Math.min(14.0, Math.max(0.0, (p1 - 8.0) * 0.55));
         double whiteCeil = 255.0;
 
-        // 2. Build 256-entry C-infinity Hermite S-curve tone LUT (zero haze, bright open highlights matching flagship)
+        // 2. Build 256-entry C-infinity Hermite S-curve tone LUT
         int[] lut = new int[256];
         double invSpan = 1.0 / (whiteCeil - blackCut);
         double gamma = natural ? 0.99 : 0.95;
@@ -336,7 +351,7 @@ public final class DadaJpegSaver {
             lut[i] = v < 0 ? 0 : (v > 255 ? 255 : v);
         }
 
-        // 3. Apply tone LUT + Hasselblad Rec.709 color science + gentle optical vignette (Natural)
+        // 3. Streaming 64-row strip grading + rolling 3-row 3x3 luminance micro-contrast clarity
         final float satGain = natural ? 1.15f : 1.48f;
         final float rTint = natural ? 1.02f : 1.01f;
         final float gTint = 1.00f;
@@ -344,14 +359,36 @@ public final class DadaJpegSaver {
         final float invCx = 2.0f / Math.max(1, w);
         final float invCy = 2.0f / Math.max(1, h);
 
-        // Precompute luminance plane for lightweight 3x3 clarity micro-contrast
-        byte[] lumaBuf = new byte[w * h];
+        final int STRIP = 64;
+        int[] inStrip = new int[w * STRIP];
+        int[] outStrip = new int[w * STRIP];
+        int[][] rgbRing = new int[3][w];
+        byte[][] lumaRing = new byte[3][w];
+
+        // Clarity gain: 0.22x (56/256) on crisp 50MP hardware readout, 0.125x (32/256) on 12.5MP
+        final int clarityGain = isHiRes ? 56 : 32;
+        final int clarityClamp = isHiRes ? 22 : 18;
+
+        int inStartY = -1;
+        int inRows = 0;
+        int outStartY = 0;
+        int outCount = 0;
+
         for (int y = 0; y < h; y++) {
-            int row = y * w;
+            if (inStartY < 0 || y >= inStartY + inRows) {
+                inStartY = y;
+                inRows = Math.min(STRIP, h - y);
+                bmp.getPixels(inStrip, 0, w, 0, inStartY, w, inRows);
+            }
+            int srcOff = (y - inStartY) * w;
+            int curSlot = y % 3;
+            int[] curRgb = rgbRing[curSlot];
+            byte[] curLuma = lumaRing[curSlot];
+
             float dy = (y * invCy) - 1.0f;
             float dy2 = dy * dy;
             for (int x = 0; x < w; x++) {
-                int c = px[row + x];
+                int c = inStrip[srcOff + x];
                 int r = lut[(c >> 16) & 0xff];
                 int g = lut[(c >> 8) & 0xff];
                 int b = lut[c & 0xff];
@@ -376,44 +413,70 @@ public final class DadaJpegSaver {
                 int ir = nr < 0f ? 0 : (nr > 255f ? 255 : (int) (nr + 0.5f));
                 int ig = ng < 0f ? 0 : (ng > 255f ? 255 : (int) (ng + 0.5f));
                 int ib = nb < 0f ? 0 : (nb > 255f ? 255 : (int) (nb + 0.5f));
-                px[row + x] = 0xff000000 | (ir << 16) | (ig << 8) | ib;
-                lumaBuf[row + x] = (byte) ((54 * ir + 183 * ig + 19 * ib) >> 8);
+                curRgb[x] = 0xff000000 | (ir << 16) | (ig << 8) | ib;
+                curLuma[x] = (byte) ((54 * ir + 183 * ig + 19 * ib) >> 8);
             }
-        }
 
-        // 4. Lightweight 3x3 luminance micro-contrast clarity (zero color fringing, crisp dehazed micro-detail)
-        final int clarityShift = 3; // 0.125x refined micro-contrast without over-sharpening
-        for (int y = 1; y < h - 1; y++) {
-            int row = y * w;
-            int up = row - w;
-            int dn = row + w;
-            for (int x = 1; x < w - 1; x++) {
-                int idx = row + x;
-                int lc = lumaBuf[idx] & 0xff;
-                int avg = ((lumaBuf[up + x - 1] & 0xff) + (lumaBuf[up + x] & 0xff) + (lumaBuf[up + x + 1] & 0xff)
-                         + (lumaBuf[row + x - 1] & 0xff) + lc + (lumaBuf[row + x + 1] & 0xff)
-                         + (lumaBuf[dn + x - 1] & 0xff) + (lumaBuf[dn + x] & 0xff) + (lumaBuf[dn + x + 1] & 0xff)) / 9;
-                int delta = (lc - avg) >> clarityShift;
-                if (delta > 18) delta = 18;
-                else if (delta < -18) delta = -18;
-                if (delta != 0) {
-                    int c = px[idx];
-                    int r = ((c >> 16) & 0xff) + delta;
-                    int g = ((c >> 8) & 0xff) + delta;
-                    int b = (c & 0xff) + delta;
-                    r = r < 0 ? 0 : (r > 255 ? 255 : r);
-                    g = g < 0 ? 0 : (g > 255 ? 255 : g);
-                    b = b < 0 ? 0 : (b > 255 ? 255 : b);
-                    px[idx] = 0xff000000 | (r << 16) | (g << 8) | b;
+            if (y == 0) {
+                // Emit row 0 directly (no upper neighbor)
+                System.arraycopy(curRgb, 0, outStrip, outCount * w, w);
+                outCount++;
+            } else if (y >= 2) {
+                // Emit row y-1 using 3x3 luminance micro-contrast clarity
+                int midY = y - 1;
+                byte[] upL = lumaRing[(midY - 1) % 3];
+                byte[] mdL = lumaRing[midY % 3];
+                byte[] dnL = lumaRing[curSlot];
+                int[] mdRgb = rgbRing[midY % 3];
+                int dstOff = outCount * w;
+                outStrip[dstOff] = mdRgb[0];
+                outStrip[dstOff + w - 1] = mdRgb[w - 1];
+                for (int x = 1; x < w - 1; x++) {
+                    int lc = mdL[x] & 0xff;
+                    int avg = ((upL[x - 1] & 0xff) + (upL[x] & 0xff) + (upL[x + 1] & 0xff)
+                             + (mdL[x - 1] & 0xff) + lc + (mdL[x + 1] & 0xff)
+                             + (dnL[x - 1] & 0xff) + (dnL[x] & 0xff) + (dnL[x + 1] & 0xff)) / 9;
+                    int delta = ((lc - avg) * clarityGain) >> 8;
+                    if (delta > clarityClamp) delta = clarityClamp;
+                    else if (delta < -clarityClamp) delta = -clarityClamp;
+                    if (delta != 0) {
+                        int c = mdRgb[x];
+                        int r = ((c >> 16) & 0xff) + delta;
+                        int g = ((c >> 8) & 0xff) + delta;
+                        int b = (c & 0xff) + delta;
+                        r = r < 0 ? 0 : (r > 255 ? 255 : r);
+                        g = g < 0 ? 0 : (g > 255 ? 255 : g);
+                        b = b < 0 ? 0 : (b > 255 ? 255 : b);
+                        outStrip[dstOff + x] = 0xff000000 | (r << 16) | (g << 8) | b;
+                    } else {
+                        outStrip[dstOff + x] = mdRgb[x];
+                    }
+                }
+                outCount++;
+                if (outCount == STRIP) {
+                    bmp.setPixels(outStrip, 0, w, 0, outStartY, w, outCount);
+                    outStartY += outCount;
+                    outCount = 0;
                 }
             }
         }
 
-        Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        out.setPixels(px, 0, w, 0, 0, w, h);
-        Log.i(TAG, "applyHasselbladStyle(" + (natural ? "Natural" : "Vibrant")
-                + "): dehaze p1=" + p1 + "->cut=" + (int) blackCut + " p99=" + p99 + " ceil=" + (int) whiteCeil);
-        return out;
+        // Emit final row (h - 1) and flush remaining rows
+        int lastSlot = (h - 1) % 3;
+        if (outCount == STRIP) {
+            bmp.setPixels(outStrip, 0, w, 0, outStartY, w, outCount);
+            outStartY += outCount;
+            outCount = 0;
+        }
+        System.arraycopy(rgbRing[lastSlot], 0, outStrip, outCount * w, w);
+        outCount++;
+        if (outCount > 0) {
+            bmp.setPixels(outStrip, 0, w, 0, outStartY, w, outCount);
+        }
+
+        Log.i(TAG, "applyHasselbladStyleInPlace(" + (natural ? "Natural" : "Vibrant")
+                + ", " + w + "x" + h + "): dehaze p1=" + p1 + "->cut=" + (int) blackCut
+                + " p99=" + p99 + " clarity=" + clarityGain + "/256");
     }
 
     /**
@@ -755,6 +818,42 @@ public final class DadaJpegSaver {
             return c.getField(field).getFloat(null);
         } catch (Throwable t) {
             return def;
+        }
+    }
+
+    /**
+     * Optical parallax alignment crop for Xiaomi 15 2.6x Tele (cid=4 -> cid=2 Wide center alignment),
+     * matching DadaPreviewStyle.adjustTextureMatrix() 1:1 with zero black borders.
+     */
+    private static Bitmap applyTeleParallaxCrop(Bitmap src) {
+        if (src == null) return null;
+        int w = src.getWidth();
+        int h = src.getHeight();
+        if (w < 640 || h < 640) return src;
+        final float scale = 1.11f;
+        // Portrait (h > w): calibrated 1:1 with DadaPreviewStyle (dx=-0.010, dy=-0.041); Landscape rotates 90 deg
+        float dx = (h >= w) ? -0.010f : -0.041f;
+        float dy = (h >= w) ? -0.041f : +0.010f;
+        int cropW = Math.round(w / scale);
+        int cropH = Math.round(h / scale);
+        int left = Math.round((0.5f + dx) * w - cropW * 0.5f);
+        int top = Math.round((0.5f + dy) * h - cropH * 0.5f);
+        if (left < 0) left = 0;
+        if (top < 0) top = 0;
+        if (left + cropW > w) left = w - cropW;
+        if (top + cropH > h) top = h - cropH;
+        try {
+            Bitmap dst = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(dst);
+            Paint p = new Paint(Paint.FILTER_BITMAP_FLAG);
+            android.graphics.Rect sr = new android.graphics.Rect(left, top, left + cropW, top + cropH);
+            android.graphics.Rect dr = new android.graphics.Rect(0, 0, w, h);
+            c.drawBitmap(src, sr, dr, p);
+            Log.i(TAG, "applyTeleParallaxCrop: " + w + "x" + h + " crop=[" + left + "," + top + " " + cropW + "x" + cropH + "]");
+            return dst;
+        } catch (Throwable t) {
+            Log.w(TAG, "applyTeleParallaxCrop failed: " + t);
+            return src;
         }
     }
 

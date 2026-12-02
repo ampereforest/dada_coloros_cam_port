@@ -3,9 +3,11 @@ package com.oplus.camera.common.gl;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.TonemapCurve;
 import android.opengl.GLES20;
+import android.opengl.Matrix;
 import android.util.Log;
 import android.util.SparseIntArray;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 /**
@@ -251,5 +253,123 @@ public final class DadaPreviewStyle {
         if (loc >= 0) {
             GLES20.glUniform1i(loc, getActiveStyleMode());
         }
+    }
+
+    // ---- Optical Parallax-Aligned 1x <-> 2.6x Smooth Zoom Viewfinder Sync ----
+    // Calibrated on Xiaomi 15 (dada) logical Camera 0: physical Tele ("4", 9.0mm) vs Wide ("2", 6.55mm).
+    // Empirically zeroed from Wave 3b live bench measurement (raw_dy=-0.046 -> offV=0.046/1.11=+0.041).
+    private static final float TELE_PARALLAX_SCALE = 1.11f;
+    private static final float TELE_OFF_U = -0.010f;
+    private static final float TELE_OFF_V = +0.041f;
+
+    private static volatile boolean sReflectInit = false;
+    private static Field sTeleField = null;
+    private static Field sFrontField = null;
+    private static Field sResZoomField = null;
+    private static Field sReqZoomField = null;
+    private static volatile boolean sLoggedMatrix = false;
+    private static volatile boolean sLastTeleState = false;
+    private static final float[] sParallaxMat = new float[16];
+    private static final float[] sOutMat = new float[16];
+
+    private static void ensureParallaxReflect() {
+        if (sReflectInit) return;
+        sReflectInit = true;
+        try {
+            Class<?> tel = Class.forName("com.oplus.ocs.camera.common.util.DadaTelemetry");
+            sTeleField = tel.getField("sIsTeleActive");
+            sFrontField = tel.getField("sIsFrontActive");
+            sResZoomField = tel.getField("sResultZoomRatio");
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> util = Class.forName("com.oplus.ocs.camera.common.util.Util");
+            sReqZoomField = util.getField("sDadaLastZoomRatio");
+        } catch (Throwable ignored) {}
+    }
+
+    private static float smoothstep(float edge0, float edge1, float x) {
+        float t = (x - edge0) / (edge1 - edge0);
+        if (t <= 0.0f) return 0.0f;
+        if (t >= 1.0f) return 1.0f;
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    /**
+     * Hooked into y0.n(String, float[]) right before GLES20.glUniformMatrix4fv().
+     * Applies hardware-frame-synced optical parallax alignment (zero jump on 1x <-> 2.6x Tele handoff)
+     * with smooth cubic ease-in-out pre-scale ramp and strict zero-black-border UV clamping.
+     */
+    public static float[] adjustTextureMatrix(String name, float[] mat) {
+        if (mat == null || mat.length < 16 || !"uTextureMatrix".equals(name)) {
+            return mat;
+        }
+        ensureParallaxReflect();
+
+        if (!sLoggedMatrix) {
+            sLoggedMatrix = true;
+            Log.i(TAG, "adjustTextureMatrix active: m=["
+                    + mat[0] + "," + mat[1] + "," + mat[4] + "," + mat[5]
+                    + " | t=" + mat[12] + "," + mat[13] + "]");
+        }
+
+        boolean front = false;
+        boolean teleActive = false;
+        float resZoom = 1.0f;
+        float reqZoom = 1.0f;
+        try {
+            if (sFrontField != null) front = sFrontField.getBoolean(null);
+            if (sTeleField != null) teleActive = sTeleField.getBoolean(null);
+            if (sResZoomField != null) resZoom = sResZoomField.getFloat(null);
+            if (sReqZoomField != null) reqZoom = sReqZoomField.getFloat(null);
+        } catch (Throwable ignored) {}
+
+        if (front) {
+            return mat;
+        }
+
+        if (teleActive != sLastTeleState) {
+            sLastTeleState = teleActive;
+            Log.i(TAG, "adjustTextureMatrix: teleActive=" + teleActive
+                    + " resZoom=" + resZoom + " reqZoom=" + reqZoom);
+        }
+
+        float z = (resZoom > 0.5f) ? resZoom : reqZoom;
+        float scale = 1.0f;
+        float offU = 0.0f;
+        float offV = 0.0f;
+
+        if (teleActive) {
+            // Hardware Tele ("4") frame is live: engage full calibrated optical parallax alignment
+            scale = TELE_PARALLAX_SCALE;
+            offU = TELE_OFF_U;
+            offV = TELE_OFF_V;
+        } else if (z > 2.05f && z < 2.60f) {
+            // Smooth cubic ease-in-out pre-scale ramp during 1x -> 2.6x glide so magnification stays continuous
+            float k = smoothstep(2.05f, 2.52f, z);
+            scale = 1.0f + (TELE_PARALLAX_SCALE - 1.0f) * k;
+        } else {
+            return mat;
+        }
+
+        if (scale <= 1.0005f) {
+            return mat;
+        }
+
+        float invS = 1.0f / scale;
+        float maxOff = 0.5f * (1.0f - invS) - 0.001f;
+        if (maxOff < 0.0f) maxOff = 0.0f;
+        if (offU > maxOff) offU = maxOff;
+        if (offU < -maxOff) offU = -maxOff;
+        if (offV > maxOff) offV = maxOff;
+        if (offV < -maxOff) offV = -maxOff;
+
+        Matrix.setIdentityM(sParallaxMat, 0);
+        sParallaxMat[0] = invS;
+        sParallaxMat[5] = invS;
+        sParallaxMat[12] = 0.5f * (1.0f - invS) + offU;
+        sParallaxMat[13] = 0.5f * (1.0f - invS) + offV;
+
+        Matrix.multiplyMM(sOutMat, 0, mat, 0, sParallaxMat, 0);
+        return sOutMat;
     }
 }

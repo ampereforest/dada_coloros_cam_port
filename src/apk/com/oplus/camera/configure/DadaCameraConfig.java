@@ -1,10 +1,16 @@
 package com.oplus.camera.configure;
 
+import android.util.Log;
+import android.util.Size;
+
+import java.lang.reflect.Field;
 import java.util.HashMap;
+import java.util.Set;
 
 /**
  * Central feature override table for OPPO Find X10 Pro Max (PMX110) Hasselblad Camera Port on Xiaomi 15 (dada).
  * Zero loops, O(1) HashMap lookup.
+ * Also hosts lightweight Portrait APS algo gate helper and PRO 12.5MP / 50MP resolution resolver.
  */
 public final class DadaCameraConfig {
     private static final HashMap<String, String> W_OVERRIDES = new HashMap<>();
@@ -17,7 +23,6 @@ public final class DadaCameraConfig {
         W_OVERRIDES.put("com.oplus.professional.use.hasselblad.style.support", "true");
         W_OVERRIDES.put("com.oplus.camera.hasselblad.super.definition.support", "true");
         W_OVERRIDES.put("com.oplus.camera.hasselblad.super.definition.4k.live.support", "true");
-        W_OVERRIDES.put("com.oplus.hasselblad.portrait.calibration", "true");
         W_OVERRIDES.put("com.oplus.camera.feature.xpan", "true");
 
         // 2. Hasselblad Dual Picture Styles (Vibrant vs Natural)
@@ -53,18 +58,44 @@ public final class DadaCameraConfig {
         W_OVERRIDES.put("com.oplus.feature.master.video.8k.support", "true");
         // Front selfie video: 720p30/60, 1080p30/60, 4K30/60
         W_OVERRIDES.put("com.oplus.feature.front.video.4k.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.video.front.720p.60fps.support", "true");
         W_OVERRIDES.put("com.oplus.feature.video.front.1080p.60fps.support", "true");
         W_OVERRIDES.put("com.oplus.feature.video.front.4k.60fps.support", "true");
 
-        // 5. 50MP & High-Res Modes (use HAL-supported 4096x3072 on cameraUser=0 opMode=0 so createCaptureSession succeeds cleanly)
+        // 5. True Hardware 50MP (8192x6144) HASSELBLAD HI-RES & PRO 12.5MP / 50MP Switcher
         W_OVERRIDES.put("com.oplus.feature.high.pixel.support", "true");
         W_OVERRIDES.put("com.oplus.feature.ai.scenery.mode.high.pixel.support", "true");
-        W_OVERRIDES.put("com.oplus.high.picturesize.upscale.50m", "true");
         W_OVERRIDES.put("com.oplus.camera.high_pixel.50m.support", "true");
-        W_OVERRIDES.put("com.oplus.high.picturesize", "4096x3072");
-        W_OVERRIDES.put("com.oplus.high.picturesize.name", "50");
+        W_OVERRIDES.put("com.oplus.high.picturesize", "8192x6144");
+        W_OVERRIDES.put("com.oplus.high.picturesize.name", "5000");
+        W_OVERRIDES.put("com.oplus.high.picturesize.upscale.50m", "false");
+        W_OVERRIDES.put("com.oplus.high.picturesize.upscale.support", "false");
         W_OVERRIDES.put("com.oplus.front.high.picturesize", "3264x2448");
-        W_OVERRIDES.put("com.oplus.feature.video.front.720p.60fps.support", "true");
+        // PRO mode native 12.5MP <-> 50MP resolution toggle (pref_high_resolution_key)
+        W_OVERRIDES.put("com.oplus.high.resolution.support", "true");
+        W_OVERRIDES.put("com.oplus.highpicture.pro.support", "true");
+        W_OVERRIDES.put("com.oplus.hsprofessional.watermark.ultrapicturesize.support", "true");
+
+        // 6. PORTRAIT Mode: 1x (23mm) & 2.6x (60mm) lens switching + Bokeh Blur Slider + Filters + Retouch
+        W_OVERRIDES.put("com.oplus.portrait.half.body.support", "true");
+        W_OVERRIDES.put("com.oplus.rear.portrait.zoom.support", "true");
+        W_OVERRIDES.put("com.oplus.available.none.sat.portrait.all.zoomvalues", "1.0,2.6");
+        W_OVERRIDES.put("com.oplus.available.none.sat.portrait.lens.focal.length", "23,60");
+        W_OVERRIDES.put("com.oplus.portrait.zoom.value.default", "1.0");
+        W_OVERRIDES.put("com.oplus.portrait.zoom.focal.length.change.type", "2");
+        W_OVERRIDES.put("com.oplus.portrait.max.zoom.value", "2.6");
+        W_OVERRIDES.put("com.oplus.switch.lens.focal.length.support", "true");
+        // Single-bokeh keeps Xiaomi Camera 0 single-stream session clean while enabling blur slider, filters & beauty
+        W_OVERRIDES.put("com.oplus.rear.single.bokeh.support", "true");
+        W_OVERRIDES.put("com.oplus.single.portrait.support", "true");
+        W_OVERRIDES.put("com.oplus.camera.feature.portrait.blur", "true");
+        W_OVERRIDES.put("com.oplus.portrait.blur.level.enable", "true");
+        W_OVERRIDES.put("com.oplus.blur.new.design", "true");
+        W_OVERRIDES.put("com.oplus.bokeh.beauty.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.custom.beauty.back.camera.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.face.beauty.custom.menu.support", "true");
+        // Use built-in populated ColorOS/Hasselblad Filter carousel instead of online-only portrait_new_style
+        W_OVERRIDES.put("com.oplus.feature.portrait.new.style.support", "false");
     }
 
     private DadaCameraConfig() {}
@@ -75,5 +106,76 @@ public final class DadaCameraConfig {
 
     public static String overrideY(String key) {
         return key != null ? Y_OVERRIDES.get(key) : null;
+    }
+
+    /**
+     * Hooked into j9/a.e(mode, camId, algo): unlocks native Portrait bokeh blur slider,
+     * portrait filters, and retouch/beauty controls without requiring OPPO dual-cam APS table entries.
+     */
+    public static boolean allowPortraitAlgo(String mode, String algo) {
+        if (mode == null || algo == null) return false;
+        if (!"portrait".equals(mode)) return false;
+        return algo.contains("bokeh")
+                || algo.contains("blur")
+                || algo.contains("portrait")
+                || algo.contains("filter")
+                || algo.contains("beauty");
+    }
+
+    /**
+     * Hooked into FeatureConfigureAdapter.getFeatureInfoList(I):
+     * PMX110's protobuf defines Portrait features under rear_portrait/rear_sat rather than rear_main,
+     * and omits high_resolution on some Pro entries. Augment the Set cleanly so Portrait unlocks
+     * 1x/2.6x zoom, bokeh blur slider, filters & beauty, and PRO unlocks 12.5MP/50MP high_resolution.
+     */
+    public static void augmentFeatureSet(Object protoCfg, Set<String> out) {
+        if (protoCfg == null || out == null) return;
+        try {
+            Field fMode = protoCfg.getClass().getDeclaredField("mModeName");
+            fMode.setAccessible(true);
+            String mode = (String) fMode.get(protoCfg);
+            if ("portrait_mode".equals(mode)) {
+                out.add("com.oplus.camera.feature.zoom");
+                out.add("com.oplus.camera.feature.portrait.blur");
+                out.add("com.oplus.camera.feature.filter");
+                out.add("com.oplus.camera.feature.beauty");
+                out.add("com.oplus.camera.feature.face_detect");
+                out.add("com.oplus.camera.feature.dual_style_chose");
+                Log.i("DadaCameraConfig", "augmentFeatureSet(portrait_mode): added zoom+portrait.blur+filter+beauty+face_detect");
+            } else if ("professional_mode".equals(mode) || "master_mode".equals(mode)) {
+                out.add("com.oplus.camera.feature.high_resolution");
+                out.add("com.oplus.camera.feature.zoom");
+                Log.i("DadaCameraConfig", "augmentFeatureSet(" + mode + "): added high_resolution+zoom");
+            }
+        } catch (Throwable t) {
+            Log.w("DadaCameraConfig", "augmentFeatureSet err: " + t);
+        }
+    }
+
+    /**
+     * Hooked into HSProfessionalCapMode (hm/r.W9) & ProfessionalCapMode (hm/n1.W9):
+     * returns true hardware 50MP (8192x6144) when pref_high_resolution_key is "on" on main lens,
+     * otherwise returns null so stock 12.5MP (4096x3072) sizing runs untouched.
+     */
+    public static Size getProHighResSizeIfEnabled() {
+        try {
+            Class<?> dmCls = Class.forName("com.oplus.camera.data.DataManager");
+            Object dm = dmCls.getMethod("getInstance").invoke(null);
+            if (dm != null) {
+                Class<?> p9e = Class.forName("p9.e");
+                Class<?> dkCls = Class.forName("com.oplus.camera.data.DataKey");
+                Object hiKey = p9e.getField("t").get(null);
+                Object hiVal = dmCls.getMethod("b", dkCls, Object.class).invoke(dm, hiKey, "off");
+                if ("on".equals(String.valueOf(hiVal))) {
+                    Object lensKey = p9e.getField("w").get(null);
+                    Object lensVal = dmCls.getMethod("b", dkCls, Object.class).invoke(dm, lensKey, "camera_main");
+                    String lens = lensVal != null ? String.valueOf(lensVal) : "camera_main";
+                    if ("camera_main".equals(lens) || lens.isEmpty()) {
+                        return new Size(8192, 6144);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 }

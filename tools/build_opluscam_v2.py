@@ -55,8 +55,149 @@ def patch_sdk():
         shutil.rmtree(sdk_dir)
     shutil.copytree(WORK / "sdk_live/smali", sdk_dir / "smali")
 
-    # 1. Compile DadaTelemetry into sdk smali
+    # 1. Compile DadaTelemetry & DadaCameraEnhancer into sdk smali
     compile_java_to_smali(WORK / "src/DadaTelemetry.java", sdk_dir / "smali", "telemetry")
+    compile_java_to_smali(WORK / "src/DadaCameraEnhancer.java", sdk_dir / "smali", "enhancer")
+
+    # 1b. Hook DadaCameraEnhancer.onBuildRequest into CaptureRequestBuilderProxy.build() (zero-haze 60fps video + 50MP MAX_RES)
+    crbp = sdk_dir / "smali/com/oplus/ocs/camera/metadata/parameter/CaptureRequestBuilderProxy.smali"
+    crbptxt = crbp.read_text(encoding="utf-8")
+    old_crbp = """.method public build()Landroid/hardware/camera2/CaptureRequest;
+    .registers 2
+
+    .line 79
+    iget-object p0, p0, Lcom/oplus/ocs/camera/metadata/parameter/CaptureRequestBuilderProxy;->mBuilder:Landroid/hardware/camera2/CaptureRequest$Builder;"""
+    new_crbp = old_crbp + """
+
+    invoke-static {p0}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->onBuildRequest(Landroid/hardware/camera2/CaptureRequest$Builder;)V"""
+    assert old_crbp in crbptxt, "CaptureRequestBuilderProxy.build() anchor not found!"
+    crbptxt = crbptxt.replace(old_crbp, new_crbp, 1)
+    crbp.write_text(crbptxt, encoding="utf-8")
+    print("  [OK] Hooked DadaCameraEnhancer.onBuildRequest into CaptureRequestBuilderProxy.build()")
+
+    # 1b2. Hook DadaCameraEnhancer.onBuildRequest into Util.smali Constrained High-Speed (60fps video) Builder.build()!
+    uf = sdk_dir / "smali/com/oplus/ocs/camera/common/util/Util.smali"
+    utxt = uf.read_text(encoding="utf-8")
+    old_u6 = "    invoke-virtual {v6}, Landroid/hardware/camera2/CaptureRequest$Builder;->build()Landroid/hardware/camera2/CaptureRequest;"
+    new_u6 = "    invoke-static {v6}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->onBuildRequest(Landroid/hardware/camera2/CaptureRequest$Builder;)V\n\n" + old_u6
+    old_u2 = "    invoke-virtual {v2}, Landroid/hardware/camera2/CaptureRequest$Builder;->build()Landroid/hardware/camera2/CaptureRequest;"
+    new_u2 = "    invoke-static {v2}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->onBuildRequest(Landroid/hardware/camera2/CaptureRequest$Builder;)V\n\n" + old_u2
+    assert old_u6 in utxt and old_u2 in utxt, "Util.smali CHS Builder.build() anchors not found!"
+    utxt = utxt.replace(old_u6, new_u6, 1).replace(old_u2, new_u2, 1)
+    uf.write_text(utxt, encoding="utf-8")
+    print("  [OK] Hooked DadaCameraEnhancer.onBuildRequest into Util.smali (60fps CHS video zero-haze!)")
+
+    # 1c. Hook DadaCameraEnhancer.maybeCreate50MPImageReader into SurfacePool.createImageReader() (8192x6144 YUV->JPEG)
+    sp = sdk_dir / "smali/com/oplus/ocs/camera/common/surface/SurfacePool.smali"
+    sptxt = sp.read_text(encoding="utf-8")
+    old_sp = """    :cond_6b
+    invoke-virtual {p1}, Lcom/oplus/ocs/camera/common/surface/SurfaceWrapper;->getDataSpace()I"""
+    new_sp = """    :cond_6b
+    invoke-static {p1, v4}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->maybeCreate50MPImageReader(Ljava/lang/Object;Landroid/util/Size;)Landroid/media/ImageReader;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_dada_sp_orig
+
+    goto :goto_bf
+
+    :cond_dada_sp_orig
+    invoke-virtual {p1}, Lcom/oplus/ocs/camera/common/surface/SurfaceWrapper;->getDataSpace()I"""
+    assert old_sp in sptxt, "SurfacePool.createImageReader :cond_6b anchor not found!"
+    sptxt = sptxt.replace(old_sp, new_sp, 1)
+    sp.write_text(sptxt, encoding="utf-8")
+    print("  [OK] Hooked DadaCameraEnhancer.maybeCreate50MPImageReader into SurfacePool.createImageReader()")
+
+    # 1d. Hook DadaCameraEnhancer.interceptJpeg50MP into ConsumerImpl.lambda$pictureProcess$39()
+    ci = sdk_dir / "smali/com/oplus/ocs/camera/consumer/ConsumerImpl.smali"
+    citxt = ci.read_text(encoding="utf-8")
+    old_ci = """    invoke-virtual/range {p4 .. p4}, Landroid/media/ImageReader;->acquireNextImage()Landroid/media/Image;
+
+    move-result-object v4
+
+    .line 2404"""
+    new_ci = """    invoke-virtual/range {p4 .. p4}, Landroid/media/ImageReader;->acquireNextImage()Landroid/media/Image;
+
+    move-result-object v4
+
+    invoke-static {v4}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->interceptJpeg50MP(Landroid/media/Image;)Z
+
+    move-result v5
+
+    if-eqz v5, :cond_dada_not50m
+
+    return-void
+
+    :cond_dada_not50m
+    .line 2404"""
+    assert old_ci in citxt, "ConsumerImpl.lambda$pictureProcess$39 anchor not found!"
+    citxt = citxt.replace(old_ci, new_ci, 1)
+    ci.write_text(citxt, encoding="utf-8")
+    print("  [OK] Hooked DadaCameraEnhancer.interceptJpeg50MP into ConsumerImpl.lambda$pictureProcess$39()")
+
+    # 1e. Hook HighPixelMode.getSurfaceSize & needAddToTarget for clean 2-stream 8192x6144 JPEG 50MP capture
+    hp = sdk_dir / "smali/com/oplus/ocs/camera/producer/mode/HighPixelMode.smali"
+    hptxt = hp.read_text(encoding="utf-8")
+    old_hp_sz = """    .line 113
+    invoke-virtual {p0, p1, p2, p3, p4}, Lcom/oplus/ocs/camera/producer/mode/HighPixelMode;->getCustomSurfaceSize(Lcom/oplus/ocs/camera/common/parameter/SdkCameraDeviceConfig;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/util/List;"""
+    new_hp_sz = """    invoke-static {p2}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->overrideHighPixelSurfaceSize(Ljava/lang/String;)Ljava/util/List;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_dada_hp_sz_orig
+
+    return-object v0
+
+    :cond_dada_hp_sz_orig
+    .line 113
+    invoke-virtual {p0, p1, p2, p3, p4}, Lcom/oplus/ocs/camera/producer/mode/HighPixelMode;->getCustomSurfaceSize(Lcom/oplus/ocs/camera/common/parameter/SdkCameraDeviceConfig;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/util/List;"""
+    assert old_hp_sz in hptxt, "HighPixelMode.getSurfaceSize anchor not found!"
+    hptxt = hptxt.replace(old_hp_sz, new_hp_sz, 1)
+
+    old_hp_tgt = """    move-object/from16 v0, p0
+
+    move-object/from16 v1, p5
+
+    const-string v2, "before_take_picture\""""
+    new_hp_tgt = """    move-object/from16 v0, p0
+
+    move-object/from16 v1, p5
+
+    invoke-static/range {p2 .. p3}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->overrideHighPixelNeedAddTarget(Ljava/lang/String;Ljava/lang/Object;)I
+
+    move-result v2
+
+    if-ltz v2, :cond_dada_hp_tgt_orig
+
+    return v2
+
+    :cond_dada_hp_tgt_orig
+    const-string v2, "before_take_picture\""""
+    assert old_hp_tgt in hptxt, "HighPixelMode.needAddToTarget anchor not found!"
+    hptxt = hptxt.replace(old_hp_tgt, new_hp_tgt, 1)
+    hp.write_text(hptxt, encoding="utf-8")
+    print("  [OK] Hooked HighPixelMode.getSurfaceSize & needAddToTarget (2-stream 8192x6144 JPEG 50MP)")
+
+    # 1f. Hook ProfessionalMode.getSurfaceSize for clean 2-stream 8192x6144 JPEG when PRO Extra HD (50MP) is ON
+    pm = sdk_dir / "smali/com/oplus/ocs/camera/producer/mode/ProfessionalMode.smali"
+    pmtxt = pm.read_text(encoding="utf-8")
+    old_pm_sz = """    .line 112
+    invoke-virtual/range {p0 .. p5}, Lcom/oplus/ocs/camera/producer/mode/ProfessionalMode;->getCustomSurfaceSize(Lcom/oplus/ocs/camera/common/parameter/SdkCameraDeviceConfig;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/util/List;"""
+    new_pm_sz = """    invoke-static/range {p1 .. p2}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->overrideProSurfaceSize(Ljava/lang/Object;Ljava/lang/String;)Ljava/util/List;
+
+    move-result-object v4
+
+    if-eqz v4, :cond_dada_pro_sz_orig
+
+    return-object v4
+
+    :cond_dada_pro_sz_orig
+    .line 112
+    invoke-virtual/range {p0 .. p5}, Lcom/oplus/ocs/camera/producer/mode/ProfessionalMode;->getCustomSurfaceSize(Lcom/oplus/ocs/camera/common/parameter/SdkCameraDeviceConfig;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/util/List;"""
+    assert old_pm_sz in pmtxt, "ProfessionalMode.getSurfaceSize anchor not found!"
+    pmtxt = pmtxt.replace(old_pm_sz, new_pm_sz, 1)
+    pm.write_text(pmtxt, encoding="utf-8")
+    print("  [OK] Hooked ProfessionalMode.getSurfaceSize (PRO 50MP Extra HD 8192x6144 JPEG)")
 
     # 2. Hook DadaTelemetry.record(p3) into Camera2Impl$CaptureCallback & Camera2Impl$6 onCaptureCompleted
     for rel in (
@@ -172,6 +313,168 @@ def patch_opluscamera_apk():
     cctxt = cctxt.replace(y_target, y_repl, 1)
     cc.write_text(cctxt, encoding="utf-8")
     print("  [OK] Hooked DadaCameraConfig into CameraConfig.w and CameraConfig.y")
+
+    # 1b. Hook DadaCameraConfig.allowPortraitAlgo into classes/j9/a.smali:e(mode, camId, algo)
+    j9a = apk_dir / "classes/j9/a.smali"
+    j9txt = j9a.read_text(encoding="utf-8")
+    old_j9 = ".method public static e(Ljava/lang/String;ILjava/lang/String;)Z\n    .registers 12\n"
+    new_j9 = """.method public static e(Ljava/lang/String;ILjava/lang/String;)Z
+    .registers 12
+
+    invoke-static {p0, p2}, Lcom/oplus/camera/configure/DadaCameraConfig;->allowPortraitAlgo(Ljava/lang/String;Ljava/lang/String;)Z
+
+    move-result v0
+
+    if-eqz v0, :cond_dada_j9_orig
+
+    const/4 v0, 0x1
+
+    return v0
+
+    :cond_dada_j9_orig
+"""
+    assert old_j9 in j9txt, "j9/a.smali e() anchor not found!"
+    j9txt = j9txt.replace(old_j9, new_j9, 1)
+    j9a.write_text(j9txt, encoding="utf-8")
+    print("  [OK] Hooked DadaCameraConfig.allowPortraitAlgo into j9/a.e() (Portrait blur/filter/beauty)")
+
+    # 1c. Hook DadaCameraConfig.getProHighResSizeIfEnabled into HSProfessionalCapMode (hm/r.W9) & ProfessionalCapMode (hm/n1.W9)
+    for pro_rel in ("classes7/hm/r.smali", "classes7/hm/n1.smali"):
+        pf = apk_dir / pro_rel
+        ptxt = pf.read_text(encoding="utf-8")
+        old_pro = ".method public final W9(Lcb/j1;ZZ)Landroid/util/Size;\n    .registers 7\n"
+        new_pro = """.method public final W9(Lcb/j1;ZZ)Landroid/util/Size;
+    .registers 7
+
+    invoke-static {}, Lcom/oplus/camera/configure/DadaCameraConfig;->getProHighResSizeIfEnabled()Landroid/util/Size;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_dada_pro_orig
+
+    return-object v0
+
+    :cond_dada_pro_orig
+"""
+        assert old_pro in ptxt, f"{pro_rel} W9() anchor not found!"
+        ptxt = ptxt.replace(old_pro, new_pro, 1)
+        pf.write_text(ptxt, encoding="utf-8")
+        print(f"  [OK] Hooked DadaCameraConfig.getProHighResSizeIfEnabled into {pro_rel}")
+
+    # 1d. Hook DadaCameraConfig.augmentFeatureSet into classes7/com/oplus/ocs/camera/config/FeatureConfigureAdapter.smali
+    fca = apk_dir / "classes7/com/oplus/ocs/camera/config/FeatureConfigureAdapter.smali"
+    fcatxt = fca.read_text(encoding="utf-8")
+    old_fca_top = """.method public getFeatureInfoList(I)Ljava/util/Set;
+    .registers 5
+    .annotation system Ldalvik/annotation/Signature;
+        value = {
+            "(I)",
+            "Ljava/util/Set<",
+            "Ljava/lang/String;",
+            ">;"
+        }
+    .end annotation
+
+    .line 1
+    new-instance v0, Ljava/util/HashSet;"""
+    new_fca_top = """.method public getFeatureInfoList(I)Ljava/util/Set;
+    .registers 6
+    .annotation system Ldalvik/annotation/Signature;
+        value = {
+            "(I)",
+            "Ljava/util/Set<",
+            "Ljava/lang/String;",
+            ">;"
+        }
+    .end annotation
+
+    iget-object v3, p0, Lcom/oplus/ocs/camera/config/FeatureConfigureAdapter;->mFeatureConfigure:Lcom/oplus/ocs/camera/configure/ProtobufFeatureConfigureInterface;
+
+    .line 1
+    new-instance v0, Ljava/util/HashSet;"""
+    assert old_fca_top in fcatxt, "FeatureConfigureAdapter.getFeatureInfoList top anchor not found!"
+    fcatxt = fcatxt.replace(old_fca_top, new_fca_top, 1)
+
+    old_fca_ret = """    invoke-interface {p0, p1}, Ljava/util/stream/Stream;->forEach(Ljava/util/function/Consumer;)V
+
+    .line 31
+    .line 32
+    .line 33
+    return-object v0"""
+    new_fca_ret = """    invoke-interface {p0, p1}, Ljava/util/stream/Stream;->forEach(Ljava/util/function/Consumer;)V
+
+    invoke-static {v3, v0}, Lcom/oplus/camera/configure/DadaCameraConfig;->augmentFeatureSet(Ljava/lang/Object;Ljava/util/Set;)V
+
+    .line 31
+    .line 32
+    .line 33
+    return-object v0"""
+    assert old_fca_ret in fcatxt, "FeatureConfigureAdapter.getFeatureInfoList ret anchor not found!"
+    fcatxt = fcatxt.replace(old_fca_ret, new_fca_ret, 1)
+    fca.write_text(fcatxt, encoding="utf-8")
+    print("  [OK] Hooked DadaCameraConfig.augmentFeatureSet into FeatureConfigureAdapter.getFeatureInfoList()")
+
+    # 1e. Bypass PortraitCapMode (hm/i1.smali) "canCapturePhoto, APS is not init, cannot capture" gates
+    i1f = apk_dir / "classes7/hm/i1.smali"
+    i1txt = i1f.read_text(encoding="utf-8")
+    pat_i1_a = re.compile(
+        r"    :cond_1e\n"
+        r"    iget-object p0, p0, Lcom/oplus/camera/module/BaseMode;->d1:Lcb/e;\n"
+        r"(?:\s*\.line \d+\n|\s*\n)*"
+        r"    if-eqz p0, :cond_29\n"
+        r"(?:\s*\.line \d+\n|\s*\n)*"
+        r"    iget p0, p0, Lcb/e;->q:I\n"
+        r"(?:\s*\.line \d+\n|\s*\n)*"
+        r"    if-nez p0, :cond_27\n"
+        r"(?:\s*\.line \d+\n|\s*\n)*"
+        r"    goto :goto_29"
+    )
+    i1txt, n_a = pat_i1_a.subn("    :cond_1e\n    goto :cond_27", i1txt, count=1)
+    assert n_a == 1, "hm/i1.smali APS gate A not found!"
+
+    pat_i1_b = re.compile(
+        r"    :try_start_6\n"
+        r"    iget-object v1, p0, Lcom/oplus/camera/module/BaseMode;->d1:Lcb/e;\n"
+        r"(?:\s*\.line \d+\n|\s*\n)*"
+        r"    if-eqz v1, :cond_11\n"
+        r"(?:\s*\.line \d+\n|\s*\n)*"
+        r"    iget v1, v1, Lcb/e;->q:I\n"
+        r"(?:\s*\.line \d+\n|\s*\n)*"
+        r"    if-nez v1, :cond_1b\n"
+        r"(?:\s*\.line \d+\n|\s*\n)*"
+        r"    goto :goto_11"
+    )
+    i1txt, n_b = pat_i1_b.subn("    :try_start_6\n    goto :cond_1b", i1txt, count=1)
+    assert n_b == 1, "hm/i1.smali APS gate B not found!"
+    i1f.write_text(i1txt, encoding="utf-8")
+    print("  [OK] Bypassed PortraitCapMode APS-not-init capture gates in hm/i1.smali")
+
+    # 1f. Expose native pref_high_resolution_key (12.5MP / 50MP) in PRO SubSet drawer (O(0x8)) in q0.smali
+    q0f = apk_dir / "classes7/com/oplus/camera/ui/menu/q0.smali"
+    q0txt = q0f.read_text(encoding="utf-8")
+    pat_q0_a = re.compile(
+        r'(const-string v13, "pref_high_resolution_key".*?invoke-virtual \{v3, v4\}, Lcom/oplus/camera/ui/menu/PreferenceMenuOptionInfo\$a;->E\(I\)V\n)',
+        re.S,
+    )
+    q0txt, n_qa = pat_q0_a.subn(
+        r'\1\n    const/16 v4, 0x8\n\n    invoke-virtual {v3, v4}, Lcom/oplus/camera/ui/menu/PreferenceMenuOptionInfo$a;->O(I)V\n',
+        q0txt,
+        count=1,
+    )
+    assert n_qa == 1, "q0.smali pref_high_resolution_key block A not found!"
+
+    pat_q0_b = re.compile(
+        r'(const-string v10, "pref_high_resolution_key".*?invoke-virtual \{v2, v8\}, Lcom/oplus/camera/ui/menu/PreferenceMenuOptionInfo\$a;->E\(I\)V\n)',
+        re.S,
+    )
+    q0txt, n_qb = pat_q0_b.subn(
+        r'\1\n    const/16 v8, 0x8\n\n    invoke-virtual {v2, v8}, Lcom/oplus/camera/ui/menu/PreferenceMenuOptionInfo$a;->O(I)V\n',
+        q0txt,
+        count=1,
+    )
+    assert n_qb == 1, "q0.smali pref_high_resolution_key block B not found!"
+    q0f.write_text(q0txt, encoding="utf-8")
+    print("  [OK] Enabled ColorOS 17 PRO SubSet drawer placement O(0x8) for pref_high_resolution_key (12.5MP/50MP) in q0.smali")
 
     # 2. Hook instant Gallery URI resolution into CameraManager$e.smali (startGallery)
     cme = apk_dir / "classes/com/oplus/camera/CameraManager$e.smali"
@@ -375,7 +678,62 @@ def patch_opluscamera_apk():
     return-void"""
     assert old_y0s in y0txt, "y0.smali s() anchor not found!"
     y0txt = y0txt.replace(old_y0s, new_y0s, 1)
+
+    old_y0n = """.method public final n(Ljava/lang/String;[F)V
+    .registers 4
+
+    .line 1
+    invoke-virtual {p0, p1}, Lcom/oplus/camera/common/gl/y0;->e(Ljava/lang/String;)I"""
+    new_y0n = """.method public final n(Ljava/lang/String;[F)V
+    .registers 4
+
+    invoke-static {p1, p2}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->adjustTextureMatrix(Ljava/lang/String;[F)[F
+
+    move-result-object p2
+
+    .line 1
+    invoke-virtual {p0, p1}, Lcom/oplus/camera/common/gl/y0;->e(Ljava/lang/String;)I"""
+    assert old_y0n in y0txt, "y0.smali n() anchor not found!"
+    y0txt = y0txt.replace(old_y0n, new_y0n, 1)
     y0.write_text(y0txt, encoding="utf-8")
+
+    # 3b2. Hook CameraManager.Z1() so toggling PRO Extra HD (pref_high_resolution_key) triggers h3() session reconfigure
+    cm = apk_dir / "classes/com/oplus/camera/CameraManager.smali"
+    cmtxt = cm.read_text(encoding="utf-8")
+    old_cm = """    iget-object v2, v1, Lcom/oplus/camera/data/DataKey;->f:Ljava/lang/String;
+
+    const-string v5, "pref_raw_control_key"
+
+    .line 12
+    invoke-virtual {v5, v2}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    move-result v2
+
+    if-eqz v2, :cond_63"""
+    new_cm = """    iget-object v2, v1, Lcom/oplus/camera/data/DataKey;->f:Ljava/lang/String;
+
+    const-string v5, "pref_raw_control_key"
+
+    .line 12
+    invoke-virtual {v5, v2}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    move-result v5
+
+    if-nez v5, :cond_dada_reconf
+
+    const-string v5, "pref_high_resolution_key"
+
+    invoke-virtual {v5, v2}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    move-result v5
+
+    if-eqz v5, :cond_63
+
+    :cond_dada_reconf"""
+    assert old_cm in cmtxt, "CameraManager.Z1 pref_raw_control_key anchor not found!"
+    cmtxt = cmtxt.replace(old_cm, new_cm, 1)
+    cm.write_text(cmtxt, encoding="utf-8")
+    print("  [OK] Hooked y0.n() optical parallax matrix + CameraManager.Z1() PRO Extra HD h3() reconfigure")
 
     dde = apk_dir / "classes3/dd/e.smali"
     ddetxt = dde.read_text(encoding="utf-8")

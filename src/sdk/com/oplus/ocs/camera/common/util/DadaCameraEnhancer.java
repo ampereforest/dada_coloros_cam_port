@@ -1,0 +1,340 @@
+package com.oplus.ocs.camera.common.util;
+
+import android.content.Context;
+import android.graphics.ImageFormat;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.TonemapCurve;
+import android.media.ExifInterface;
+import android.media.Image;
+import android.media.ImageReader;
+import android.util.Log;
+import android.util.Pair;
+import android.util.Range;
+import android.util.Size;
+
+import java.io.ByteArrayInputStream;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * dada v12 SDK Enhancer (com.oplus.camera.unit.sdk.jar):
+ *  1. Universal Zero-Haze Hardware ISP TonemapCurve in CaptureRequestBuilderProxy.build():
+ *     eliminates CamX opMode=0 milky/foggy veil across ALL 30fps & 60fps video modes
+ *     (720p60, 1080p60, 4K60, rear & front) while sustaining locked 60.0 FPS and preserving
+ *     DadaPreviewStyle's custom Vibrant/Natural curves when already set.
+ *  2. True Hardware 50MP (8192x6144) Capture Pipeline for HASSELBLAD HI-RES & PRO 50MP:
+ *     - SurfacePool.createImageReader(): upgrades >=8000px YUV(35) -> native JPEG(256) ImageReader
+ *     - CaptureRequestBuilderProxy.build(): sets SENSOR_PIXEL_MODE=MAXIMUM_RESOLUTION(1),
+ *       EDGE_MODE=HIGH_QUALITY(2), NOISE_REDUCTION_MODE=HIGH_QUALITY(2),
+ *       COLOR_CORRECTION_ABERRATION_MODE=HIGH_QUALITY(2), JPEG_QUALITY=97, crisp TonemapCurve
+ *     - ConsumerImpl.lambda$pictureProcess$39(): intercepts full 8192x6144 hardware JPEG,
+ *       dispatches to memory-safe DadaJpegSaver.save() asynchronously, and cleanly bypasses APS.
+ */
+public final class DadaCameraEnhancer {
+    private static final String TAG = "DadaCameraEnhancer";
+    private static final int HI_RES_MIN_WIDTH = 8000;
+
+    private static volatile boolean sActive50MP = false;
+    private static volatile TonemapCurve sCrispVideoCurve = null;
+    private static volatile TonemapCurve sCrisp60fpsCurve = null;
+    private static volatile boolean sLogged60fps = false;
+    private static final ExecutorService sSaveExec = Executors.newSingleThreadExecutor();
+
+    private DadaCameraEnhancer() {}
+
+    public static TonemapCurve getCrispCurve() {
+        TonemapCurve c = sCrispVideoCurve;
+        if (c != null) return c;
+        c = buildTonemapCurve(false);
+        sCrispVideoCurve = c;
+        return c;
+    }
+
+    public static TonemapCurve getCrisp60fpsCurve() {
+        TonemapCurve c = sCrisp60fpsCurve;
+        if (c != null) return c;
+        c = buildTonemapCurve(true);
+        sCrisp60fpsCurve = c;
+        return c;
+    }
+
+    private static TonemapCurve buildTonemapCurve(boolean highSpeed60) {
+        final int n = 33;
+        float[] r = new float[n * 2];
+        float[] g = new float[n * 2];
+        float[] b = new float[n * 2];
+        for (int i = 0; i < n; i++) {
+            double x = (double) i / (double) (n - 1);
+            float y = evalCrispSrgb(x, highSpeed60);
+            r[i * 2] = (float) x;
+            g[i * 2] = (float) x;
+            b[i * 2] = (float) x;
+            r[i * 2 + 1] = y;
+            g[i * 2 + 1] = y;
+            b[i * 2 + 1] = y;
+        }
+        return new TonemapCurve(r, g, b);
+    }
+
+    /**
+     * Calibrated IEC 61966-2-1 sRGB OETF + smooth Hermite S-curve.
+     * - 30fps / 50MP: clean 0.20 S-curve matching flagship sRGB contrast.
+     * - 60fps high-speed: strips CamX 60fps lifted black floor (+9 luma) & highlight compression (-10 luma)
+     *   so 720p60/1080p60/4K60 match 30fps and MiuiCamera 60fps 1:1 at locked 60.0 FPS.
+     */
+    private static float evalCrispSrgb(double x, boolean highSpeed60) {
+        if (x <= 0.0) return 0.0f;
+        if (x >= 1.0) return 1.0f;
+        double y = (x <= 0.0031308) ? (12.92 * x) : (1.055 * Math.pow(x, 1.0 / 2.4) - 0.055);
+        if (highSpeed60) {
+            // Anchor lifted 60fps black floor cleanly while expanding compressed highlight ceiling
+            double u = (y - 0.045) / 0.915;
+            if (u < 0.0) u = 0.0;
+            if (u > 1.0) u = 1.0;
+            u = Math.pow(u, 0.96);
+            double s = u * u * (3.0 - 2.0 * u);
+            y = 0.78 * u + 0.22 * s;
+        } else {
+            double s = y * y * (3.0 - 2.0 * y);
+            y = 0.80 * y + 0.20 * s;
+        }
+        if (y < 0.0) y = 0.0;
+        if (y > 1.0) y = 1.0;
+        return (float) y;
+    }
+
+    /**
+     * Hooked into HighPixelMode.getSurfaceSize(): drops OPPO-only multi-RAW streams that fail
+     * Xiaomi CamX configure (status=-1) and keeps a single clean 8192x6144 capture_raw10_size_200m
+     * surface which maybeCreate50MPImageReader upgrades to native hardware ImageFormat.JPEG(256).
+     */
+    public static List<Pair<Size, Size>> overrideHighPixelSurfaceSize(String surfaceType) {
+        if (surfaceType == null) return null;
+        if ("capture_raw10_size_200m".equals(surfaceType)) {
+            Size s50 = new Size(8192, 6144);
+            Log.i(TAG, "overrideHighPixelSurfaceSize: capture_raw10_size_200m -> 8192x6144");
+            return Collections.singletonList(new Pair<Size, Size>(s50, s50));
+        }
+        if ("capture_raw10_fullsize".equals(surfaceType)
+                || "capture_raw10_dol".equals(surfaceType)
+                || "capture_raw16_cs".equals(surfaceType)
+                || "raw_output".equals(surfaceType)
+                || "tuning_data_raw".equals(surfaceType)
+                || "capture_raw".equals(surfaceType)
+                || "raw10_high_output".equals(surfaceType)
+                || "raw16_output".equals(surfaceType)) {
+            return Collections.emptyList();
+        }
+        return null;
+    }
+
+    /**
+     * Hooked into ProfessionalMode.getSurfaceSize(): when PRO Extra HD (50MP) is ON
+     * (HSProfessionalCapMode sets an >=8000px picture surface in SdkCameraDeviceConfig),
+     * routes capture_yuv -> 8192x6144 (upgraded to JPEG by maybeCreate50MPImageReader)
+     * and drops OPPO auxiliary RAW streams so CamX opens a clean 2-stream 50MP session.
+     * When Extra HD is OFF, returns null so stock 12.5MP (4096x3072) sizing runs untouched.
+     */
+    public static List<Pair<Size, Size>> overrideProSurfaceSize(Object sdkCfg, String surfaceType) {
+        if (sdkCfg == null || surfaceType == null) return null;
+        boolean pro50 = false;
+        try {
+            Object listObj = sdkCfg.getClass().getMethod("getPictureSurfaces").invoke(sdkCfg);
+            if (listObj instanceof List) {
+                List<?> list = (List<?>) listObj;
+                for (int i = 0; i < list.size(); i++) {
+                    Object sw = list.get(i);
+                    if (sw == null) continue;
+                    Object szObj = sw.getClass().getMethod("getAppSurfaceSize").invoke(sw);
+                    if (szObj instanceof Size && ((Size) szObj).getWidth() >= HI_RES_MIN_WIDTH) {
+                        pro50 = true;
+                        break;
+                    }
+                    Object halObj = sw.getClass().getMethod("getHalSurfaceSize").invoke(sw);
+                    if (halObj instanceof Size && ((Size) halObj).getWidth() >= HI_RES_MIN_WIDTH) {
+                        pro50 = true;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (!pro50) {
+            return null;
+        }
+        if ("capture_yuv".equals(surfaceType)) {
+            Size s50 = new Size(8192, 6144);
+            Log.i(TAG, "overrideProSurfaceSize: PRO 50MP capture_yuv -> 8192x6144");
+            return Collections.singletonList(new Pair<Size, Size>(s50, s50));
+        }
+        if ("capture_raw10_fullsize".equals(surfaceType)
+                || "capture_raw10_dol".equals(surfaceType)
+                || "capture_raw10_3dol".equals(surfaceType)
+                || "capture_raw_dol".equals(surfaceType)
+                || "capture_raw_mfnr".equals(surfaceType)
+                || "capture_raw16_cs".equals(surfaceType)
+                || "raw_output".equals(surfaceType)
+                || "tuning_data_raw".equals(surfaceType)
+                || "capture_raw".equals(surfaceType)) {
+            return Collections.emptyList();
+        }
+        return null;
+    }
+
+    /**
+     * Hooked into HighPixelMode.needAddToTarget(): ensures our 8192x6144 JPEG surface
+     * (surface_key_capture_full_size_200m) is ALWAYS added as target on before_take_picture.
+     * Returns 1 (true), 0 (false), or -1 (fall through to stock).
+     */
+    public static int overrideHighPixelNeedAddTarget(String stage, Object surfaceKey) {
+        if (!"before_take_picture".equals(stage) || surfaceKey == null) return -1;
+        try {
+            Object uObj = surfaceKey.getClass().getMethod("getUsage").invoke(surfaceKey);
+            String usage = (uObj instanceof String) ? (String) uObj : "";
+            if ("surface_key_capture_full_size_200m".equals(usage)) {
+                Log.i(TAG, "overrideHighPixelNeedAddTarget: forcing target=true for " + usage);
+                return 1;
+            }
+            if (usage.contains("capture_full_size") || usage.contains("picture_dol") || usage.contains("picture_cs")) {
+                return 0;
+            }
+        } catch (Throwable ignored) {}
+        return -1;
+    }
+
+    /**
+     * Hooked into SurfacePool.createImageReader(SurfaceWrapper) right before Builder / newInstance.
+     * Returns a clean JPEG(256) ImageReader for >=8000px 50MP still surfaces (bypasses YUV 1920x1440 clamp
+     * and RAW_SENSOR 32 multi-stream configure failure), or null to let stock SurfacePool handle all other surfaces.
+     */
+    public static ImageReader maybeCreate50MPImageReader(Object surfaceWrapper, Size size) {
+        if (size == null) return null;
+        int w = size.getWidth();
+        int h = size.getHeight();
+        int fmt = 0;
+        try {
+            Object fObj = surfaceWrapper.getClass().getMethod("getFormat").invoke(surfaceWrapper);
+            if (fObj instanceof Integer) {
+                fmt = ((Integer) fObj).intValue();
+            }
+        } catch (Throwable ignored) {}
+
+        if (w >= HI_RES_MIN_WIDTH && (fmt == ImageFormat.RAW_SENSOR || fmt == ImageFormat.RAW10
+                || fmt == ImageFormat.YUV_420_888 || fmt == ImageFormat.JPEG || fmt == 34)) {
+            sActive50MP = true;
+            Log.i(TAG, "maybeCreate50MPImageReader: upgrading " + w + "x" + h + " fmt=" + fmt + " -> ImageFormat.JPEG(256)");
+            return ImageReader.newInstance(w, h, ImageFormat.JPEG, 2);
+        }
+
+        // Reset 50MP flag when a standard high-res still capture surface (e.g. 4096x3072 or 3264x2448) is created
+        if (w >= 3000 && w < HI_RES_MIN_WIDTH && (fmt == ImageFormat.YUV_420_888 || fmt == ImageFormat.JPEG)) {
+            sActive50MP = false;
+        }
+        return null;
+    }
+
+    /**
+     * Hooked into CaptureRequestBuilderProxy.build() right before mBuilder.build().
+     */
+    public static void onBuildRequest(CaptureRequest.Builder builder) {
+        if (builder == null) return;
+        try {
+            Integer intentObj = builder.get(CaptureRequest.CONTROL_CAPTURE_INTENT);
+            int intent = (intentObj != null) ? intentObj.intValue() : -1;
+
+            // 1. Universal zero-haze hardware ISP TonemapCurve (detects >=60fps video cleanly)
+            Range<Integer> fpsRange = builder.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE);
+            boolean is60fps = (fpsRange != null && fpsRange.getUpper() != null && fpsRange.getUpper().intValue() >= 60);
+            Integer tm = builder.get(CaptureRequest.TONEMAP_MODE);
+            if (is60fps) {
+                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
+                builder.set(CaptureRequest.TONEMAP_CURVE, getCrisp60fpsCurve());
+                if (!sLogged60fps) {
+                    sLogged60fps = true;
+                    Log.i(TAG, "onBuildRequest: applied crisp 60fps zero-haze TONEMAP_CURVE (fps=" + fpsRange + ", intent=" + intent + ")");
+                }
+            } else if (tm == null || tm.intValue() != CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) {
+                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
+                builder.set(CaptureRequest.TONEMAP_CURVE, getCrispCurve());
+            }
+
+            // 2. True 50MP hardware readout + crisp HQ ISP processing for STILL_CAPTURE when 50MP surface is active
+            if (sActive50MP && intent == CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE) {
+                builder.set(CaptureRequest.SENSOR_PIXEL_MODE, CaptureRequest.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
+                builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+                builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                        CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY);
+                builder.set(CaptureRequest.JPEG_QUALITY, Byte.valueOf((byte) 97));
+                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
+                builder.set(CaptureRequest.TONEMAP_CURVE, getCrispCurve());
+                Log.i(TAG, "onBuildRequest: 50MP STILL_CAPTURE -> SENSOR_PIXEL_MODE=MAX_RES, HQ EDGE/NR/ABERRATION, Q97");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "onBuildRequest err: " + t);
+        }
+    }
+
+    /**
+     * Hooked into ConsumerImpl.lambda$pictureProcess$39 right after acquireNextImage().
+     * Returns true if a 50MP hardware JPEG was intercepted & queued for DadaJpegSaver (bypassing APS).
+     */
+    public static boolean interceptJpeg50MP(Image image) {
+        if (image == null) return false;
+        try {
+            if (image.getFormat() != ImageFormat.JPEG || image.getWidth() < HI_RES_MIN_WIDTH) {
+                return false;
+            }
+            final int w = image.getWidth();
+            final int h = image.getHeight();
+            final long ts = image.getTimestamp();
+            Image.Plane[] planes = image.getPlanes();
+            if (planes == null || planes.length == 0) {
+                image.close();
+                return true;
+            }
+            ByteBuffer buf = planes[0].getBuffer();
+            final byte[] jpegBytes = new byte[buf.remaining()];
+            buf.get(jpegBytes);
+            image.close();
+
+            int orientDeg = 0;
+            try {
+                ExifInterface exif = new ExifInterface(new ByteArrayInputStream(jpegBytes));
+                int tag = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+                if (tag == ExifInterface.ORIENTATION_ROTATE_90) orientDeg = 90;
+                else if (tag == ExifInterface.ORIENTATION_ROTATE_180) orientDeg = 180;
+                else if (tag == ExifInterface.ORIENTATION_ROTATE_270) orientDeg = 270;
+            } catch (Throwable ignored) {}
+
+            final int finalOrient = orientDeg;
+            Log.i(TAG, "interceptJpeg50MP: captured " + w + "x" + h + " JPEG (" + jpegBytes.length
+                    + " B, orient=" + finalOrient + "), dispatching to DadaJpegSaver");
+
+            sSaveExec.execute(() -> {
+                try {
+                    Class<?> atCls = Class.forName("android.app.ActivityThread");
+                    Object app = atCls.getMethod("currentApplication").invoke(null);
+                    if (app instanceof Context) {
+                        Context ctx = (Context) app;
+                        Class<?> saverCls = Class.forName(
+                                "com.oplus.camera.util.DadaJpegSaver", true, ctx.getClassLoader());
+                        Method saveM = saverCls.getMethod("save", Context.class, byte[].class, int.class, long.class);
+                        saveM.invoke(null, ctx, jpegBytes, Integer.valueOf(finalOrient), Long.valueOf(ts));
+                    } else {
+                        Log.e(TAG, "interceptJpeg50MP: currentApplication() returned null");
+                    }
+                } catch (Throwable t) {
+                    Log.e(TAG, "interceptJpeg50MP: DadaJpegSaver.save failed", t);
+                }
+            });
+            return true;
+        } catch (Throwable t) {
+            Log.e(TAG, "interceptJpeg50MP err", t);
+            return false;
+        }
+    }
+}
