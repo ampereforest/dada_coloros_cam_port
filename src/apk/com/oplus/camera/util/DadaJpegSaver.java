@@ -347,11 +347,12 @@ public final class DadaJpegSaver {
         double blackCut = 0.0;
         double whiteCeil = 255.0;
 
-        // 2. Build 256-entry neutral-luminance Hasselblad tonal polish LUT (zero digital lift, 1:1 with preview)
+        // 2. Build 256-entry neutral-luminance Hasselblad tonal LUT (matched 1:1 with DadaPreviewStyle GPU shader, zero exposure drop)
         int[] lut = new int[256];
         double invSpan = 1.0 / (whiteCeil - blackCut);
         double gamma = 1.00;
-        double sWeight = natural ? 0.05 : 0.02;
+        // Vibrant: crisp punchy S-curve (+0.14); Natural (HNCS): silky medium-format tonal gradation (-0.06)
+        double sWeight = natural ? -0.06 : 0.14;
         for (int i = 0; i < 256; i++) {
             double u = (i - blackCut) * invSpan;
             if (u < 0.0) u = 0.0;
@@ -364,12 +365,12 @@ public final class DadaJpegSaver {
         }
 
         // 3. Streaming 64-row strip grading + rolling 3-row 3x3 luminance micro-contrast clarity
-        // Authentic Hasselblad HNCS / Find X10 Vibrance: soft chroma roll-off avoids neon red/orange clipping
-        final float baseSatGain = natural ? 1.02f : 1.13f;
-        final float highSatGain = natural ? 1.00f : 1.03f;
-        final float rTint = natural ? 1.01f : 1.00f;
-        final float gTint = 1.00f;
-        final float bTint = natural ? 0.985f : 1.00f;
+        // Exact 1:1 parity with DadaPreviewStyle: clear Hasselblad HNCS (Natural) vs Find X9/X10 Pop (Vibrant)
+        final float baseSatGain = natural ? 0.90f : 1.30f;
+        final float highSatGain = natural ? 0.82f : 1.16f;
+        final float rTint = natural ? 1.024f : 0.996f;
+        final float gTint = natural ? 1.002f : 1.002f;
+        final float bTint = natural ? 0.960f : 1.022f;
         final float invCx = 2.0f / Math.max(1, w);
         final float invCy = 2.0f / Math.max(1, h);
 
@@ -379,9 +380,9 @@ public final class DadaJpegSaver {
         int[][] rgbRing = new int[3][w];
         byte[][] lumaRing = new byte[3][w];
 
-        // Clarity gain: 0.22x (56/256) on crisp 50MP hardware readout, 0.125x (32/256) on 12.5MP
-        final int clarityGain = isHiRes ? 56 : 32;
-        final int clarityClamp = isHiRes ? 22 : 18;
+        // Clarity gain: crisper punch in Vibrant, silky organic micro-contrast in Natural
+        final int clarityGain = isHiRes ? (natural ? 38 : 64) : (natural ? 22 : 42);
+        final int clarityClamp = isHiRes ? 24 : 20;
 
         int inStartY = -1;
         int inRows = 0;
@@ -408,12 +409,13 @@ public final class DadaJpegSaver {
                 int b = lut[c & 0xff];
 
                 float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                // Vibrance-style chroma-aware saturation: boosts muted mid-tones gently while protecting rich reds/blues
+                // Vibrance-style chroma-aware saturation matching DadaPreviewStyle smoothstep(0.35, 0.85, sat)
                 int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
                 int mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
                 float sat = (mx > 4) ? ((float) (mx - mn) / (float) mx) : 0f;
                 float satT = (sat - 0.35f) * 2.0f;
                 if (satT < 0f) satT = 0f; else if (satT > 1f) satT = 1f;
+                satT = satT * satT * (3.0f - 2.0f * satT);
                 float satGain = baseSatGain + (highSatGain - baseSatGain) * satT;
                 float nr = (luma + (r - luma) * satGain) * rTint;
                 float ng = (luma + (g - luma) * satGain) * gTint;
@@ -421,10 +423,10 @@ public final class DadaJpegSaver {
 
                 if (natural) {
                     float dx = (x * invCx) - 1.0f;
-                    float d2 = dx * dx + dy2;
-                    if (d2 > 0.50f) {
-                        float t = Math.min(1.0f, (d2 - 0.50f) * 0.60f);
-                        float vig = 1.0f - (0.08f * t * t);
+                    float dist = (float) Math.sqrt(dx * dx + dy2) * 0.5f;
+                    if (dist > 0.48f) {
+                        float t = Math.min(1.0f, (dist - 0.48f) / 0.47f);
+                        float vig = 1.0f - (0.11f * t * t * (3.0f - 2.0f * t));
                         nr *= vig;
                         ng *= vig;
                         nb *= vig;

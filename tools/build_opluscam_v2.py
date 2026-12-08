@@ -75,8 +75,17 @@ def patch_sdk():
     invoke-static {p0}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->onBuildRequest(Landroid/hardware/camera2/CaptureRequest$Builder;)V"""
     assert old_crbp in crbptxt, "CaptureRequestBuilderProxy.build() anchor not found!"
     crbptxt = crbptxt.replace(old_crbp, new_crbp, 1)
+    old_setp = """    :try_start_0
+    iget-object p0, p0, Lcom/oplus/ocs/camera/metadata/parameter/CaptureRequestBuilderProxy;->mBuilder:Landroid/hardware/camera2/CaptureRequest$Builder;"""
+    new_setp = """    :try_start_0
+    iget-object p0, p0, Lcom/oplus/ocs/camera/metadata/parameter/CaptureRequestBuilderProxy;->mBuilder:Landroid/hardware/camera2/CaptureRequest$Builder;
+
+    invoke-static {p0, p1, p2}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->onSetParameter(Landroid/hardware/camera2/CaptureRequest$Builder;Landroid/hardware/camera2/CaptureRequest$Key;Ljava/lang/Object;)V"""
+    if "DadaCameraEnhancer;->onSetParameter" not in crbptxt:
+        assert old_setp in crbptxt, "CaptureRequestBuilderProxy.setParameter() anchor not found!"
+        crbptxt = crbptxt.replace(old_setp, new_setp, 1)
     crbp.write_text(crbptxt, encoding="utf-8")
-    print("  [OK] Hooked DadaCameraEnhancer.onBuildRequest into CaptureRequestBuilderProxy.build()")
+    print("  [OK] Hooked DadaCameraEnhancer.onBuildRequest + onSetParameter into CaptureRequestBuilderProxy")
 
     # 1b2. Hook DadaCameraEnhancer.onBuildRequest into Util.smali Constrained High-Speed (60fps video) Builder.build()!
     uf = sdk_dir / "smali/com/oplus/ocs/camera/common/util/Util.smali"
@@ -1139,7 +1148,7 @@ def patch_opluscamera_apk():
     out_apk = OUT / "OplusCamera.apk"
     run([ZIPALIGN, "-f", "-P", "16", "4", repack, aligned])
     run([
-        "java", "-Xmx1024M", f"-Djava.io.tmpdir={PROJECT / 'tmp/v96'}",
+        "java", "-Xmx1024M", f"-Djava.io.tmpdir={PROJECT / 'tmp_build'}",
         "-jar", APKSIGNER_JAR, "sign",
         "--ks", KEY_P12,
         "--ks-type", "PKCS12",
@@ -1154,7 +1163,7 @@ def patch_opluscamera_apk():
     ])
     run([ZIPALIGN, "-c", "-P", "16", "4", out_apk])
     v = subprocess.run([
-        "java", "-Xmx1024M", f"-Djava.io.tmpdir={PROJECT / 'tmp/v96'}",
+        "java", "-Xmx1024M", f"-Djava.io.tmpdir={PROJECT / 'tmp_build'}",
         "-jar", str(APKSIGNER_JAR), "verify", "--min-sdk-version", "21", "--verbose", str(out_apk)
     ], capture_output=True, text=True, check=True)
     assert "Verified using v1 scheme (JAR signing): true" in v.stdout
@@ -1253,8 +1262,20 @@ def patch_sdk_rebase():
     run([BAKSMALI, "d", sdk_dir / "dex/classes.dex", "-o", sdk_dir / "smali", "--api", "35"])
 
     hook_probe = sdk_dir / "smali/com/oplus/ocs/camera/metadata/parameter/CaptureRequestBuilderProxy.smali"
-    assert "DadaCameraEnhancer;->onBuildRequest" in hook_probe.read_text(encoding="utf-8"), (
+    crbptxt = hook_probe.read_text(encoding="utf-8")
+    assert "DadaCameraEnhancer;->onBuildRequest" in crbptxt, (
         "base jar has no onBuildRequest hook site — it is not the shipping (patched) jar")
+    if "DadaCameraEnhancer;->onSetParameter" not in crbptxt:
+        old_setp = """    :try_start_0
+    iget-object p0, p0, Lcom/oplus/ocs/camera/metadata/parameter/CaptureRequestBuilderProxy;->mBuilder:Landroid/hardware/camera2/CaptureRequest$Builder;"""
+        new_setp = """    :try_start_0
+    iget-object p0, p0, Lcom/oplus/ocs/camera/metadata/parameter/CaptureRequestBuilderProxy;->mBuilder:Landroid/hardware/camera2/CaptureRequest$Builder;
+
+    invoke-static {p0, p1, p2}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->onSetParameter(Landroid/hardware/camera2/CaptureRequest$Builder;Landroid/hardware/camera2/CaptureRequest$Key;Ljava/lang/Object;)V"""
+        assert old_setp in crbptxt, "CaptureRequestBuilderProxy.setParameter() anchor not found in rebase jar!"
+        crbptxt = crbptxt.replace(old_setp, new_setp, 1)
+        hook_probe.write_text(crbptxt, encoding="utf-8")
+        print("  [OK] Hooked DadaCameraEnhancer.onSetParameter into CaptureRequestBuilderProxy.setParameter()")
 
     util_dir = sdk_dir / "smali/com/oplus/ocs/camera/common/util"
     stale = sorted(util_dir.glob("DadaCameraEnhancer*.smali")) + sorted(util_dir.glob("DadaTelemetry*.smali"))

@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -56,8 +57,47 @@ public final class DadaCameraEnhancer {
     private static volatile boolean sLogged60fps = false;
     private static volatile int sCurrentAeTier = 1; // 0=daylight(+3), 1=indoor(+5), 2=dim(<0.5 EV100, +8)
     private static volatile int sLastAppliedAe = 5;
+    private static volatile int sActiveUserEv = 0; // live user EV offset steps from global EV slider / touch EV (-12..+12)
+    private static final WeakHashMap<CaptureRequest.Builder, Integer> sBuilderUserEv = new WeakHashMap<>();
     private static volatile String sLastPhotoSig = "";
     private static final ExecutorService sSaveExec = Executors.newSingleThreadExecutor();
+
+    /**
+     * Hooked into CaptureRequestBuilderProxy.setParameter(Key, Object):
+     * Records the user's explicit EV bias (from native Global EV slider or touch-AE slider, including 0 on reset)
+     * so onBuildRequest() adds it cleanly on top of our calibrated scene AE baseline (+3/+5/+8) without
+     * runaway accumulation on persistent preview builders and without adaptive AE ever overwriting user EV.
+     */
+    public static void onSetParameter(CaptureRequest.Builder builder, CaptureRequest.Key<?> key, Object val) {
+        if (key == null) return;
+        if (CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION.equals(key)) {
+            int ev = (val instanceof Integer) ? ((Integer) val).intValue() : 0;
+            if (ev < -24) ev = -24;
+            if (ev > 24) ev = 24;
+            sActiveUserEv = ev;
+            if (builder != null) {
+                synchronized (sBuilderUserEv) {
+                    sBuilderUserEv.put(builder, Integer.valueOf(ev));
+                }
+            }
+        }
+    }
+
+    private static int resolveUserEvSteps(CaptureRequest.Builder builder) {
+        if (builder != null) {
+            synchronized (sBuilderUserEv) {
+                Integer rec = sBuilderUserEv.get(builder);
+                if (rec != null) {
+                    return rec.intValue();
+                }
+            }
+            Integer cur = builder.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
+            if (cur != null && cur.intValue() != 0) {
+                return cur.intValue();
+            }
+        }
+        return sActiveUserEv;
+    }
 
     // Qualcomm Spectra CamX hardware LTM & HDR vendor CaptureRequest keys (Camera 0 static caps)
     private static final CaptureRequest.Key<Float> KEY_LTM_CONTRAST =
@@ -167,6 +207,10 @@ public final class DadaCameraEnhancer {
         sIsProMode = "professional_mode".equals(modeName) || "master_mode".equals(modeName);
         sCurrentAeTier = 1;
         sLastAppliedAe = 5;
+        sActiveUserEv = 0;
+        synchronized (sBuilderUserEv) {
+            sBuilderUserEv.clear();
+        }
         sLastPhotoSig = "";
 
         boolean has4kSurface = false;
@@ -493,11 +537,11 @@ public final class DadaCameraEnhancer {
             boolean isStill = (intent == CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
 
             if (sIsNightMode) {
-                // Genuine low-light Night pipeline: +2 AE EV lift (when user hasn't manually biased EV), HQ NR/Edge, shadow-lifting curve
-                Integer aeComp = builder.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
-                if (aeComp == null || aeComp.intValue() == 0) {
-                    builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(2));
-                }
+                // Genuine low-light Night pipeline: +2 base AE EV lift + additive user EV slider, HQ NR/Edge, shadow-lifting curve
+                int userEv = resolveUserEvSteps(builder);
+                int nightAe = Math.max(-24, Math.min(24, 2 + userEv));
+                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(nightAe));
+                sLastAppliedAe = nightAe;
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
                 builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
@@ -523,20 +567,20 @@ public final class DadaCameraEnhancer {
                 safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 25.0f);
             } else {
                 // Unified Photo / Portrait / Hi-Res Hardware ISP Engine (Preview + Still 1:1):
-                // Native Spectra ADRC/LTM/GTM + AutoHDR + MFNR + scene-EV100-adaptive hardware AE
+                // Native Spectra ADRC/LTM/GTM + AutoHDR + MFNR + scene-EV100-adaptive hardware AE + additive user EV slider
                 int tier = resolvePhotoAeTier();
-                int targetAe = (tier == 0) ? 3 : (tier == 1 ? 5 : 8);
+                int baseAe = (tier == 0) ? 3 : (tier == 1 ? 5 : 8);
                 float darkBoost = (tier == 0) ? 42.0f : (tier == 1 ? 58.0f : 70.0f);
                 float contrast = 22.0f;
                 float brightSuppress = (tier == 0) ? 52.0f : (tier == 1 ? 48.0f : 42.0f);
 
-                Integer curAe = builder.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
-                if (curAe == null || curAe.intValue() == 0) {
-                    builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(targetAe));
-                    sLastAppliedAe = targetAe;
-                } else {
-                    sLastAppliedAe = curAe.intValue();
+                int userEv = resolveUserEvSteps(builder);
+                int finalAe = Math.max(-24, Math.min(24, baseAe + userEv));
+                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(finalAe));
+                synchronized (sBuilderUserEv) {
+                    sBuilderUserEv.put(builder, Integer.valueOf(userEv));
                 }
+                sLastAppliedAe = finalAe;
 
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
                 builder.set(CaptureRequest.TONEMAP_CURVE, null);
@@ -554,7 +598,8 @@ public final class DadaCameraEnhancer {
                     builder.set(CaptureRequest.JPEG_QUALITY, Byte.valueOf((byte) 97));
                 }
 
-                String sig = "tier=" + tier + " ae=" + sLastAppliedAe + " dark=" + (int) darkBoost + " intent=" + intent;
+                String sig = "tier=" + tier + " baseAe=" + baseAe + " userEv=" + userEv + " finalAe=" + finalAe
+                        + " dark=" + (int) darkBoost + " intent=" + intent;
                 if (!sig.equals(sLastPhotoSig)) {
                     sLastPhotoSig = sig;
                     Log.i(TAG, "onBuildRequest[V96-ISP]: " + sig + " tm=HQ AutoHDR=1 MFNR=1 iso=" + DadaTelemetry.sLastIso

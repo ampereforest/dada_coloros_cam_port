@@ -125,6 +125,13 @@ public final class DadaCameraConfig {
         W_OVERRIDES.put("com.oplus.camera.front.wide.zoom.min.value", "0.8");
         W_OVERRIDES.put("com.oplus.feature.front.zoom.force.in.hal", "true");
         W_OVERRIDES.put("com.oplus.common.video.default.front.zoom.value", "1.0");
+
+        // 10. Native Find X9/X10 Global EV Top-Bar Toggle ("EV 0.0") & Bottom "Exposure setting" Slider (-2.0..+2.0)
+        W_OVERRIDES.put("com.oplus.global.ev.support", "true");
+        W_OVERRIDES.put("com.oplus.video.global.ev.support", "true");
+        W_OVERRIDES.put("com.oplus.portrait.global.ev.support", "true");
+        W_OVERRIDES.put("com.oplus.high_pixel.global.ev.support", "true");
+        W_OVERRIDES.put("com.oplus.street.global.ev.support", "true");
     }
 
     private DadaCameraConfig() {}
