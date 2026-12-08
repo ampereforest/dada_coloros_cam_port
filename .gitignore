@@ -1,0 +1,17 @@
+# Never commit compiled APKs/JARs, ROM images, or personal captures
+*.apk
+*.jar
+*.img
+*.erofs
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.idsig
+*.log
+__pycache__/
+.DS_Store
+out/
+build*/
+jbuild*/
+live/

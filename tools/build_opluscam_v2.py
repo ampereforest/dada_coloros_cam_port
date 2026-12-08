@@ -13,22 +13,24 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
-PROJECT = Path("/run/media/low/Local Disk/Project1")
-WORK = PROJECT / "work-v90/opluscam_work"
-PMX_MNT = PROJECT / "work-v90/pmx202_mnt"
+PROJECT = Path(os.environ.get("OPLUSCAM_PROJECT_ROOT", Path(__file__).resolve().parents[1]))
+WORK = Path(os.environ.get("OPLUSCAM_WORK_DIR", PROJECT / "work"))
+PMX_MNT = Path(os.environ.get("OPLUSCAM_DONOR_MNT", PROJECT / "donor_mnt"))
 OUT = WORK / "out"
-SDK_JAR = PROJECT / "phase3_work/openeuicc/toolchain/sdk/platforms/android-37.0/android.jar"
-BUILD_TOOLS = PROJECT / "tools/android-sdk/build-tools-37.0.0"
-BAKSMALI = PROJECT / "tools/bin/baksmali"
-SMALI = PROJECT / "tools/bin/smali"
+SDK_JAR = Path(os.environ.get("ANDROID_JAR", PROJECT / "sdk/android.jar"))
+BUILD_TOOLS = Path(os.environ.get("ANDROID_BUILD_TOOLS", PROJECT / "sdk/build-tools"))
+BAKSMALI = Path(os.environ.get("BAKSMALI_BIN", "baksmali"))
+SMALI = Path(os.environ.get("SMALI_BIN", "smali"))
 D8 = BUILD_TOOLS / "d8"
 ZIPALIGN = BUILD_TOOLS / "zipalign"
-APKSIGNER = BUILD_TOOLS / "apksigner"
-KEY_P12 = PROJECT / "KEYS/openeuicc-release.p12"
-KEY_PASS = (PROJECT / "KEYS/openeuicc.pass").read_text().strip()
+APKSIGNER_JAR = BUILD_TOOLS / "lib/apksigner.jar"
+KEY_P12 = Path(os.environ.get("SIGN_KEYSTORE", PROJECT / "keys/release.p12"))
+_PASS_FILE = Path(os.environ.get("SIGN_PASS_FILE", PROJECT / "keys/release.pass"))
+KEY_PASS = os.environ.get("SIGN_KEY_PASS", _PASS_FILE.read_text().strip() if _PASS_FILE.is_file() else "")
 
 
 def run(cmd, **kw):
@@ -36,13 +38,14 @@ def run(cmd, **kw):
     subprocess.run([str(x) for x in cmd], check=True, **kw)
 
 
-def compile_java_to_smali(java_file: Path, out_smali_dir: Path, name: str):
+def compile_java_to_smali(java_file: Path, out_smali_dir: Path, name: str, extra_cp=None):
     tmp = WORK / f"jbuild_{name}"
     if tmp.exists():
         shutil.rmtree(tmp)
     (tmp / "obj").mkdir(parents=True)
     (tmp / "dex").mkdir(parents=True)
-    run(["javac", "--release", "17", "-cp", SDK_JAR, "-d", tmp / "obj", java_file])
+    cp = str(SDK_JAR) if not extra_cp else f"{SDK_JAR}:{extra_cp}"
+    run(["javac", "--release", "17", "-cp", cp, "-d", tmp / "obj", java_file])
     classes = sorted((tmp / "obj").rglob("*.class"))
     run([D8, "--min-api", "34", "--lib", SDK_JAR, "--output", tmp / "dex", *classes])
     run([BAKSMALI, "d", tmp / "dex/classes.dex", "-o", out_smali_dir])
@@ -57,7 +60,7 @@ def patch_sdk():
 
     # 1. Compile DadaTelemetry & DadaCameraEnhancer into sdk smali
     compile_java_to_smali(WORK / "src/DadaTelemetry.java", sdk_dir / "smali", "telemetry")
-    compile_java_to_smali(WORK / "src/DadaCameraEnhancer.java", sdk_dir / "smali", "enhancer")
+    compile_java_to_smali(WORK / "src/DadaCameraEnhancer.java", sdk_dir / "smali", "enhancer", extra_cp=WORK / "jbuild_telemetry/obj")
 
     # 1b. Hook DadaCameraEnhancer.onBuildRequest into CaptureRequestBuilderProxy.build() (zero-haze 60fps video + 50MP MAX_RES)
     crbp = sdk_dir / "smali/com/oplus/ocs/camera/metadata/parameter/CaptureRequestBuilderProxy.smali"
@@ -1136,10 +1139,12 @@ def patch_opluscamera_apk():
     out_apk = OUT / "OplusCamera.apk"
     run([ZIPALIGN, "-f", "-P", "16", "4", repack, aligned])
     run([
-        APKSIGNER, "sign",
+        "java", "-Xmx1024M", f"-Djava.io.tmpdir={PROJECT / 'tmp/v96'}",
+        "-jar", APKSIGNER_JAR, "sign",
         "--ks", KEY_P12,
         "--ks-type", "PKCS12",
         "--ks-pass", f"pass:{KEY_PASS}",
+        "--min-sdk-version", "23",
         "--v1-signing-enabled", "true",
         "--v2-signing-enabled", "true",
         "--v3-signing-enabled", "true",
@@ -1148,8 +1153,10 @@ def patch_opluscamera_apk():
         aligned,
     ])
     run([ZIPALIGN, "-c", "-P", "16", "4", out_apk])
-    v = subprocess.run([str(APKSIGNER), "verify", "--min-sdk-version", "21", "--verbose", str(out_apk)],
-                       capture_output=True, text=True, check=True)
+    v = subprocess.run([
+        "java", "-Xmx1024M", f"-Djava.io.tmpdir={PROJECT / 'tmp/v96'}",
+        "-jar", str(APKSIGNER_JAR), "verify", "--min-sdk-version", "21", "--verbose", str(out_apk)
+    ], capture_output=True, text=True, check=True)
     assert "Verified using v1 scheme (JAR signing): true" in v.stdout
     assert "Verified using v2 scheme (APK Signature Scheme v2): true" in v.stdout
     assert "Verified using v3 scheme (APK Signature Scheme v3): true" in v.stdout
@@ -1223,8 +1230,67 @@ def patch_configs():
     print("  [OK] Wrote out/camera_unit_config (HAL-safe opMode=0 for video_60fps & high_pixel_mode) + PMX110_17.0.1.202 configs")
 
 
+def patch_sdk_rebase():
+    """Refresh only the compiled Java classes on the jar that actually ships on the device.
+
+    The port's jar moved past the `live/` snapshot: `live/com.oplus.camera.unit.sdk.jar`
+    (ff4fee9a...) already carries every hook site (onBuildRequest in CaptureRequestBuilderProxy
+    and the two Util.smali CHS builders, maybeCreate50MPImageReader in SurfacePool,
+    interceptJpeg50MP in ConsumerImpl) because it is an earlier build of this same script.
+    Re-running patch_sdk() against it would insert the hooks a second time, so this path keeps the
+    shipping smali tree byte-identical and only swaps DadaTelemetry / DadaCameraEnhancer.
+    """
+    print("=== [sdk-rebase] Refreshing DadaCameraEnhancer on the shipping jar ===")
+    base_jar = WORK / "live/com.oplus.camera.unit.sdk.jar"
+    base_md5 = hashlib.md5(base_jar.read_bytes()).hexdigest()
+    sdk_dir = WORK / "build_sdk_rebase"
+    if sdk_dir.exists():
+        shutil.rmtree(sdk_dir)
+
+    (sdk_dir / "dex").mkdir(parents=True)
+    with zipfile.ZipFile(base_jar) as z:
+        (sdk_dir / "dex/classes.dex").write_bytes(z.read("classes.dex"))
+    run([BAKSMALI, "d", sdk_dir / "dex/classes.dex", "-o", sdk_dir / "smali", "--api", "35"])
+
+    hook_probe = sdk_dir / "smali/com/oplus/ocs/camera/metadata/parameter/CaptureRequestBuilderProxy.smali"
+    assert "DadaCameraEnhancer;->onBuildRequest" in hook_probe.read_text(encoding="utf-8"), (
+        "base jar has no onBuildRequest hook site — it is not the shipping (patched) jar")
+
+    util_dir = sdk_dir / "smali/com/oplus/ocs/camera/common/util"
+    stale = sorted(util_dir.glob("DadaCameraEnhancer*.smali")) + sorted(util_dir.glob("DadaTelemetry*.smali"))
+    assert stale, "base jar has no prebuilt DadaCameraEnhancer/DadaTelemetry classes"
+    for p in stale:
+        p.unlink()
+    compile_java_to_smali(WORK / "src/DadaTelemetry.java", sdk_dir / "smali", "telemetry")
+    compile_java_to_smali(WORK / "src/DadaCameraEnhancer.java", sdk_dir / "smali", "enhancer", extra_cp=WORK / "jbuild_telemetry/obj")
+
+    run([SMALI, "a", "--api", "35", sdk_dir / "smali", "-o", sdk_dir / "classes.dex"])
+    out_jar = OUT / "com.oplus.camera.unit.sdk.jar"
+    tmp_jar = sdk_dir / "unit_unaligned.jar"
+    shutil.copyfile(base_jar, tmp_jar)
+    run(["zip", "-q", "-0", "-j", "-u", tmp_jar, sdk_dir / "classes.dex"])
+    run([ZIPALIGN, "-f", "-P", "16", "4", tmp_jar, out_jar])
+    run([ZIPALIGN, "-c", "-P", "16", "4", out_jar])
+
+    with zipfile.ZipFile(out_jar) as z:
+        dex = z.read("classes.dex")
+    for needle, want in ((b"onBuildRequest", 4), (b"maybeCreate50MPImageReader", 2)):
+        got = dex.count(needle)
+        assert got >= want, f"rebase dex: {needle.decode()} count {got} < {want}"
+    out_md5 = hashlib.md5(out_jar.read_bytes()).hexdigest()
+    print(f"  [OK] Built {out_jar} ({out_jar.stat().st_size:,} B) from base md5 {base_md5}")
+    print(f"  [OK] rebased jar md5 {out_md5}")
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
+    if "--sdk-rebase" in sys.argv:
+        patch_sdk_rebase()
+        return
+    if "--v96-build" in sys.argv:
+        patch_sdk_rebase()
+        patch_opluscamera_apk()
+        return
     patch_sdk()
     patch_opluscamera_apk()
     patch_configs()

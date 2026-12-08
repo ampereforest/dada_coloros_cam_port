@@ -45,13 +45,77 @@ public final class DadaCameraEnhancer {
 
     private static volatile boolean sActive50MP = false;
     public static volatile boolean sIsNightMode = false;
+    private static volatile boolean sIsProMode = false;
     private static volatile boolean sActive4kSlowMo = false;
     private static volatile int sTargetSlowMoFps = 0;
     private static volatile TonemapCurve sCrispVideoCurve = null;
     private static volatile TonemapCurve sCrisp60fpsCurve = null;
     private static volatile TonemapCurve sNightCurve = null;
+    private static volatile TonemapCurve sStillToneCurve = null;
+    private static final double STILL_LIFT_GAMMA = 0.95;
     private static volatile boolean sLogged60fps = false;
+    private static volatile int sCurrentAeTier = 1; // 0=daylight(+3), 1=indoor(+5), 2=dim(<0.5 EV100, +8)
+    private static volatile int sLastAppliedAe = 5;
+    private static volatile String sLastPhotoSig = "";
     private static final ExecutorService sSaveExec = Executors.newSingleThreadExecutor();
+
+    // Qualcomm Spectra CamX hardware LTM & HDR vendor CaptureRequest keys (Camera 0 static caps)
+    private static final CaptureRequest.Key<Float> KEY_LTM_CONTRAST =
+            new CaptureRequest.Key<Float>("org.quic.camera.ltmDynamicContrast.ltmDynamicContrastStrength", Float.class);
+    private static final CaptureRequest.Key<Float> KEY_LTM_DARK_BOOST =
+            new CaptureRequest.Key<Float>("org.quic.camera.ltmDynamicContrast.ltmDarkBoostStrength", Float.class);
+    private static final CaptureRequest.Key<Float> KEY_LTM_BRIGHT_SUPPRESS =
+            new CaptureRequest.Key<Float>("org.quic.camera.ltmDynamicContrast.ltmBrightSupressStrength", Float.class);
+    private static final CaptureRequest.Key<Integer> KEY_ENABLE_AUTO_HDR =
+            new CaptureRequest.Key<Integer>("org.codeaurora.qcamera3.sessionParameters.EnableAutoHDR", Integer.class);
+    private static final CaptureRequest.Key<Integer> KEY_ENABLE_MFNR =
+            new CaptureRequest.Key<Integer>("org.codeaurora.qcamera3.sessionParameters.enableMFNR", Integer.class);
+
+    private static void safeSetFloat(CaptureRequest.Builder b, CaptureRequest.Key<Float> k, float v) {
+        try { b.set(k, Float.valueOf(v)); } catch (Throwable ignored) {}
+    }
+
+    private static void safeSetInt(CaptureRequest.Builder b, CaptureRequest.Key<Integer> k, int v) {
+        try { b.set(k, Integer.valueOf(v)); } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Computes post-RAW-boost-corrected, scene-EV100-invariant AE tier with wide hysteresis:
+     *   - Daylight   (sceneEv >= 7.5):      tier 0 -> +3 (+0.50 EV), LTM dark=42 / bright=52 (zero blown sky)
+     *   - Indoor     (0.5 <= ev < 7.5):     tier 1 -> +5 (+0.83 EV), LTM dark=58 / bright=48 (1:1 MiuiCamera parity)
+     *   - Very Dim   (sceneEv < 0.5):       tier 2 -> +8 (+1.33 EV), LTM dark=70 / bright=42 (clean low-light shadows)
+     * Front camera stays at tier 0 (+3 / +0.50 EV) to preserve natural facial highlight roll-off.
+     */
+    private static int resolvePhotoAeTier() {
+        if (DadaTelemetry.sIsFrontActive) {
+            return 0;
+        }
+        if (!DadaTelemetry.sHasLiveResult) {
+            return 1; // safe indoor starting tier until first hardware TotalCaptureResult arrives
+        }
+        double expSec = (double) Math.max(10000L, DadaTelemetry.sLastExposureNs) / 1_000_000_000.0;
+        double prb = (double) Math.max(100, DadaTelemetry.sLastPostRawBoost) / 100.0;
+        double effIso = (double) Math.max(50, DadaTelemetry.sLastIso) * prb;
+        double ap = (double) Math.max(1.2f, DadaTelemetry.sLastAperture);
+        // Cancel our own applied AE bias & hardware postRawSensitivityBoost so sceneEv100 tracks true ambient light
+        double measuredEv100 = (Math.log((ap * ap) / expSec) / Math.log(2.0))
+                - (Math.log(effIso / 100.0) / Math.log(2.0));
+        double sceneEv100 = measuredEv100 + (sLastAppliedAe / 6.0);
+
+        int tier = sCurrentAeTier;
+        if (tier == 0) {
+            if (sceneEv100 < 0.2) tier = 2;
+            else if (sceneEv100 < 6.8) tier = 1;
+        } else if (tier == 1) {
+            if (sceneEv100 >= 8.0) tier = 0;
+            else if (sceneEv100 < 0.3) tier = 2;
+        } else {
+            if (sceneEv100 >= 8.0) tier = 0;
+            else if (sceneEv100 >= 1.3) tier = 1;
+        }
+        sCurrentAeTier = tier;
+        return tier;
+    }
 
     private DadaCameraEnhancer() {}
 
@@ -100,6 +164,10 @@ public final class DadaCameraEnhancer {
         } catch (Throwable ignored) {}
 
         sIsNightMode = "night_mode".equals(modeName);
+        sIsProMode = "professional_mode".equals(modeName) || "master_mode".equals(modeName);
+        sCurrentAeTier = 1;
+        sLastAppliedAe = 5;
+        sLastPhotoSig = "";
 
         boolean has4kSurface = false;
         boolean has8000Surface = false;
@@ -161,8 +229,8 @@ public final class DadaCameraEnhancer {
             sActive4kSlowMo = false;
             sTargetSlowMoFps = 0;
         }
-        Log.i(TAG, "sanitizeSessionOpMode: mode=" + modeName + " opMode=" + opMode
-                + " night=" + sIsNightMode + " hi50=" + sActive50MP + " slowFps=" + sTargetSlowMoFps);
+        Log.i(TAG, "sanitizeSessionOpMode[V96]: mode=" + modeName + " opMode=" + opMode
+                + " night=" + sIsNightMode + " pro=" + sIsProMode + " hi50=" + sActive50MP + " slowFps=" + sTargetSlowMoFps);
         return opMode;
     }
 
@@ -184,6 +252,37 @@ public final class DadaCameraEnhancer {
         if (c != null) return c;
         c = buildTonemapCurve(false);
         sCrispVideoCurve = c;
+        return c;
+    }
+
+    /**
+     * Still-capture tone curve: sRGB OETF (linear sensor radiance -> display encoding) raised to
+     * STILL_LIFT_GAMMA. Pins f(0)=0 and f(1)=1 exactly, is monotonic, and amplifies the toe/mids
+     * while compressing the shoulder, so it closes the measured gap without highlight clipping.
+     */
+    public static TonemapCurve getStillToneCurve() {
+        TonemapCurve c = sStillToneCurve;
+        if (c != null) return c;
+        final int n = 33;
+        float[] r = new float[n * 2];
+        float[] g = new float[n * 2];
+        float[] b = new float[n * 2];
+        for (int i = 0; i < n; i++) {
+            double x = (double) i / (double) (n - 1);
+            double srgb = (x <= 0.0031308) ? (12.92 * x) : (1.055 * Math.pow(x, 1.0 / 2.4) - 0.055);
+            if (srgb < 0.0) srgb = 0.0;
+            if (srgb > 1.0) srgb = 1.0;
+            double lifted = Math.pow(srgb, STILL_LIFT_GAMMA);
+            float y = (float) Math.max(0.0, Math.min(1.0, lifted));
+            r[i * 2] = (float) x;
+            g[i * 2] = (float) x;
+            b[i * 2] = (float) x;
+            r[i * 2 + 1] = y;
+            g[i * 2 + 1] = y;
+            b[i * 2 + 1] = y;
+        }
+        c = new TonemapCurve(r, g, b);
+        sStillToneCurve = c;
         return c;
     }
 
@@ -378,7 +477,7 @@ public final class DadaCameraEnhancer {
             Integer intentObj = builder.get(CaptureRequest.CONTROL_CAPTURE_INTENT);
             int intent = (intentObj != null) ? intentObj.intValue() : -1;
 
-            // 1. Universal zero-haze hardware ISP TonemapCurve (detects >=60fps video & Slow-Mo HFR cleanly)
+            // 1. Slow-Mo & 60fps detection
             Range<Integer> fpsRange = builder.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE);
             int targetSlowFps = sTargetSlowMoFps;
             if (targetSlowFps >= 60) {
@@ -389,7 +488,10 @@ public final class DadaCameraEnhancer {
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
             }
             boolean is60fps = (fpsRange != null && fpsRange.getUpper() != null && fpsRange.getUpper().intValue() >= 60);
-            Integer tm = builder.get(CaptureRequest.TONEMAP_MODE);
+            boolean isVideo = (intent == CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD
+                    || intent == CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT);
+            boolean isStill = (intent == CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
+
             if (sIsNightMode) {
                 // Genuine low-light Night pipeline: +2 AE EV lift (when user hasn't manually biased EV), HQ NR/Edge, shadow-lifting curve
                 Integer aeComp = builder.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
@@ -407,22 +509,70 @@ public final class DadaCameraEnhancer {
                     sLogged60fps = true;
                     Log.i(TAG, "onBuildRequest: applied crisp 60fps zero-haze TONEMAP_CURVE (fps=" + fpsRange + ", intent=" + intent + ")");
                 }
-            } else if (tm == null || tm.intValue() != CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) {
+            } else if (isVideo) {
+                // 30fps Video: preserve clean zero-haze hardware ISP tonemap
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
                 builder.set(CaptureRequest.TONEMAP_CURVE, getCrispCurve());
+            } else if (sIsProMode) {
+                // PRO/Master mode: enable native HQ tonemap + clean hardware LTM without touching user's manual exposure
+                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+                builder.set(CaptureRequest.TONEMAP_CURVE, null);
+                safeSetInt(builder, KEY_ENABLE_MFNR, 1);
+                safeSetFloat(builder, KEY_LTM_CONTRAST, 20.0f);
+                safeSetFloat(builder, KEY_LTM_DARK_BOOST, 35.0f);
+                safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 25.0f);
+            } else {
+                // Unified Photo / Portrait / Hi-Res Hardware ISP Engine (Preview + Still 1:1):
+                // Native Spectra ADRC/LTM/GTM + AutoHDR + MFNR + scene-EV100-adaptive hardware AE
+                int tier = resolvePhotoAeTier();
+                int targetAe = (tier == 0) ? 3 : (tier == 1 ? 5 : 8);
+                float darkBoost = (tier == 0) ? 42.0f : (tier == 1 ? 58.0f : 70.0f);
+                float contrast = 22.0f;
+                float brightSuppress = (tier == 0) ? 52.0f : (tier == 1 ? 48.0f : 42.0f);
+
+                Integer curAe = builder.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
+                if (curAe == null || curAe.intValue() == 0) {
+                    builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(targetAe));
+                    sLastAppliedAe = targetAe;
+                } else {
+                    sLastAppliedAe = curAe.intValue();
+                }
+
+                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+                builder.set(CaptureRequest.TONEMAP_CURVE, null);
+                safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 1);
+                safeSetInt(builder, KEY_ENABLE_MFNR, 1);
+                safeSetFloat(builder, KEY_LTM_DARK_BOOST, darkBoost);
+                safeSetFloat(builder, KEY_LTM_CONTRAST, contrast);
+                safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, brightSuppress);
+
+                if (isStill) {
+                    builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
+                    builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+                    builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                            CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY);
+                    builder.set(CaptureRequest.JPEG_QUALITY, Byte.valueOf((byte) 97));
+                }
+
+                String sig = "tier=" + tier + " ae=" + sLastAppliedAe + " dark=" + (int) darkBoost + " intent=" + intent;
+                if (!sig.equals(sLastPhotoSig)) {
+                    sLastPhotoSig = sig;
+                    Log.i(TAG, "onBuildRequest[V96-ISP]: " + sig + " tm=HQ AutoHDR=1 MFNR=1 iso=" + DadaTelemetry.sLastIso
+                            + " prb=" + DadaTelemetry.sLastPostRawBoost);
+                }
             }
 
             // 2. True 50MP hardware readout + crisp HQ ISP processing for STILL_CAPTURE when 50MP surface is active
-            if (sActive50MP && intent == CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE) {
+            if (sActive50MP && isStill) {
                 builder.set(CaptureRequest.SENSOR_PIXEL_MODE, CaptureRequest.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
                 builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
                 builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
                         CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY);
                 builder.set(CaptureRequest.JPEG_QUALITY, Byte.valueOf((byte) 97));
-                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
-                builder.set(CaptureRequest.TONEMAP_CURVE, getCrispCurve());
-                Log.i(TAG, "onBuildRequest: 50MP STILL_CAPTURE -> SENSOR_PIXEL_MODE=MAX_RES, HQ EDGE/NR/ABERRATION, Q97");
+                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+                builder.set(CaptureRequest.TONEMAP_CURVE, null);
+                Log.i(TAG, "onBuildRequest: 50MP STILL_CAPTURE -> SENSOR_PIXEL_MODE=MAX_RES, HQ EDGE/NR/ABERRATION, HQ LTM, Q97");
             }
         } catch (Throwable t) {
             Log.w(TAG, "onBuildRequest err: " + t);

@@ -109,9 +109,10 @@ public final class DadaPreviewStyle {
         sStyleMode = (realStyle != 0) ? 2 : 1;
         try {
             Method m = fg.getClass().getMethod("b", CaptureRequest.Key.class, Object.class);
-            m.invoke(fg, CaptureRequest.TONEMAP_MODE, Integer.valueOf(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE));
-            m.invoke(fg, CaptureRequest.TONEMAP_CURVE, getTonemapCurve(realStyle));
-            Log.i(TAG, "applyToConfig: ISP TONEMAP_CURVE applied for realStyle=" + realStyle
+            // Keep Qualcomm Spectra native ADRC/LTM/GTM active (TONEMAP_MODE_HIGH_QUALITY) —
+            // dual-style Hasselblad color science runs cleanly in GPU preview & DadaJpegSaver without crushing shadows.
+            m.invoke(fg, CaptureRequest.TONEMAP_MODE, Integer.valueOf(CaptureRequest.TONEMAP_MODE_HIGH_QUALITY));
+            Log.i(TAG, "applyToConfig: ISP TONEMAP_MODE_HIGH_QUALITY active for realStyle=" + realStyle
                     + " (arg=" + styleInt + ", mode=" + sStyleMode + (realStyle == 0 ? " Vibrant)" : " Natural)"));
         } catch (Throwable t) {
             Log.w(TAG, "applyToConfig failed", t);
@@ -125,9 +126,8 @@ public final class DadaPreviewStyle {
         sStyleMode = (realStyle != 0) ? 2 : 1;
         try {
             Method m = oneCam.getClass().getMethod("y", CaptureRequest.Key.class, Object.class, boolean.class);
-            m.invoke(oneCam, CaptureRequest.TONEMAP_MODE, Integer.valueOf(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE), Boolean.TRUE);
-            m.invoke(oneCam, CaptureRequest.TONEMAP_CURVE, getTonemapCurve(realStyle), Boolean.TRUE);
-            Log.i(TAG, "applyToOneCamera: LIVE ISP TONEMAP_CURVE switched to realStyle=" + realStyle
+            m.invoke(oneCam, CaptureRequest.TONEMAP_MODE, Integer.valueOf(CaptureRequest.TONEMAP_MODE_HIGH_QUALITY), Boolean.TRUE);
+            Log.i(TAG, "applyToOneCamera: LIVE Hasselblad style switched to realStyle=" + realStyle
                     + " (arg=" + styleInt + ", mode=" + sStyleMode + (realStyle == 0 ? " Vibrant)" : " Natural)"));
         } catch (Throwable t) {
             Log.w(TAG, "applyToOneCamera failed", t);
@@ -206,19 +206,21 @@ public final class DadaPreviewStyle {
                 "\nuniform int uDadaDualStyle;\n"
                 + "vec3 dadaGradePreview(vec3 c, vec2 uv) {\n"
                 + "    if (uDadaDualStyle == 1) {\n"
-                + "        // Vibrant: crisp dehazed contrast + rich lively Hasselblad color volume\n"
+                + "        // Vibrant (Find X10 / Hasselblad): organic rich color volume with soft chroma roll-off, zero shadow crush\n"
                 + "        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
-                + "        vec3 s = mix(vec3(luma), c, 1.38);\n"
-                + "        s = (s - 0.5) * 1.06 + 0.51;\n"
+                + "        float mx = max(c.r, max(c.g, c.b));\n"
+                + "        float mn = min(c.r, min(c.g, c.b));\n"
+                + "        float sat = (mx > 0.001) ? ((mx - mn) / mx) : 0.0;\n"
+                + "        float gain = mix(1.13, 1.03, smoothstep(0.35, 0.85, sat));\n"
+                + "        vec3 s = mix(vec3(luma), c, gain);\n"
                 + "        return clamp(s, 0.0, 1.0);\n"
                 + "    } else if (uDadaDualStyle == 2) {\n"
-                + "        // Natural (HNCS): zero-haze authentic medium-format contrast & refined natural color\n"
+                + "        // Natural (HNCS): refined true-to-life Hasselblad medium-format tonal depth & subtle optical vignette\n"
                 + "        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
-                + "        vec3 s = mix(vec3(luma), c, 1.06);\n"
-                + "        s = (s - 0.5) * 1.12 + 0.49;\n"
-                + "        s = s * vec3(1.02, 1.00, 0.97);\n"
+                + "        vec3 s = mix(vec3(luma), c, 1.02);\n"
+                + "        s = s * vec3(1.01, 1.00, 0.985);\n"
                 + "        float d = length(uv - vec2(0.5));\n"
-                + "        float vig = 1.0 - smoothstep(0.45, 0.88, d) * 0.10;\n"
+                + "        float vig = 1.0 - smoothstep(0.50, 0.92, d) * 0.07;\n"
                 + "        return clamp(s * vig, 0.0, 1.0);\n"
                 + "    }\n"
                 + "    return c;\n"

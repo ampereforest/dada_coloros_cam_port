@@ -1,5 +1,6 @@
 package com.oplus.ocs.camera.common.util;
 
+import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
 import android.util.Log;
@@ -19,6 +20,8 @@ public final class DadaTelemetry {
     public static volatile float sResultZoomRatio = 1.0f;
     public static volatile boolean sIsTeleActive = false;
     public static volatile boolean sIsFrontActive = false;
+    public static volatile boolean sHasLiveResult = false;
+    public static volatile int sLastPostRawBoost = 100;
 
     private DadaTelemetry() {}
 
@@ -36,6 +39,13 @@ public final class DadaTelemetry {
             Float ap = result.get(CaptureResult.LENS_APERTURE);
             if (ap != null && ap > 0.5f) {
                 sLastAperture = ap;
+            }
+            Integer prb = result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
+            if (prb != null && prb >= 100) {
+                sLastPostRawBoost = prb;
+            }
+            if (iso != null && iso > 0 && exp != null && exp > 0L) {
+                sHasLiveResult = true;
             }
             Float fl = result.get(CaptureResult.LENS_FOCAL_LENGTH);
             if (fl != null && fl > 0.5f) {

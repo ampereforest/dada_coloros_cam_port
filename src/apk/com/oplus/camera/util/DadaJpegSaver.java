@@ -342,15 +342,16 @@ public final class DadaJpegSaver {
             }
         }
 
-        // Gentle sRGB-domain veil removal (anchors milky p1 ~20-26 down to crisp ~11-14 without darkening midtones)
-        double blackCut = Math.min(14.0, Math.max(0.0, (p1 - 8.0) * 0.55));
+        // Hardware LTM (ltmDarkBoost + ltmDynamicContrast + ltmBrightSupress + AutoHDR) already delivers
+        // clean black anchor and zero-haze dynamic range; do NOT cut black floor or double-crush shadows here!
+        double blackCut = 0.0;
         double whiteCeil = 255.0;
 
-        // 2. Build 256-entry C-infinity Hermite S-curve tone LUT
+        // 2. Build 256-entry neutral-luminance Hasselblad tonal polish LUT (zero digital lift, 1:1 with preview)
         int[] lut = new int[256];
         double invSpan = 1.0 / (whiteCeil - blackCut);
-        double gamma = natural ? 0.99 : 0.95;
-        double sWeight = natural ? 0.18 : 0.12;
+        double gamma = 1.00;
+        double sWeight = natural ? 0.05 : 0.02;
         for (int i = 0; i < 256; i++) {
             double u = (i - blackCut) * invSpan;
             if (u < 0.0) u = 0.0;
@@ -363,10 +364,12 @@ public final class DadaJpegSaver {
         }
 
         // 3. Streaming 64-row strip grading + rolling 3-row 3x3 luminance micro-contrast clarity
-        final float satGain = natural ? 1.15f : 1.48f;
-        final float rTint = natural ? 1.02f : 1.01f;
+        // Authentic Hasselblad HNCS / Find X10 Vibrance: soft chroma roll-off avoids neon red/orange clipping
+        final float baseSatGain = natural ? 1.02f : 1.13f;
+        final float highSatGain = natural ? 1.00f : 1.03f;
+        final float rTint = natural ? 1.01f : 1.00f;
         final float gTint = 1.00f;
-        final float bTint = natural ? 0.96f : 1.00f;
+        final float bTint = natural ? 0.985f : 1.00f;
         final float invCx = 2.0f / Math.max(1, w);
         final float invCy = 2.0f / Math.max(1, h);
 
@@ -405,6 +408,13 @@ public final class DadaJpegSaver {
                 int b = lut[c & 0xff];
 
                 float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                // Vibrance-style chroma-aware saturation: boosts muted mid-tones gently while protecting rich reds/blues
+                int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                int mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                float sat = (mx > 4) ? ((float) (mx - mn) / (float) mx) : 0f;
+                float satT = (sat - 0.35f) * 2.0f;
+                if (satT < 0f) satT = 0f; else if (satT > 1f) satT = 1f;
+                float satGain = baseSatGain + (highSatGain - baseSatGain) * satT;
                 float nr = (luma + (r - luma) * satGain) * rTint;
                 float ng = (luma + (g - luma) * satGain) * gTint;
                 float nb = (luma + (b - luma) * satGain) * bTint;
@@ -412,9 +422,9 @@ public final class DadaJpegSaver {
                 if (natural) {
                     float dx = (x * invCx) - 1.0f;
                     float d2 = dx * dx + dy2;
-                    if (d2 > 0.45f) {
-                        float t = Math.min(1.0f, (d2 - 0.45f) * 0.65f);
-                        float vig = 1.0f - (0.14f * t * t);
+                    if (d2 > 0.50f) {
+                        float t = Math.min(1.0f, (d2 - 0.50f) * 0.60f);
+                        float vig = 1.0f - (0.08f * t * t);
                         nr *= vig;
                         ng *= vig;
                         nb *= vig;
