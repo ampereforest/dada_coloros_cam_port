@@ -153,6 +153,7 @@ public final class DadaJpegSaver {
             int finalExifOrient = toExifOrientation(orientation);
             String wmStyleApplied = "none";
 
+            String finalFilterApplied = "default";
             boolean isTeleOptical = (!front && z >= 2.50f && rawMax < 8000);
             boolean applyStyle = ("0".equals(dualStyle) || "1".equals(dualStyle) || "2".equals(dualStyle));
             if (applyStyle || watermarkOn || isTeleOptical || front || nightMode) {
@@ -194,6 +195,9 @@ public final class DadaJpegSaver {
                     } else {
                         applyHasselbladStyleInPlace(work, dualStyle);
                     }
+
+                    // Composable 1:1 3D LUT / Film / Hasselblad / B&W Filter grading (matches DadaPreviewStyle live shader)
+                    finalFilterApplied = applyActiveFilterInPlace(work);
 
                     if (watermarkOn) {
                         if (Math.max(work.getWidth(), work.getHeight()) >= 6000) {
@@ -275,6 +279,7 @@ public final class DadaJpegSaver {
             sLastSavedUri = uri;
             sLastSavedMime = "image/jpeg";
             Log.i(TAG, "save: committed " + total + "B uri=" + uri + " style=" + dualStyle
+                    + " filter=" + finalFilterApplied
                     + " night=" + nightMode + " front=" + front + " exifOrient=" + finalExifOrient
                     + " wm=" + watermarkOn + " wmTemplate=" + wmStyleApplied
                     + " iso=" + iso + " exp=" + formatShutter(exposureNs));
@@ -979,6 +984,144 @@ public final class DadaJpegSaver {
             next = tmp;
         }
         Log.i(TAG, "applyNightEnhanceInPlace: enhanced " + w + "x" + h + " low-light shadow lift + denoise");
+    }
+
+    /**
+     * In-place single-row-buffer trilinear 3D LUT (32^3 or 16^3 RGBA) + analytic fallback filter pass.
+     * Matches DadaPreviewStyle GPU viewfinder shader 1:1 and composes cleanly on top of Natural / Vibrant.
+     */
+    private static String applyActiveFilterInPlace(Bitmap bmp) {
+        if (bmp == null) return "default";
+        String name = "default";
+        byte[] lut = null;
+        int dim = 0;
+        int fb = 0;
+        try {
+            Class<?> ps = Class.forName("com.oplus.camera.common.gl.DadaPreviewStyle");
+            Object nmObj = ps.getMethod("getActiveFilterName").invoke(null);
+            if (nmObj instanceof String) name = (String) nmObj;
+            Object rawObj = ps.getMethod("getActiveLutRaw").invoke(null);
+            if (rawObj instanceof byte[]) lut = (byte[]) rawObj;
+            Object dimObj = ps.getMethod("getActiveLutDim").invoke(null);
+            if (dimObj instanceof Integer) dim = ((Integer) dimObj).intValue();
+            Object fbObj = ps.getMethod("getFallbackFilterId").invoke(null);
+            if (fbObj instanceof Integer) fb = ((Integer) fbObj).intValue();
+        } catch (Throwable ignored) {
+            return "default";
+        }
+        if ((lut == null || dim <= 1) && fb <= 0) return "default";
+
+        final int w = bmp.getWidth();
+        final int h = bmp.getHeight();
+        int[] row = new int[w];
+        if (lut != null && dim > 1 && lut.length >= dim * dim * dim * 4) {
+            final float scale = (float) (dim - 1) / 255.0f;
+            final int maxI = dim - 1;
+            final int plane = dim * dim;
+            for (int y = 0; y < h; y++) {
+                bmp.getPixels(row, 0, w, 0, y, w, 1);
+                for (int x = 0; x < w; x++) {
+                    int px = row[x];
+                    float fr = ((px >> 16) & 0xff) * scale;
+                    float fg = ((px >> 8) & 0xff) * scale;
+                    float fbv = (px & 0xff) * scale;
+                    int r0 = (int) fr; int r1 = (r0 < maxI) ? (r0 + 1) : maxI; float dr = fr - r0;
+                    int g0 = (int) fg; int g1 = (g0 < maxI) ? (g0 + 1) : maxI; float dg = fg - g0;
+                    int b0 = (int) fbv; int b1 = (b0 < maxI) ? (b0 + 1) : maxI; float db = fbv - b0;
+
+                    int i000 = (b0 * plane + g0 * dim + r0) * 4;
+                    int i100 = (b0 * plane + g0 * dim + r1) * 4;
+                    int i010 = (b0 * plane + g1 * dim + r0) * 4;
+                    int i110 = (b0 * plane + g1 * dim + r1) * 4;
+                    int i001 = (b1 * plane + g0 * dim + r0) * 4;
+                    int i101 = (b1 * plane + g0 * dim + r1) * 4;
+                    int i011 = (b1 * plane + g1 * dim + r0) * 4;
+                    int i111 = (b1 * plane + g1 * dim + r1) * 4;
+
+                    float or = trilerp(lut, i000, i100, i010, i110, i001, i101, i011, i111, 0, dr, dg, db);
+                    float og = trilerp(lut, i000, i100, i010, i110, i001, i101, i011, i111, 1, dr, dg, db);
+                    float ob = trilerp(lut, i000, i100, i010, i110, i001, i101, i011, i111, 2, dr, dg, db);
+                    int ir = Math.max(0, Math.min(255, (int) (or + 0.5f)));
+                    int ig = Math.max(0, Math.min(255, (int) (og + 0.5f)));
+                    int ib = Math.max(0, Math.min(255, (int) (ob + 0.5f)));
+                    row[x] = (px & 0xff000000) | (ir << 16) | (ig << 8) | ib;
+                }
+                bmp.setPixels(row, 0, w, 0, y, w, 1);
+            }
+            Log.i(TAG, "applyActiveFilterInPlace: applied 3D LUT " + name + " (" + dim + "^3) to " + w + "x" + h);
+            return name + "(" + dim + "^3)";
+        }
+
+        for (int y = 0; y < h; y++) {
+            bmp.getPixels(row, 0, w, 0, y, w, 1);
+            for (int x = 0; x < w; x++) {
+                int px = row[x];
+                float r = ((px >> 16) & 0xff) / 255.0f;
+                float g = ((px >> 8) & 0xff) / 255.0f;
+                float b = (px & 0xff) / 255.0f;
+                float or = r, og = g, ob = b;
+                if (fb == 1) {
+                    float lum = 0.30f * r + 0.59f * g + 0.11f * b;
+                    float sc = lum * lum * (3.0f - 2.0f * lum);
+                    lum = lum + (sc - lum) * 0.35f;
+                    or = og = ob = lum;
+                } else if (fb == 2) {
+                    float wr = r * 1.10f + 0.02f, wg = g * 1.02f + 0.01f, wb = b * 0.84f;
+                    float lum = 0.2126f * wr + 0.7152f * wg + 0.0722f * wb;
+                    or = lum + (wr - lum) * 1.08f; og = lum + (wg - lum) * 1.08f; ob = lum + (wb - lum) * 1.08f;
+                } else if (fb == 3) {
+                    float kr = r * 0.88f, kg = g * 1.01f + 0.01f, kb = b * 1.14f + 0.02f;
+                    float lum = 0.2126f * kr + 0.7152f * kg + 0.0722f * kb;
+                    or = lum + (kr - lum) * 0.85f; og = lum + (kg - lum) * 0.85f; ob = lum + (kb - lum) * 0.85f;
+                } else if (fb == 4) {
+                    float er = r * 0.92f, eg = g * 1.08f + 0.015f, eb = b * 0.96f + 0.01f;
+                    float lum = 0.2126f * er + 0.7152f * eg + 0.0722f * eb;
+                    or = lum + (er - lum) * 1.12f; og = lum + (eg - lum) * 1.12f; ob = lum + (eb - lum) * 1.12f;
+                } else if (fb == 5) {
+                    r = r + (r * r * (3.0f - 2.0f * r) - r) * 0.28f;
+                    g = g + (g * g * (3.0f - 2.0f * g) - g) * 0.28f;
+                    b = b + (b * b * (3.0f - 2.0f * b) - b) * 0.28f;
+                    float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    or = lum + (r - lum) * 1.38f; og = lum + (g - lum) * 1.38f; ob = lum + (b - lum) * 1.38f;
+                } else if (fb == 6) {
+                    or = (r + (0.5f - r) * -0.04f) * 0.90f + 0.07f;
+                    og = (g + (0.5f - g) * -0.04f) * 0.90f + 0.055f;
+                    ob = (b + (0.5f - b) * -0.04f) * 0.90f + 0.06f;
+                } else if (fb == 7) {
+                    float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    or = (lum + (r - lum) * 0.72f) * 1.16f + 0.04f * (1.0f - lum);
+                    og = (lum + (g - lum) * 0.72f) * 1.01f + 0.09f * (1.0f - lum);
+                    ob = (lum + (b - lum) * 0.72f) * 0.74f + 0.12f * (1.0f - lum);
+                }
+                int ir = Math.max(0, Math.min(255, (int) (or * 255.0f + 0.5f)));
+                int ig = Math.max(0, Math.min(255, (int) (og * 255.0f + 0.5f)));
+                int ib = Math.max(0, Math.min(255, (int) (ob * 255.0f + 0.5f)));
+                row[x] = (px & 0xff000000) | (ir << 16) | (ig << 8) | ib;
+            }
+            bmp.setPixels(row, 0, w, 0, y, w, 1);
+        }
+        Log.i(TAG, "applyActiveFilterInPlace: applied fallback #" + fb + " (" + name + ") to " + w + "x" + h);
+        return name + "(fb" + fb + ")";
+    }
+
+    private static float trilerp(byte[] lut, int i000, int i100, int i010, int i110,
+                                 int i001, int i101, int i011, int i111,
+                                 int ch, float dr, float dg, float db) {
+        float c000 = lut[i000 + ch] & 0xff;
+        float c100 = lut[i100 + ch] & 0xff;
+        float c010 = lut[i010 + ch] & 0xff;
+        float c110 = lut[i110 + ch] & 0xff;
+        float c001 = lut[i001 + ch] & 0xff;
+        float c101 = lut[i101 + ch] & 0xff;
+        float c011 = lut[i011 + ch] & 0xff;
+        float c111 = lut[i111 + ch] & 0xff;
+        float c00 = c000 + (c100 - c000) * dr;
+        float c10 = c010 + (c110 - c010) * dr;
+        float c01 = c001 + (c101 - c001) * dr;
+        float c11 = c011 + (c111 - c011) * dr;
+        float c0 = c00 + (c10 - c00) * dg;
+        float c1 = c01 + (c11 - c01) * dg;
+        return c0 + (c1 - c0) * db;
     }
 
     private static int toExifOrientation(int degrees) {

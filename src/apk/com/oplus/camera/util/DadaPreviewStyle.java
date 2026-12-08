@@ -1,14 +1,33 @@
 package com.oplus.camera.common.gl;
 
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Rect;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.TonemapCurve;
+import android.opengl.EGL14;
+import android.opengl.EGLContext;
 import android.opengl.GLES20;
+import android.opengl.GLUtils;
 import android.opengl.Matrix;
+import android.os.SystemClock;
 import android.util.Log;
-import android.util.SparseIntArray;
+import android.util.SparseArray;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 /**
  * dada v7: Real-time Hardware ISP + GPU Hasselblad Dual Picture Style live viewfinder grading.
@@ -26,9 +45,977 @@ public final class DadaPreviewStyle {
 
     // -1 = uninitialized (lazy read from DataManager), 1 = Vibrant ("0"), 2 = Natural ("1"/"2")
     private static volatile int sStyleMode = -1;
-    private static final SparseIntArray sUniformLocCache = new SparseIntArray(16);
+    private static final SparseArray<int[]> sUniformLocCache = new SparseArray<int[]>(16);
     private static volatile TonemapCurve sVibrantCurve = null;
     private static volatile TonemapCurve sNaturalCurve = null;
+
+    // Real-time 3D LUT filter state (shared 1:1 with DadaJpegSaver, composable on top of Vibrant/Natural)
+    private static final int LUT_TEX_UNIT = 7;
+    private static volatile String sActiveFilter = "default";
+    private static volatile byte[] sActiveLutRaw = null;
+    private static volatile ByteBuffer sActiveLutStrip = null;
+    private static volatile int sActiveLutDim = 0;
+    private static volatile int sFallbackFilterId = 0;
+    private static volatile int sFilterGen = 0;
+    private static int sLutTexId = 0;
+    private static int sUploadedGen = -1;
+    private static EGLContext sUploadedCtx = null;
+    private static final int[] sPrevActiveTex = new int[1];
+    private static final HashMap<String, String> LUT_ALIASES = new HashMap<String, String>();
+    private static final LinkedHashMap<String, LutEntry> sLutCache =
+            new LinkedHashMap<String, LutEntry>(24, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, LutEntry> eldest) {
+                    return size() > 24;
+                }
+            };
+    private static final HashMap<String, Boolean> sLutMissing = new HashMap<String, Boolean>();
+
+    private static final class LutEntry {
+        final byte[] raw;
+        final ByteBuffer strip;
+        final int dim;
+        LutEntry(byte[] raw, ByteBuffer strip, int dim) {
+            this.raw = raw;
+            this.strip = strip;
+            this.dim = dim;
+        }
+    }
+
+    static {
+        LUT_ALIASES.put("fuji_cc.bin", "type_fuji_chrome");
+        LUT_ALIASES.put("fuji-nc.bin", "fuji.cube.rgb.bin");
+        LUT_ALIASES.put("fuji-proneghi.bin", "fuji-eterna-v2.cube.rgb.bin");
+        LUT_ALIASES.put("blackandwhite_hc_normal.bin", "blackandwhite.cube.rgb.bin");
+        LUT_ALIASES.put("blackandwhite_hc_hdr_normal.bin", "blackandwhite.cube.rgb.bin");
+        LUT_ALIASES.put("blackandwhite_hc_sdr.bin", "blackandwhite.cube.rgb.bin");
+        LUT_ALIASES.put("portra400_sdr_gen_a_1.bin", "Serenity.cube.rgb.bin");
+        LUT_ALIASES.put("positive_sdr_gen_a_1.bin", "Radiance.cube.rgb.bin");
+        LUT_ALIASES.put("dl_a_moneyball.bin", "DL_D_G4.cube.rgb.bin");
+        LUT_ALIASES.put("dl_b_inception.bin", "DL_L_B6.cube.rgb.bin");
+        LUT_ALIASES.put("dl_c_r3_80.bin", "fuji-eterna-v2.cube.rgb.bin");
+        LUT_ALIASES.put("ccd_cold", "Cold.cube.rgb.bin");
+        LUT_ALIASES.put("ccd_warm", "vivid-warm.cube.rgb.bin");
+        LUT_ALIASES.put("ccd_classic", "fuji.cube.rgb.bin");
+    }
+
+    public static String getActiveFilterName() { return sActiveFilter; }
+    public static byte[] getActiveLutRaw() { return sActiveLutRaw; }
+    public static int getActiveLutDim() { return sActiveLutDim; }
+    public static int getFallbackFilterId() { return sFallbackFilterId; }
+
+    private static Context getAppContext() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) return (Context) app;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static byte[] readAllBytes(InputStream in) {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(131072);
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                baos.write(buf, 0, n);
+            }
+            return baos.toByteArray();
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            try { in.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static byte[] openLutBytes(Context ctx, String name) {
+        if (name == null || name.isEmpty()) return null;
+        if (ctx != null) {
+            try {
+                return readAllBytes(ctx.getAssets().open("dada_luts/" + name));
+            } catch (Throwable ignored) {}
+        }
+        File f = new File("/odm/etc/camera/filters_lut/" + name);
+        if (f.isFile() && f.canRead()) {
+            try {
+                return readAllBytes(new FileInputStream(f));
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static ByteBuffer buildStripBuffer(byte[] raw, int dim) {
+        int stripW = dim * dim;
+        ByteBuffer bb = ByteBuffer.allocateDirect(stripW * dim * 4);
+        byte[] tmp = new byte[stripW * dim * 4];
+        for (int b = 0; b < dim; b++) {
+            int bOffSrc = b * dim * dim;
+            int bOffDstX = b * dim;
+            for (int g = 0; g < dim; g++) {
+                int srcRow = (bOffSrc + g * dim) * 4;
+                int dstRow = (g * stripW + bOffDstX) * 4;
+                for (int r = 0; r < dim; r++) {
+                    int si = srcRow + r * 4;
+                    int di = dstRow + r * 4;
+                    tmp[di]     = raw[si];
+                    tmp[di + 1] = raw[si + 1];
+                    tmp[di + 2] = raw[si + 2];
+                    tmp[di + 3] = (byte) 0xFF;
+                }
+            }
+        }
+        bb.put(tmp);
+        bb.position(0);
+        return bb;
+    }
+
+    private static int classifyFallbackFilter(String lower) {
+        if (lower.contains("bw") || lower.contains("b-w") || lower.contains("b_w")
+                || lower.contains("mono") || lower.contains("blackandwhite") || lower.contains("black_and_white")
+                || lower.contains("gray") || lower.contains("grey") || lower.contains("acros")
+                || lower.contains("delta400") || lower.contains("2010") || lower.contains("silver")) {
+            return 1; // Classic high-contrast B&W
+        }
+        if (lower.contains("black_gold") || lower.contains("black-gold") || lower.contains("cyber")
+                || lower.contains("neon") || lower.contains("nightcity") || lower.contains("yellow-blue")) {
+            return 7; // Teal & Amber Black-Gold
+        }
+        if (lower.contains("emerald") || lower.contains("green") || lower.contains("eterna")
+                || lower.contains("forest") || lower.contains("fuji-nc") || lower.contains("hideaki")
+                || lower.contains("bowu") || lower.contains("lvtu")) {
+            return 4; // Hasselblad Emerald / Film Green
+        }
+        if (lower.contains("cold") || lower.contains("cool") || lower.contains("seren")
+                || lower.contains("chrome") || lower.contains("fuji_cc") || lower.contains("blue")
+                || lower.contains("nordic") || lower.contains("misty") || lower.contains("ice")) {
+            return 3; // Cool Serenity / Classic Chrome
+        }
+        if (lower.contains("warm") || lower.contains("radian") || lower.contains("portra")
+                || lower.contains("posit") || lower.contains("retro") || lower.contains("vintage")
+                || lower.contains("valencia") || lower.contains("jiari") || lower.contains("sun")
+                || lower.contains("amber") || lower.contains("gold") || lower.contains("fall")
+                || lower.contains("1994") || lower.contains("ccd") || lower.contains("film")
+                || lower.contains("kodak") || lower.contains("fuji")) {
+            return 2; // Warm Radiance / Analog Film
+        }
+        if (lower.contains("vivid") || lower.contains("pop") || lower.contains("clarendon")
+                || lower.contains("velvia") || lower.contains("bright") || lower.contains("food")
+                || lower.contains("juno") || lower.contains("land")) {
+            return 5; // Vivid Pop
+        }
+        if (lower.contains("soft") || lower.contains("sweet") || lower.contains("candy")
+                || lower.contains("delight") || lower.contains("mellow") || lower.contains("alice")
+                || lower.contains("pretty") || lower.contains("adorable") || lower.contains("pastel")
+                || lower.contains("pink") || lower.contains("peach") || lower.contains("fresh")) {
+            return 6; // Soft Pastel Glow
+        }
+        return 2; // Distinct warm film tint so every non-default filter visibly grades
+    }
+
+    private static String normalizeFilterToken(String filterType) {
+        if (filterType == null) return "";
+        String token = filterType.trim();
+        int comma = token.indexOf(',');
+        if (comma > 0) token = token.substring(0, comma).trim();
+        int slash = token.lastIndexOf('/');
+        if (slash >= 0) token = token.substring(slash + 1);
+        return token;
+    }
+
+    private static boolean isDefaultFilterToken(String trimmed) {
+        return trimmed == null || trimmed.isEmpty()
+                || "default".equalsIgnoreCase(trimmed)
+                || "original".equalsIgnoreCase(trimmed)
+                || "none".equalsIgnoreCase(trimmed);
+    }
+
+    private static LutEntry resolveLutEntry(Context ctx, String token) {
+        if (token == null || token.isEmpty()) return null;
+        synchronized (sLutCache) {
+            LutEntry cached = sLutCache.get(token);
+            if (cached != null) return cached;
+            if (Boolean.TRUE.equals(sLutMissing.get(token))) return null;
+        }
+        Context useCtx = (ctx != null) ? ctx : getAppContext();
+        String lower = token.toLowerCase(Locale.US);
+        byte[] raw = openLutBytes(useCtx, token);
+        if (raw == null) {
+            String alias = LUT_ALIASES.get(lower);
+            if (alias != null) raw = openLutBytes(useCtx, alias);
+        }
+        if (raw == null && !lower.endsWith(".bin")) {
+            raw = openLutBytes(useCtx, token + ".cube.rgb.bin");
+        }
+        int dim = 0;
+        if (raw != null) {
+            if (raw.length == 32 * 32 * 32 * 4) dim = 32;
+            else if (raw.length == 16 * 16 * 16 * 4) dim = 16;
+        }
+        if (dim > 0) {
+            LutEntry entry = new LutEntry(raw, buildStripBuffer(raw, dim), dim);
+            synchronized (sLutCache) {
+                sLutCache.put(token, entry);
+            }
+            return entry;
+        }
+        if (useCtx != null) {
+            synchronized (sLutCache) {
+                sLutMissing.put(token, Boolean.TRUE);
+            }
+        }
+        return null;
+    }
+
+    /** Hooked into FilterPresenter (Lbg/v;->updateFilterParam): syncs active filter to both GL preview & DadaJpegSaver. */
+    public static void setActiveFilter(String filterType) {
+        if (filterType == null) filterType = "default";
+        String trimmed = filterType.trim();
+        if (isDefaultFilterToken(trimmed)) {
+            if (!"default".equals(sActiveFilter) || sActiveLutDim != 0 || sFallbackFilterId != 0) {
+                sActiveFilter = "default";
+                sActiveLutRaw = null;
+                sActiveLutStrip = null;
+                sActiveLutDim = 0;
+                sFallbackFilterId = 0;
+                sFilterGen++;
+                Log.i(TAG, "setActiveFilter: reset -> default");
+            }
+            return;
+        }
+        if (trimmed.equals(sActiveFilter)) return;
+
+        String token = normalizeFilterToken(trimmed);
+        String lower = token.toLowerCase(Locale.US);
+        LutEntry entry = resolveLutEntry(null, token);
+
+        sActiveFilter = trimmed;
+        if (entry != null) {
+            sActiveLutRaw = entry.raw;
+            sActiveLutStrip = entry.strip;
+            sActiveLutDim = entry.dim;
+            sFallbackFilterId = 0;
+            sFilterGen++;
+            Log.i(TAG, "setActiveFilter: " + trimmed + " -> 3D LUT " + entry.dim + "^3 loaded");
+        } else {
+            sActiveLutRaw = null;
+            sActiveLutStrip = null;
+            sActiveLutDim = 0;
+            sFallbackFilterId = classifyFallbackFilter(lower);
+            sFilterGen++;
+            Log.i(TAG, "setActiveFilter: " + trimmed + " -> analytic fallback #" + sFallbackFilterId);
+        }
+    }
+
+    // Live 96x96 ungraded camera snapshot shared safely across EGL contexts (active ONLY while Filter panel is open)
+    private static final int SNAP_SZ = 96;
+    private static volatile long sLastThumbDrawMs = 0L;
+    private static volatile long sLastSnapMs = 0L;
+    private static volatile int sSnapGen = 0;
+    private static final Object sSnapLock = new Object();
+    private static byte[] sSnapPixels = null;
+    private static ByteBuffer sSnapReadBuf = null;
+    private static EGLContext sSnapCtx = null;
+    private static int sSnapFbo = 0;
+    private static int sSnapTex = 0;
+    private static int sSnapProg = 0;
+    private static int sSnapPosLoc = -1;
+    private static int sSnapUvLoc = -1;
+    private static int sSnapTexLoc = -1;
+    private static int sSnapMatLoc = -1;
+    private static final float[] sLastTexMat = new float[] {
+            1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1
+    };
+    private static volatile boolean sHasTexMat = false;
+    private static int sThumbSnapTex = 0;
+    private static int sThumbSnapGen = -1;
+    private static ByteBuffer sThumbUploadBuf = null;
+    private static boolean sThumbLoggedLive = false;
+
+    private static final String SNAP_VS =
+            "attribute vec2 aPos;\n"
+            + "attribute vec2 aUv;\n"
+            + "uniform mat4 uTexMat;\n"
+            + "varying vec2 vUv;\n"
+            + "void main() {\n"
+            + "    vUv = (uTexMat * vec4(aUv, 0.0, 1.0)).xy;\n"
+            + "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
+            + "}\n";
+
+    private static final String SNAP_FS =
+            "#extension GL_OES_EGL_image_external : require\n"
+            + "precision mediump float;\n"
+            + "uniform samplerExternalOES uOes;\n"
+            + "varying vec2 vUv;\n"
+            + "void main() {\n"
+            + "    gl_FragColor = vec4(texture2D(uOes, clamp(vUv, 0.0, 1.0)).rgb, 1.0);\n"
+            + "}\n";
+
+    private static void maybeCaptureLiveThumbSnap(int callerProg) {
+        long now = SystemClock.uptimeMillis();
+        if (now - sLastThumbDrawMs > 450L) return;
+        if (now - sLastSnapMs < 120L) return;
+        EGLContext curCtx = EGL14.eglGetCurrentContext();
+        if (curCtx == null || curCtx.equals(EGL14.EGL_NO_CONTEXT)) return;
+
+        int[] prevActive = new int[1];
+        int[] prevOes = new int[1];
+        GLES20.glGetIntegerv(GLES20.GL_ACTIVE_TEXTURE, prevActive, 0);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, prevOes, 0);
+        int oesTex = prevOes[0];
+        if (oesTex <= 0) {
+            GLES20.glActiveTexture(prevActive[0] != 0 ? prevActive[0] : GLES20.GL_TEXTURE0);
+            return;
+        }
+        sLastSnapMs = now;
+
+        int[] prevFbo = new int[1];
+        int[] prevVp = new int[4];
+        int[] prevVbo = new int[1];
+        int[] prevTex2d = new int[1];
+        GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, prevFbo, 0);
+        GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, prevVp, 0);
+        GLES20.glGetIntegerv(GLES20.GL_ARRAY_BUFFER_BINDING, prevVbo, 0);
+        GLES20.glGetIntegerv(GLES20.GL_TEXTURE_BINDING_2D, prevTex2d, 0);
+        boolean wasScissor = GLES20.glIsEnabled(GLES20.GL_SCISSOR_TEST);
+        boolean wasBlend = GLES20.glIsEnabled(GLES20.GL_BLEND);
+        boolean wasDepth = GLES20.glIsEnabled(GLES20.GL_DEPTH_TEST);
+        boolean wasCull = GLES20.glIsEnabled(GLES20.GL_CULL_FACE);
+
+        try {
+            if (!curCtx.equals(sSnapCtx)) {
+                sSnapCtx = curCtx;
+                sSnapFbo = 0;
+                sSnapTex = 0;
+                sSnapProg = 0;
+            }
+            ensureThumbBuffers();
+            if (sSnapFbo == 0) {
+                int[] ids = new int[1];
+                GLES20.glGenFramebuffers(1, ids, 0);
+                sSnapFbo = ids[0];
+                GLES20.glGenTextures(1, ids, 0);
+                sSnapTex = ids[0];
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sSnapTex);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, SNAP_SZ, SNAP_SZ, 0,
+                        GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
+            }
+            if (sSnapProg == 0) {
+                int vs = compileThumbShader(GLES20.GL_VERTEX_SHADER, SNAP_VS);
+                int fs = compileThumbShader(GLES20.GL_FRAGMENT_SHADER, SNAP_FS);
+                if (vs != 0 && fs != 0) {
+                    int p = GLES20.glCreateProgram();
+                    GLES20.glAttachShader(p, vs);
+                    GLES20.glAttachShader(p, fs);
+                    GLES20.glLinkProgram(p);
+                    GLES20.glDeleteShader(vs);
+                    GLES20.glDeleteShader(fs);
+                    int[] ok = new int[1];
+                    GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, ok, 0);
+                    if (ok[0] != 0) {
+                        sSnapProg = p;
+                        sSnapPosLoc = GLES20.glGetAttribLocation(p, "aPos");
+                        sSnapUvLoc = GLES20.glGetAttribLocation(p, "aUv");
+                        sSnapTexLoc = GLES20.glGetUniformLocation(p, "uOes");
+                        sSnapMatLoc = GLES20.glGetUniformLocation(p, "uTexMat");
+                    } else {
+                        GLES20.glDeleteProgram(p);
+                    }
+                }
+            }
+            if (sSnapProg != 0 && sSnapFbo != 0 && sSnapTex != 0) {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, sSnapFbo);
+                GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                        GLES20.GL_TEXTURE_2D, sSnapTex, 0);
+                if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                    GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+                    GLES20.glDisable(GLES20.GL_BLEND);
+                    GLES20.glDisable(GLES20.GL_DEPTH_TEST);
+                    GLES20.glDisable(GLES20.GL_CULL_FACE);
+                    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
+                    GLES20.glViewport(0, 0, SNAP_SZ, SNAP_SZ);
+                    GLES20.glUseProgram(sSnapProg);
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                    GLES20.glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTex);
+                    if (sSnapTexLoc >= 0) GLES20.glUniform1i(sSnapTexLoc, 0);
+                    if (sSnapMatLoc >= 0) {
+                        float[] m = new float[16];
+                        synchronized (sLastTexMat) {
+                            System.arraycopy(sLastTexMat, 0, m, 0, 16);
+                        }
+                        GLES20.glUniformMatrix4fv(sSnapMatLoc, 1, false, m, 0);
+                    }
+                    if (sSnapPosLoc >= 0) {
+                        GLES20.glEnableVertexAttribArray(sSnapPosLoc);
+                        sThumbPosBuf.position(0);
+                        GLES20.glVertexAttribPointer(sSnapPosLoc, 2, GLES20.GL_FLOAT, false, 0, sThumbPosBuf);
+                    }
+                    if (sSnapUvLoc >= 0) {
+                        GLES20.glEnableVertexAttribArray(sSnapUvLoc);
+                        sThumbCropUvBuf.position(0);
+                        GLES20.glVertexAttribPointer(sSnapUvLoc, 2, GLES20.GL_FLOAT, false, 0, sThumbCropUvBuf);
+                    }
+                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+                    if (sSnapReadBuf == null) {
+                        sSnapReadBuf = ByteBuffer.allocateDirect(SNAP_SZ * SNAP_SZ * 4);
+                    }
+                    sSnapReadBuf.position(0);
+                    GLES20.glPixelStorei(GLES20.GL_PACK_ALIGNMENT, 1);
+                    GLES20.glReadPixels(0, 0, SNAP_SZ, SNAP_SZ, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, sSnapReadBuf);
+                    synchronized (sSnapLock) {
+                        if (sSnapPixels == null) sSnapPixels = new byte[SNAP_SZ * SNAP_SZ * 4];
+                        sSnapReadBuf.position(0);
+                        sSnapReadBuf.get(sSnapPixels);
+                        sSnapGen++;
+                    }
+                }
+                GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                        GLES20.GL_TEXTURE_2D, 0, 0);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "maybeCaptureLiveThumbSnap err: " + t);
+        } finally {
+            if (sSnapPosLoc >= 0) GLES20.glDisableVertexAttribArray(sSnapPosLoc);
+            if (sSnapUvLoc >= 0) GLES20.glDisableVertexAttribArray(sSnapUvLoc);
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFbo[0]);
+            GLES20.glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, prevVbo[0]);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, prevTex2d[0]);
+            GLES20.glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTex);
+            GLES20.glActiveTexture(prevActive[0] != 0 ? prevActive[0] : GLES20.GL_TEXTURE0);
+            if (wasScissor) GLES20.glEnable(GLES20.GL_SCISSOR_TEST); else GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+            if (wasBlend) GLES20.glEnable(GLES20.GL_BLEND); else GLES20.glDisable(GLES20.GL_BLEND);
+            if (wasDepth) GLES20.glEnable(GLES20.GL_DEPTH_TEST); else GLES20.glDisable(GLES20.GL_DEPTH_TEST);
+            if (wasCull) GLES20.glEnable(GLES20.GL_CULL_FACE); else GLES20.glDisable(GLES20.GL_CULL_FACE);
+            GLES20.glUseProgram(callerProg);
+        }
+    }
+
+    // ---- Pure-GLES20 Live 3D-LUT Filter Carousel Atlas Renderer (IpuFilterSdk.drawFiltersFrameMap) ----
+    private static final int GL_TEXTURE_EXTERNAL_OES = 0x8D65;
+    private static final int GL_TEXTURE_BINDING_EXTERNAL_OES = 0x8D67;
+    private static EGLContext sThumbCtx = null;
+    private static int sThumbFbo = 0;
+    private static int sThumbProgOes = 0;
+    private static int sThumbProg2d = 0;
+    private static int sThumbProgGrad = 0;
+    private static int sThumbDummyTex = 0;
+    private static int sThumbBmpTex = 0;
+    private static final HashMap<String, int[]> sThumbLutTexMap = new HashMap<String, int[]>(); // token -> {texId, dim}
+    private static final HashMap<Integer, int[]> sThumbLocMap = new HashMap<Integer, int[]>();
+    private static FloatBuffer sThumbPosBuf = null;
+    private static FloatBuffer sThumbUvBuf = null;
+    private static FloatBuffer sThumbCropUvBuf = null;
+    private static String sThumbLoggedSig = null;
+
+    private static final String THUMB_VS =
+            "attribute vec2 aPos;\n"
+            + "attribute vec2 aUv;\n"
+            + "varying vec2 vUv;\n"
+            + "void main() {\n"
+            + "    vUv = aUv;\n"
+            + "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
+            + "}\n";
+
+    private static String buildThumbFs(int mode) {
+        // mode: 0 = OES, 1 = 2D, 2 = synthetic studio gradient fallback
+        String header = (mode == 0)
+                ? "#extension GL_OES_EGL_image_external : require\nprecision mediump float;\nuniform samplerExternalOES uInTex;\n"
+                : "precision mediump float;\n" + (mode == 1 ? "uniform sampler2D uInTex;\n" : "");
+        String sampleExpr = (mode == 2)
+                ? "vec3(0.22 + 0.62 * vUv.x, 0.28 + 0.48 * vUv.y, 0.40 + 0.45 * (1.0 - vUv.x))"
+                : "texture2D(uInTex, vUv).rgb";
+        return header
+                + "uniform sampler2D uDadaFilterLut;\n"
+                + "uniform int uDadaDualStyle;\n"
+                + "uniform int uDadaLutDim;\n"
+                + "uniform int uDadaFilterFallback;\n"
+                + "varying vec2 vUv;\n"
+                + "vec3 dadaApplyFilterThumb(vec3 c) {\n"
+                + "    if (uDadaLutDim > 1) {\n"
+                + "        float fN = float(uDadaLutDim);\n"
+                + "        float maxIdx = fN - 1.0;\n"
+                + "        float b = c.b * maxIdx;\n"
+                + "        float b0 = floor(b);\n"
+                + "        float b1 = min(b0 + 1.0, maxIdx);\n"
+                + "        float fb = b - b0;\n"
+                + "        float invW = 1.0 / (fN * fN);\n"
+                + "        float rOff = c.r * maxIdx + 0.5;\n"
+                + "        float v = (c.g * maxIdx + 0.5) / fN;\n"
+                + "        vec3 s0 = texture2D(uDadaFilterLut, vec2((b0 * fN + rOff) * invW, v)).rgb;\n"
+                + "        vec3 s1 = texture2D(uDadaFilterLut, vec2((b1 * fN + rOff) * invW, v)).rgb;\n"
+                + "        return clamp(mix(s0, s1, fb), 0.0, 1.0);\n"
+                + "    }\n"
+                + "    if (uDadaFilterFallback == 1) {\n"
+                + "        float y = dot(c, vec3(0.30, 0.59, 0.11));\n"
+                + "        float sc = y * y * (3.0 - 2.0 * y);\n"
+                + "        return vec3(clamp(mix(y, sc, 0.35), 0.0, 1.0));\n"
+                + "    } else if (uDadaFilterFallback == 2) {\n"
+                + "        vec3 w = c * vec3(1.10, 1.02, 0.84) + vec3(0.02, 0.01, 0.00);\n"
+                + "        float y = dot(w, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        return clamp(mix(vec3(y), w, 1.08), 0.0, 1.0);\n"
+                + "    } else if (uDadaFilterFallback == 3) {\n"
+                + "        vec3 k = c * vec3(0.88, 1.01, 1.14) + vec3(0.00, 0.01, 0.02);\n"
+                + "        float y = dot(k, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        return clamp(mix(vec3(y), k, 0.85), 0.0, 1.0);\n"
+                + "    } else if (uDadaFilterFallback == 4) {\n"
+                + "        vec3 e = c * vec3(0.92, 1.08, 0.96) + vec3(0.00, 0.015, 0.01);\n"
+                + "        float y = dot(e, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        return clamp(mix(vec3(y), e, 1.12), 0.0, 1.0);\n"
+                + "    } else if (uDadaFilterFallback == 5) {\n"
+                + "        vec3 sc = c * c * (3.0 - 2.0 * c);\n"
+                + "        c = mix(c, sc, 0.28);\n"
+                + "        float y = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        return clamp(mix(vec3(y), c, 1.38), 0.0, 1.0);\n"
+                + "    } else if (uDadaFilterFallback == 6) {\n"
+                + "        vec3 sf = mix(c, vec3(0.5), -0.04) * 0.90 + vec3(0.07, 0.055, 0.06);\n"
+                + "        return clamp(sf, 0.0, 1.0);\n"
+                + "    } else if (uDadaFilterFallback == 7) {\n"
+                + "        float y = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        vec3 sh = vec3(0.04, 0.09, 0.12) * (1.0 - y);\n"
+                + "        vec3 hi = vec3(1.16, 1.01, 0.74);\n"
+                + "        return clamp(mix(vec3(y), c, 0.72) * hi + sh, 0.0, 1.0);\n"
+                + "    }\n"
+                + "    return c;\n"
+                + "}\n"
+                + "void main() {\n"
+                + "    vec3 c = clamp(" + sampleExpr + ", 0.0, 1.0);\n"
+                + "    if (uDadaDualStyle == 1) {\n"
+                + "        vec3 sc = c * c * (3.0 - 2.0 * c);\n"
+                + "        c = mix(c, sc, 0.14);\n"
+                + "        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        float mx = max(c.r, max(c.g, c.b));\n"
+                + "        float mn = min(c.r, min(c.g, c.b));\n"
+                + "        float sat = (mx > 0.001) ? ((mx - mn) / mx) : 0.0;\n"
+                + "        c = clamp(mix(vec3(luma), c, mix(1.30, 1.16, smoothstep(0.35, 0.85, sat))) * vec3(0.996, 1.002, 1.022), 0.0, 1.0);\n"
+                + "    } else if (uDadaDualStyle == 2) {\n"
+                + "        vec3 sc = c * c * (3.0 - 2.0 * c);\n"
+                + "        c = mix(c, sc, -0.06);\n"
+                + "        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        float mx = max(c.r, max(c.g, c.b));\n"
+                + "        float mn = min(c.r, min(c.g, c.b));\n"
+                + "        float sat = (mx > 0.001) ? ((mx - mn) / mx) : 0.0;\n"
+                + "        c = clamp(mix(vec3(luma), c, mix(0.90, 0.82, smoothstep(0.35, 0.85, sat))) * vec3(1.024, 1.002, 0.960), 0.0, 1.0);\n"
+                + "    }\n"
+                + "    vec3 graded = dadaApplyFilterThumb(c);\n"
+                + "    vec2 q = abs(vUv - vec2(0.5)) - vec2(0.5 - 0.16);\n"
+                + "    float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.16;\n"
+                + "    float aa = 1.0 - smoothstep(-0.018, 0.018, dist);\n"
+                + "    gl_FragColor = vec4(graded * aa, aa);\n"
+                + "}\n";
+    }
+
+    private static int compileThumbShader(int type, String src) {
+        int s = GLES20.glCreateShader(type);
+        if (s == 0) return 0;
+        GLES20.glShaderSource(s, src);
+        GLES20.glCompileShader(s);
+        int[] ok = new int[1];
+        GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, ok, 0);
+        if (ok[0] == 0) {
+            Log.e(TAG, "thumb shader compile fail: " + GLES20.glGetShaderInfoLog(s));
+            GLES20.glDeleteShader(s);
+            return 0;
+        }
+        return s;
+    }
+
+    private static int linkThumbProgram(int mode) {
+        int vs = compileThumbShader(GLES20.GL_VERTEX_SHADER, THUMB_VS);
+        int fs = compileThumbShader(GLES20.GL_FRAGMENT_SHADER, buildThumbFs(mode));
+        if (vs == 0 || fs == 0) {
+            if (vs != 0) GLES20.glDeleteShader(vs);
+            if (fs != 0) GLES20.glDeleteShader(fs);
+            return 0;
+        }
+        int p = GLES20.glCreateProgram();
+        GLES20.glAttachShader(p, vs);
+        GLES20.glAttachShader(p, fs);
+        GLES20.glLinkProgram(p);
+        GLES20.glDeleteShader(vs);
+        GLES20.glDeleteShader(fs);
+        int[] ok = new int[1];
+        GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, ok, 0);
+        if (ok[0] == 0) {
+            Log.e(TAG, "thumb program link fail: " + GLES20.glGetProgramInfoLog(p));
+            GLES20.glDeleteProgram(p);
+            return 0;
+        }
+        int[] locs = new int[] {
+                GLES20.glGetAttribLocation(p, "aPos"),
+                GLES20.glGetAttribLocation(p, "aUv"),
+                GLES20.glGetUniformLocation(p, "uInTex"),
+                GLES20.glGetUniformLocation(p, "uDadaFilterLut"),
+                GLES20.glGetUniformLocation(p, "uDadaDualStyle"),
+                GLES20.glGetUniformLocation(p, "uDadaLutDim"),
+                GLES20.glGetUniformLocation(p, "uDadaFilterFallback")
+        };
+        sThumbLocMap.put(p, locs);
+        return p;
+    }
+
+    private static void ensureThumbBuffers() {
+        if (sThumbPosBuf == null) {
+            float[] pos = new float[] { -1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f };
+            sThumbPosBuf = ByteBuffer.allocateDirect(pos.length * 4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
+            sThumbPosBuf.put(pos);
+            sThumbPosBuf.position(0);
+        }
+        if (sThumbUvBuf == null) {
+            float[] uv = new float[] { 0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f };
+            sThumbUvBuf = ByteBuffer.allocateDirect(uv.length * 4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
+            sThumbUvBuf.put(uv);
+            sThumbUvBuf.position(0);
+        }
+        if (sThumbCropUvBuf == null) {
+            // Center-square crop on 4:3 sensor feed keeps aspect balanced inside square carousel tiles
+            float[] cuv = new float[] { 0.0f, 0.125f, 1.0f, 0.125f, 0.0f, 0.875f, 1.0f, 0.875f };
+            sThumbCropUvBuf = ByteBuffer.allocateDirect(cuv.length * 4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
+            sThumbCropUvBuf.put(cuv);
+            sThumbCropUvBuf.position(0);
+        }
+    }
+
+    private static int[] getOrUploadThumbLut(Context ctx, String token) {
+        int[] cached = sThumbLutTexMap.get(token);
+        if (cached != null) return cached;
+        LutEntry entry = resolveLutEntry(ctx, token);
+        if (entry == null || entry.dim <= 1 || entry.strip == null) {
+            int[] none = new int[] { 0, 0 };
+            sThumbLutTexMap.put(token, none);
+            return none;
+        }
+        int[] ids = new int[1];
+        GLES20.glGenTextures(1, ids, 0);
+        int tex = ids[0];
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+        ByteBuffer dup = entry.strip.duplicate();
+        dup.position(0);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA,
+                entry.dim * entry.dim, entry.dim, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, dup);
+        int[] out = new int[] { tex, entry.dim };
+        sThumbLutTexMap.put(token, out);
+        return out;
+    }
+
+    /**
+     * Hooked into IpuFilterSdk.drawFiltersFrameMap: renders live camera-preview (or static bitmap)
+     * 3D-LUT-graded thumbnails straight into OplusCamera's filter atlas texture (outTexId) using
+     * the exact same 157 bundled LUTs as live preview & DadaJpegSaver, with zero APS dependency.
+     */
+    public static void drawFilterMenuThumbs(Context ctx, List<?> items, int inTexId, int outTexId,
+                                            int texTarget, float padding, float angle) {
+        if (items == null || items.isEmpty() || outTexId <= 0) return;
+        sLastThumbDrawMs = SystemClock.uptimeMillis();
+        EGLContext curCtx = EGL14.eglGetCurrentContext();
+        if (curCtx == null || curCtx.equals(EGL14.EGL_NO_CONTEXT)) return;
+
+        if (!curCtx.equals(sThumbCtx)) {
+            sThumbCtx = curCtx;
+            sThumbFbo = 0;
+            sThumbProgOes = 0;
+            sThumbProg2d = 0;
+            sThumbProgGrad = 0;
+            sThumbDummyTex = 0;
+            sThumbBmpTex = 0;
+            sThumbSnapTex = 0;
+            sThumbSnapGen = -1;
+            sThumbLutTexMap.clear();
+            sThumbLocMap.clear();
+            sThumbLoggedSig = null;
+            sThumbLoggedLive = false;
+        }
+
+        // Save caller GL state completely so GLProducerRender2D never sees dirty bindings or GL error 1282
+        int[] prevFbo = new int[1];
+        int[] prevProg = new int[1];
+        int[] prevVp = new int[4];
+        int[] prevActive = new int[1];
+        int[] prevTex0_2d = new int[1];
+        int[] prevTex0_oes = new int[1];
+        int[] prevTex7_2d = new int[1];
+        int[] prevVbo = new int[1];
+        GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, prevFbo, 0);
+        GLES20.glGetIntegerv(GLES20.GL_CURRENT_PROGRAM, prevProg, 0);
+        GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, prevVp, 0);
+        GLES20.glGetIntegerv(GLES20.GL_ACTIVE_TEXTURE, prevActive, 0);
+        GLES20.glGetIntegerv(GLES20.GL_ARRAY_BUFFER_BINDING, prevVbo, 0);
+        boolean wasScissor = GLES20.glIsEnabled(GLES20.GL_SCISSOR_TEST);
+        boolean wasBlend = GLES20.glIsEnabled(GLES20.GL_BLEND);
+        boolean wasDepth = GLES20.glIsEnabled(GLES20.GL_DEPTH_TEST);
+        boolean wasCull = GLES20.glIsEnabled(GLES20.GL_CULL_FACE);
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glGetIntegerv(GLES20.GL_TEXTURE_BINDING_2D, prevTex0_2d, 0);
+        GLES20.glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, prevTex0_oes, 0);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + LUT_TEX_UNIT);
+        GLES20.glGetIntegerv(GLES20.GL_TEXTURE_BINDING_2D, prevTex7_2d, 0);
+
+        int lastPosLoc = -1;
+        int lastUvLoc = -1;
+        try {
+            ensureThumbBuffers();
+            if (sThumbFbo == 0) {
+                int[] f = new int[1];
+                GLES20.glGenFramebuffers(1, f, 0);
+                sThumbFbo = f[0];
+            }
+            if (sThumbDummyTex == 0) {
+                int[] t = new int[1];
+                GLES20.glGenTextures(1, t, 0);
+                sThumbDummyTex = t[0];
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + LUT_TEX_UNIT);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sThumbDummyTex);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                ByteBuffer px = ByteBuffer.allocateDirect(4);
+                px.put((byte) 255).put((byte) 255).put((byte) 255).put((byte) 255);
+                px.position(0);
+                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 1, 1, 0,
+                        GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, px);
+            }
+
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, sThumbFbo);
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                    GLES20.GL_TEXTURE_2D, outTexId, 0);
+            int status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER);
+            if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                Log.w(TAG, "drawFilterMenuThumbs: FBO incomplete 0x" + Integer.toHexString(status) + " outTex=" + outTexId);
+                return;
+            }
+
+            GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+            GLES20.glDisable(GLES20.GL_BLEND);
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST);
+            GLES20.glDisable(GLES20.GL_CULL_FACE);
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
+
+            // Upload latest live 96x96 camera snapshot when inTexId == 0
+            int snapTexReady = 0;
+            if (inTexId <= 0) {
+                int g = sSnapGen;
+                if (g > 0 && g != sThumbSnapGen) {
+                    byte[] copy = null;
+                    synchronized (sSnapLock) {
+                        if (sSnapPixels != null && sSnapGen == g) {
+                            if (sThumbUploadBuf == null) {
+                                sThumbUploadBuf = ByteBuffer.allocateDirect(SNAP_SZ * SNAP_SZ * 4);
+                            }
+                            sThumbUploadBuf.position(0);
+                            sThumbUploadBuf.put(sSnapPixels);
+                            sThumbUploadBuf.position(0);
+                            copy = sSnapPixels;
+                        }
+                    }
+                    if (copy != null) {
+                        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                        if (sThumbSnapTex == 0) {
+                            int[] st = new int[1];
+                            GLES20.glGenTextures(1, st, 0);
+                            sThumbSnapTex = st[0];
+                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sThumbSnapTex);
+                            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                        } else {
+                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sThumbSnapTex);
+                        }
+                        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+                        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, SNAP_SZ, SNAP_SZ, 0,
+                                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, sThumbUploadBuf);
+                        sThumbSnapGen = g;
+                        if (!sThumbLoggedLive) {
+                            sThumbLoggedLive = true;
+                            Log.i(TAG, "drawFilterMenuThumbs: live 96x96 preview snapshot active (gen=" + g + ")");
+                        }
+                    }
+                }
+                if (sThumbSnapTex != 0 && sThumbSnapGen > 0) {
+                    snapTexReady = sThumbSnapTex;
+                }
+            }
+
+            // Clear atlas transparent so rounded-rect corners blend smoothly inside OPPO's highlight ring
+            GLES20.glClearColor(0f, 0f, 0f, 0f);
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+
+            int styleMode = getActiveStyleMode();
+            int boundProg = 0;
+            int drawn = 0;
+            int lutHits = 0;
+            StringBuilder sigSb = null;
+            boolean wantLog = (sThumbLoggedSig == null);
+            if (wantLog) sigSb = new StringBuilder();
+
+            for (int i = 0; i < items.size(); i++) {
+                Object obj = items.get(i);
+                if (!(obj instanceof Map)) continue;
+                Map<?, ?> m = (Map<?, ?>) obj;
+                Object rObj = m.get("drawing_item_rect");
+                if (!(rObj instanceof Rect)) continue;
+                Rect rect = (Rect) rObj;
+                int rw = rect.width();
+                int rh = rect.height();
+                if (rw <= 0 || rh <= 0) continue;
+
+                Object tObj = m.get("drawing_item_filter_type");
+                String ftype = (tObj instanceof String) ? ((String) tObj).trim() : "default";
+                Object bObj = m.get("drawing_item_thumb_bitmap");
+                Bitmap bmp = (bObj instanceof Bitmap && !((Bitmap) bObj).isRecycled()) ? (Bitmap) bObj : null;
+
+                int prog;
+                int useMode;
+                int src2dTex = inTexId;
+                if (bmp != null) {
+                    useMode = 1;
+                    if (sThumbProg2d == 0) sThumbProg2d = linkThumbProgram(1);
+                    prog = sThumbProg2d;
+                } else if (inTexId > 0 && texTarget == GL_TEXTURE_EXTERNAL_OES) {
+                    useMode = 0;
+                    if (sThumbProgOes == 0) sThumbProgOes = linkThumbProgram(0);
+                    prog = sThumbProgOes;
+                } else if (inTexId > 0) {
+                    useMode = 1;
+                    if (sThumbProg2d == 0) sThumbProg2d = linkThumbProgram(1);
+                    prog = sThumbProg2d;
+                } else if (snapTexReady > 0) {
+                    useMode = 1;
+                    src2dTex = snapTexReady;
+                    if (sThumbProg2d == 0) sThumbProg2d = linkThumbProgram(1);
+                    prog = sThumbProg2d;
+                } else {
+                    useMode = 2;
+                    if (sThumbProgGrad == 0) sThumbProgGrad = linkThumbProgram(2);
+                    prog = sThumbProgGrad;
+                }
+                if (prog == 0) continue;
+                int[] locs = sThumbLocMap.get(prog);
+                if (locs == null) continue;
+
+                if (prog != boundProg) {
+                    if (lastPosLoc >= 0) GLES20.glDisableVertexAttribArray(lastPosLoc);
+                    if (lastUvLoc >= 0) GLES20.glDisableVertexAttribArray(lastUvLoc);
+                    GLES20.glUseProgram(prog);
+                    boundProg = prog;
+                    lastPosLoc = locs[0];
+                    lastUvLoc = locs[1];
+                    if (lastPosLoc >= 0) {
+                        GLES20.glEnableVertexAttribArray(lastPosLoc);
+                        sThumbPosBuf.position(0);
+                        GLES20.glVertexAttribPointer(lastPosLoc, 2, GLES20.GL_FLOAT, false, 0, sThumbPosBuf);
+                    }
+                    if (lastUvLoc >= 0) {
+                        GLES20.glEnableVertexAttribArray(lastUvLoc);
+                        sThumbUvBuf.position(0);
+                        GLES20.glVertexAttribPointer(lastUvLoc, 2, GLES20.GL_FLOAT, false, 0, sThumbUvBuf);
+                    }
+                    if (locs[2] >= 0) GLES20.glUniform1i(locs[2], 0);
+                    if (locs[3] >= 0) GLES20.glUniform1i(locs[3], LUT_TEX_UNIT);
+                    if (locs[4] >= 0) GLES20.glUniform1i(locs[4], styleMode);
+                }
+
+                if (bmp != null) {
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                    if (sThumbBmpTex == 0) {
+                        int[] bt = new int[1];
+                        GLES20.glGenTextures(1, bt, 0);
+                        sThumbBmpTex = bt[0];
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sThumbBmpTex);
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                    } else {
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sThumbBmpTex);
+                    }
+                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0);
+                } else if (useMode == 0) {
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                    GLES20.glBindTexture(GL_TEXTURE_EXTERNAL_OES, inTexId);
+                } else if (useMode == 1) {
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, src2dTex);
+                }
+
+                int lutDim = 0;
+                int lutTex = sThumbDummyTex;
+                int fbId = 0;
+                if (!isDefaultFilterToken(ftype)) {
+                    String token = normalizeFilterToken(ftype);
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + LUT_TEX_UNIT);
+                    int[] ld = getOrUploadThumbLut(ctx, token);
+                    if (ld[0] > 0 && ld[1] > 1) {
+                        lutTex = ld[0];
+                        lutDim = ld[1];
+                        lutHits++;
+                    } else {
+                        fbId = classifyFallbackFilter(token.toLowerCase(Locale.US));
+                    }
+                }
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + LUT_TEX_UNIT);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTex);
+                if (locs[5] >= 0) GLES20.glUniform1i(locs[5], lutDim);
+                if (locs[6] >= 0) GLES20.glUniform1i(locs[6], fbId);
+
+                GLES20.glViewport(rect.left, rect.top, rw, rh);
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+                drawn++;
+
+                if (wantLog) {
+                    if (i > 0) sigSb.append(',');
+                    sigSb.append(ftype).append(lutDim > 0 ? ("[" + lutDim + "]") : (fbId > 0 ? ("[fb" + fbId + "]") : "[0]"));
+                }
+            }
+
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                    GLES20.GL_TEXTURE_2D, 0, 0);
+
+            if (wantLog && drawn > 0) {
+                int glErr = GLES20.glGetError();
+                sThumbLoggedSig = sigSb.toString();
+                Log.i(TAG, "drawFilterMenuThumbs: drawn=" + drawn + "/" + items.size()
+                        + " lutHits=" + lutHits + " inTex=" + inTexId + " outTex=" + outTexId
+                        + " target=0x" + Integer.toHexString(texTarget) + " glErr=" + glErr
+                        + " items=" + sThumbLoggedSig);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "drawFilterMenuThumbs err: " + t);
+        } finally {
+            if (lastPosLoc >= 0) GLES20.glDisableVertexAttribArray(lastPosLoc);
+            if (lastUvLoc >= 0) GLES20.glDisableVertexAttribArray(lastUvLoc);
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFbo[0]);
+            GLES20.glUseProgram(prevProg[0]);
+            GLES20.glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, prevVbo[0]);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, prevTex0_2d[0]);
+            GLES20.glBindTexture(GL_TEXTURE_EXTERNAL_OES, prevTex0_oes[0]);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + LUT_TEX_UNIT);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, prevTex7_2d[0]);
+            GLES20.glActiveTexture(prevActive[0] != 0 ? prevActive[0] : GLES20.GL_TEXTURE0);
+            if (wasScissor) GLES20.glEnable(GLES20.GL_SCISSOR_TEST); else GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+            if (wasBlend) GLES20.glEnable(GLES20.GL_BLEND); else GLES20.glDisable(GLES20.GL_BLEND);
+            if (wasDepth) GLES20.glEnable(GLES20.GL_DEPTH_TEST); else GLES20.glDisable(GLES20.GL_DEPTH_TEST);
+            if (wasCull) GLES20.glEnable(GLES20.GL_CULL_FACE); else GLES20.glDisable(GLES20.GL_CULL_FACE);
+        }
+    }
 
     private DadaPreviewStyle() {}
 
@@ -202,8 +1189,63 @@ public final class DadaPreviewStyle {
         int lastBrace = src.lastIndexOf('}');
         if (lastBrace <= mainIdx) return src;
 
+        boolean isEs3 = src.contains("#version 300 es") || !"gl_FragColor".equals(outVar);
+        String texFn = isEs3 ? "texture" : "texture2D";
+
         String helper =
                 "\nuniform int uDadaDualStyle;\n"
+                + "uniform int uDadaLutDim;\n"
+                + "uniform int uDadaFilterFallback;\n"
+                + "uniform sampler2D uDadaFilterLut;\n"
+                + "vec3 dadaApplyFilter(vec3 c) {\n"
+                + "    c = clamp(c, 0.0, 1.0);\n"
+                + "    if (uDadaLutDim > 1) {\n"
+                + "        float fN = float(uDadaLutDim);\n"
+                + "        float maxIdx = fN - 1.0;\n"
+                + "        float bScaled = c.b * maxIdx;\n"
+                + "        float b0 = floor(bScaled);\n"
+                + "        float b1 = min(b0 + 1.0, maxIdx);\n"
+                + "        float fb = bScaled - b0;\n"
+                + "        float invW = 1.0 / (fN * fN);\n"
+                + "        float rOff = c.r * maxIdx + 0.5;\n"
+                + "        float v = (c.g * maxIdx + 0.5) / fN;\n"
+                + "        vec3 s0 = " + texFn + "(uDadaFilterLut, vec2((b0 * fN + rOff) * invW, v)).rgb;\n"
+                + "        vec3 s1 = " + texFn + "(uDadaFilterLut, vec2((b1 * fN + rOff) * invW, v)).rgb;\n"
+                + "        return clamp(mix(s0, s1, fb), 0.0, 1.0);\n"
+                + "    }\n"
+                + "    if (uDadaFilterFallback == 1) {\n"
+                + "        float y = dot(c, vec3(0.30, 0.59, 0.11));\n"
+                + "        float sc = y * y * (3.0 - 2.0 * y);\n"
+                + "        y = mix(y, sc, 0.35);\n"
+                + "        return vec3(clamp(y, 0.0, 1.0));\n"
+                + "    } else if (uDadaFilterFallback == 2) {\n"
+                + "        vec3 w = c * vec3(1.10, 1.02, 0.84) + vec3(0.02, 0.01, 0.00);\n"
+                + "        float y = dot(w, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        return clamp(mix(vec3(y), w, 1.08), 0.0, 1.0);\n"
+                + "    } else if (uDadaFilterFallback == 3) {\n"
+                + "        vec3 k = c * vec3(0.88, 1.01, 1.14) + vec3(0.00, 0.01, 0.02);\n"
+                + "        float y = dot(k, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        return clamp(mix(vec3(y), k, 0.85), 0.0, 1.0);\n"
+                + "    } else if (uDadaFilterFallback == 4) {\n"
+                + "        vec3 e = c * vec3(0.92, 1.08, 0.96) + vec3(0.00, 0.015, 0.01);\n"
+                + "        float y = dot(e, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        return clamp(mix(vec3(y), e, 1.12), 0.0, 1.0);\n"
+                + "    } else if (uDadaFilterFallback == 5) {\n"
+                + "        vec3 sc = c * c * (3.0 - 2.0 * c);\n"
+                + "        c = mix(c, sc, 0.28);\n"
+                + "        float y = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        return clamp(mix(vec3(y), c, 1.38), 0.0, 1.0);\n"
+                + "    } else if (uDadaFilterFallback == 6) {\n"
+                + "        vec3 sf = mix(c, vec3(0.5), -0.04) * 0.90 + vec3(0.07, 0.055, 0.06);\n"
+                + "        return clamp(sf, 0.0, 1.0);\n"
+                + "    } else if (uDadaFilterFallback == 7) {\n"
+                + "        float y = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        vec3 sh = vec3(0.04, 0.09, 0.12) * (1.0 - y);\n"
+                + "        vec3 hi = vec3(1.16, 1.01, 0.74);\n"
+                + "        return clamp(mix(vec3(y), c, 0.72) * hi + sh, 0.0, 1.0);\n"
+                + "    }\n"
+                + "    return c;\n"
+                + "}\n"
                 + "vec3 dadaGradePreview(vec3 c, vec2 uv) {\n"
                 + "    c = clamp(c, 0.0, 1.0);\n"
                 + "    if (uDadaDualStyle == 1) {\n"
@@ -217,7 +1259,7 @@ public final class DadaPreviewStyle {
                 + "        float gain = mix(1.30, 1.16, smoothstep(0.35, 0.85, sat));\n"
                 + "        vec3 s = mix(vec3(luma), c, gain);\n"
                 + "        s *= vec3(0.996, 1.002, 1.022);\n"
-                + "        return clamp(s, 0.0, 1.0);\n"
+                + "        c = clamp(s, 0.0, 1.0);\n"
                 + "    } else if (uDadaDualStyle == 2) {\n"
                 + "        // Natural (Hasselblad HNCS Medium-Format): restrained authentic chroma, organic silky highlight roll-off, refined warm ivory tone & subtle optical vignette\n"
                 + "        vec3 sc = c * c * (3.0 - 2.0 * c);\n"
@@ -231,9 +1273,9 @@ public final class DadaPreviewStyle {
                 + "        s *= vec3(1.024, 1.002, 0.960);\n"
                 + "        float d = length(uv - vec2(0.5));\n"
                 + "        float vig = 1.0 - smoothstep(0.48, 0.95, d) * 0.11;\n"
-                + "        return clamp(s * vig, 0.0, 1.0);\n"
+                + "        c = clamp(s * vig, 0.0, 1.0);\n"
                 + "    }\n"
-                + "    return c;\n"
+                + "    return dadaApplyFilter(c);\n"
                 + "}\n";
 
         String gradeStmt = "\n    " + outVar + ".rgb = dadaGradePreview(" + outVar + ".rgb, " + uvVar + ");\n";
@@ -246,25 +1288,76 @@ public final class DadaPreviewStyle {
         mainBody = mainBody.replace("return;", gradeStmt + "    return;");
 
         String patched = beforeMain + helper + mainBody + gradeStmt + afterMain;
-        Log.i(TAG, "patchShader: injected uDadaDualStyle into OES shader (out=" + outVar + ", uv=" + uvVar + ")");
+        Log.i(TAG, "patchShader: injected uDadaDualStyle + uDadaFilterLut into OES shader (out=" + outVar + ", uv=" + uvVar + ", es3=" + isEs3 + ")");
         return patched;
     }
 
     public static void applyUniform(int programId) {
         if (programId <= 0) return;
-        int loc;
+        int[] locs;
         synchronized (sUniformLocCache) {
-            int idx = sUniformLocCache.indexOfKey(programId);
-            if (idx >= 0) {
-                loc = sUniformLocCache.valueAt(idx);
-            } else {
-                loc = GLES20.glGetUniformLocation(programId, "uDadaDualStyle");
-                sUniformLocCache.put(programId, loc);
+            locs = sUniformLocCache.get(programId);
+            if (locs == null) {
+                locs = new int[] {
+                        GLES20.glGetUniformLocation(programId, "uDadaDualStyle"),
+                        GLES20.glGetUniformLocation(programId, "uDadaLutDim"),
+                        GLES20.glGetUniformLocation(programId, "uDadaFilterFallback"),
+                        GLES20.glGetUniformLocation(programId, "uDadaFilterLut")
+                };
+                sUniformLocCache.put(programId, locs);
             }
         }
-        if (loc >= 0) {
-            GLES20.glUniform1i(loc, getActiveStyleMode());
+        if (locs[0] >= 0) {
+            maybeCaptureLiveThumbSnap(programId);
+            GLES20.glUniform1i(locs[0], getActiveStyleMode());
         }
+        if (locs[1] < 0 && locs[2] < 0) return;
+
+        int dim = sActiveLutDim;
+        ByteBuffer strip = sActiveLutStrip;
+        int gen = sFilterGen;
+        if (dim > 1 && strip != null && locs[3] >= 0) {
+            try {
+                EGLContext curCtx = EGL14.eglGetCurrentContext();
+                GLES20.glGetIntegerv(GLES20.GL_ACTIVE_TEXTURE, sPrevActiveTex, 0);
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + LUT_TEX_UNIT);
+                if (sLutTexId <= 0 || curCtx == null || !curCtx.equals(sUploadedCtx)) {
+                    int[] ids = new int[1];
+                    GLES20.glGenTextures(1, ids, 0);
+                    sLutTexId = ids[0];
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sLutTexId);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                    sUploadedCtx = curCtx;
+                    sUploadedGen = -1;
+                } else {
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sLutTexId);
+                }
+                if (sUploadedGen != gen) {
+                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+                    ByteBuffer dup = strip.duplicate();
+                    dup.position(0);
+                    GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA,
+                            dim * dim, dim, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, dup);
+                    sUploadedGen = gen;
+                }
+                GLES20.glUniform1i(locs[3], LUT_TEX_UNIT);
+                if (locs[1] >= 0) GLES20.glUniform1i(locs[1], dim);
+                if (locs[2] >= 0) GLES20.glUniform1i(locs[2], 0);
+                GLES20.glActiveTexture(sPrevActiveTex[0] != 0 ? sPrevActiveTex[0] : GLES20.GL_TEXTURE0);
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "applyUniform LUT upload err: " + t);
+            }
+        }
+        if (locs[3] >= 0) {
+            // Always assign sampler2D to dedicated unit 7 so it never shares default unit 0 with samplerExternalOES (GLES3 GL_INVALID_OPERATION 1282).
+            GLES20.glUniform1i(locs[3], LUT_TEX_UNIT);
+        }
+        if (locs[1] >= 0) GLES20.glUniform1i(locs[1], 0);
+        if (locs[2] >= 0) GLES20.glUniform1i(locs[2], sFallbackFilterId);
     }
 
     // ---- Optical Parallax-Aligned 1x <-> 2.6x Smooth Zoom Viewfinder Sync ----
@@ -314,6 +1407,10 @@ public final class DadaPreviewStyle {
     public static float[] adjustTextureMatrix(String name, float[] mat) {
         if (mat == null || mat.length < 16 || !"uTextureMatrix".equals(name)) {
             return mat;
+        }
+        synchronized (sLastTexMat) {
+            System.arraycopy(mat, 0, sLastTexMat, 0, 16);
+            sHasTexMat = true;
         }
         ensureParallaxReflect();
 

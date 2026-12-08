@@ -60,6 +60,7 @@ public final class DadaCameraEnhancer {
     private static volatile int sActiveUserEv = 0; // live user EV offset steps from global EV slider / touch EV (-12..+12)
     private static final WeakHashMap<CaptureRequest.Builder, Integer> sBuilderUserEv = new WeakHashMap<>();
     private static volatile String sLastPhotoSig = "";
+    private static final Range<Integer> ADAPTIVE_PHOTO_FPS = new Range<Integer>(Integer.valueOf(14), Integer.valueOf(60));
     private static final ExecutorService sSaveExec = Executors.newSingleThreadExecutor();
 
     /**
@@ -531,10 +532,14 @@ public final class DadaCameraEnhancer {
                 fpsRange = new Range<Integer>(Integer.valueOf(60), Integer.valueOf(60));
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
             }
-            boolean is60fps = (fpsRange != null && fpsRange.getUpper() != null && fpsRange.getUpper().intValue() >= 60);
             boolean isVideo = (intent == CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD
                     || intent == CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT);
             boolean isStill = (intent == CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
+            boolean isFixedHighFps = (targetSlowFps >= 60)
+                    || (fpsRange != null && fpsRange.getLower() != null && fpsRange.getLower().intValue() >= 60);
+            // Strictly video- or fixed-high-FPS-gated so adaptive [14, 60] Photo preview keeps calibrated V96-ISP HQ + AutoHDR + MFNR + AE!
+            boolean is60fps = isFixedHighFps
+                    || (isVideo && fpsRange != null && fpsRange.getUpper() != null && fpsRange.getUpper().intValue() >= 60);
 
             if (sIsNightMode) {
                 // Genuine low-light Night pipeline: +2 base AE EV lift + additive user EV slider, HQ NR/Edge, shadow-lifting curve
@@ -584,6 +589,13 @@ public final class DadaCameraEnhancer {
 
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
                 builder.set(CaptureRequest.TONEMAP_CURVE, null);
+                // Adaptive [14, 60] FPS on rear Photo preview: glides up to 60fps in bright scenes while
+                // keeping full 14fps exposure headroom in dim/indoor scenes (preserves MiuiCamera parity).
+                String fpsTag = (fpsRange != null) ? fpsRange.toString() : "def";
+                if (!isStill && !sActive50MP && !DadaTelemetry.sIsFrontActive) {
+                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, ADAPTIVE_PHOTO_FPS);
+                    fpsTag = "[14,60]";
+                }
                 safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 1);
                 safeSetInt(builder, KEY_ENABLE_MFNR, 1);
                 safeSetFloat(builder, KEY_LTM_DARK_BOOST, darkBoost);
@@ -599,7 +611,7 @@ public final class DadaCameraEnhancer {
                 }
 
                 String sig = "tier=" + tier + " baseAe=" + baseAe + " userEv=" + userEv + " finalAe=" + finalAe
-                        + " dark=" + (int) darkBoost + " intent=" + intent;
+                        + " dark=" + (int) darkBoost + " intent=" + intent + " fps=" + fpsTag;
                 if (!sig.equals(sLastPhotoSig)) {
                     sLastPhotoSig = sig;
                     Log.i(TAG, "onBuildRequest[V96-ISP]: " + sig + " tm=HQ AutoHDR=1 MFNR=1 iso=" + DadaTelemetry.sLastIso

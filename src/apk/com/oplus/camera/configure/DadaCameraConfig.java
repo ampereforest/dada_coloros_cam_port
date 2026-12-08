@@ -1,9 +1,17 @@
 package com.oplus.camera.configure;
 
+import android.app.Activity;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.Size;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.Set;
 
@@ -132,6 +140,17 @@ public final class DadaCameraConfig {
         W_OVERRIDES.put("com.oplus.portrait.global.ev.support", "true");
         W_OVERRIDES.put("com.oplus.high_pixel.global.ev.support", "true");
         W_OVERRIDES.put("com.oplus.street.global.ev.support", "true");
+
+        // 11. Authentic Find X9/X10 COUI Liquid Glass (cross-window frosted blur + dark-glass shutter ring + inner specular shadow)
+        W_OVERRIDES.put("com.oplus.camera.support.cross.window.blur", "true");
+
+        // 12. Native Photo (common) mode Filter (right of zoom bar) & Beautify (left of zoom bar) controls
+        W_OVERRIDES.put("com.oplus.feature.face.beauty.custom.menu.refinement.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.custom.beauty.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.filter.support", "true");
+        W_OVERRIDES.put("com.oplus.common.filter.support", "true");
+        W_OVERRIDES.put("com.oplus.hasselblad.filter.support", "true");
+        W_OVERRIDES.put("com.oplus.master.filter.support", "true");
     }
 
     private DadaCameraConfig() {}
@@ -150,12 +169,19 @@ public final class DadaCameraConfig {
      */
     public static boolean allowPortraitAlgo(String mode, String algo) {
         if (mode == null || algo == null) return false;
-        if (!"portrait".equals(mode)) return false;
-        return algo.contains("bokeh")
-                || algo.contains("blur")
-                || algo.contains("portrait")
-                || algo.contains("filter")
-                || algo.contains("beauty");
+        if ("portrait".equals(mode)) {
+            return algo.contains("bokeh")
+                    || algo.contains("blur")
+                    || algo.contains("portrait")
+                    || algo.contains("filter")
+                    || algo.contains("beauty");
+        }
+        if ("common".equals(mode) || "photo".equals(mode) || "common_mode".equals(mode) || "photo_mode".equals(mode)) {
+            return algo.contains("filter")
+                    || algo.contains("beauty")
+                    || algo.contains("face_beauty");
+        }
+        return false;
     }
 
     /**
@@ -191,6 +217,12 @@ public final class DadaCameraConfig {
                 out.add("com.oplus.camera.feature.timer_shutter");
                 out.add("com.oplus.camera.feature.picture_ratio");
                 Log.i("DadaCameraConfig", "augmentFeatureSet(night_mode): added zoom+tripod+pro+filter+style+timer+ratio");
+            } else if ("common".equals(mode) || "common_mode".equals(mode) || "photo_mode".equals(mode) || "photo".equals(mode)) {
+                out.add("com.oplus.camera.feature.filter");
+                out.add("com.oplus.camera.feature.beauty");
+                out.add("com.oplus.camera.feature.face_detect");
+                out.add("com.oplus.camera.feature.dual_style_chose");
+                Log.i("DadaCameraConfig", "augmentFeatureSet(" + mode + "): added filter+beauty+face_detect+dual_style_chose");
             }
             // Ensure Front Selfie 0.8x / 1x zoom pills are present on front_main
             try {
@@ -285,5 +317,244 @@ public final class DadaCameraConfig {
             }
         } catch (Throwable ignored) {}
         return null;
+    }
+
+    /**
+     * Hooked into CameraMenuContainerExpandTopSingle$c.a(II):
+     * After picking Vibrant / Natural (pref_dual_style_key), auto-collapse the expanded top-left capsule
+     * cleanly via Lbq/h;->U()V (or top_expand_touch_mask touch dispatch) so the full-screen
+     * top_expand_touch_mask (0x7f0907ac) never lingers and swallows subsequent shutter / EV / Flash taps.
+     * Strictly one-shot delayed UI posts — zero polling loops.
+     */
+    public static void maybeAutoCollapseTopExpand(final View expandView, Object optionInfo) {
+        if (expandView == null || optionInfo == null) return;
+        try {
+            Method mKey = optionInfo.getClass().getMethod("getOptionKey");
+            Object kObj = mKey.invoke(optionInfo);
+            String key = (kObj instanceof String) ? (String) kObj : "";
+            if (!"pref_dual_style_key".equals(key)) return;
+
+            Log.i("DadaCameraConfig", "maybeAutoCollapseTopExpand: scheduling collapse for pref_dual_style_key");
+            expandView.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    boolean invoked = false;
+                    try {
+                        Field fc = expandView.getClass().getField("c");
+                        Object cb = fc.get(expandView);
+                        if (cb != null) {
+                            try {
+                                Method mu = cb.getClass().getMethod("U");
+                                mu.invoke(cb);
+                                invoked = true;
+                                Log.i("DadaCameraConfig", "maybeAutoCollapseTopExpand: collapsed via c.U()");
+                            } catch (NoSuchMethodException ignored) {}
+                        }
+                    } catch (Throwable ignored) {}
+
+                    if (!invoked) {
+                        try {
+                            View root = expandView.getRootView();
+                            if (root != null) {
+                                int maskId = expandView.getResources().getIdentifier(
+                                        "top_expand_touch_mask", "id", expandView.getContext().getPackageName());
+                                if (maskId == 0) maskId = 0x7f0907ac;
+                                View mask = root.findViewById(maskId);
+                                if (mask != null && mask.getVisibility() == View.VISIBLE) {
+                                    long now = SystemClock.uptimeMillis();
+                                    MotionEvent down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 16f, 16f, 0);
+                                    MotionEvent up = MotionEvent.obtain(now, now + 10L, MotionEvent.ACTION_UP, 16f, 16f, 0);
+                                    mask.dispatchTouchEvent(down);
+                                    mask.dispatchTouchEvent(up);
+                                    down.recycle();
+                                    up.recycle();
+                                    invoked = true;
+                                    Log.i("DadaCameraConfig", "maybeAutoCollapseTopExpand: collapsed via top_expand_touch_mask");
+                                }
+                            }
+                        } catch (Throwable t) {
+                            Log.w("DadaCameraConfig", "maybeAutoCollapseTopExpand mask err: " + t);
+                        }
+                    }
+                }
+            }, 60L);
+
+            // One-shot safety check after collapse animation finishes (~400ms): ensure mask cannot stay stuck
+            expandView.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        View root = expandView.getRootView();
+                        if (root == null) return;
+                        String pkg = expandView.getContext().getPackageName();
+                        int maskId = expandView.getResources().getIdentifier("top_expand_touch_mask", "id", pkg);
+                        if (maskId == 0) maskId = 0x7f0907ac;
+                        View mask = root.findViewById(maskId);
+                        if (mask != null && mask.getVisibility() == View.VISIBLE
+                                && (expandView.getVisibility() != View.VISIBLE || expandView.getAlpha() < 0.05f)) {
+                            mask.setVisibility(View.GONE);
+                            Log.w("DadaCameraConfig", "maybeAutoCollapseTopExpand: cleared stale top_expand_touch_mask");
+                        }
+                        for (String barName : new String[]{"oplus_setting_bar_left", "oplus_setting_bar_right"}) {
+                            int barId = expandView.getResources().getIdentifier(barName, "id", pkg);
+                            View bar = (barId != 0) ? root.findViewById(barId) : null;
+                            if (bar != null && expandView.getVisibility() != View.VISIBLE) {
+                                restoreSettingBarContainer(bar);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }, 520L);
+        } catch (Throwable t) {
+            Log.w("DadaCameraConfig", "maybeAutoCollapseTopExpand err: " + t);
+        }
+    }
+
+    private static int restoreSettingBarContainer(View bar) {
+        int count = 0;
+        if (bar == null) return 0;
+        if (!bar.isEnabled()) {
+            bar.setEnabled(true);
+            count++;
+        }
+        if (bar.getVisibility() == View.VISIBLE && bar.getAlpha() < 0.99f) {
+            bar.setAlpha(1.0f);
+        }
+        if (bar instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) bar;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View ch = vg.getChildAt(i);
+                if (ch == null) continue;
+                boolean changed = false;
+                if (!ch.isEnabled()) {
+                    ch.setEnabled(true);
+                    changed = true;
+                }
+                if (!ch.isClickable()) {
+                    ch.setClickable(true);
+                    changed = true;
+                }
+                if (ch.getVisibility() == View.VISIBLE && ch.getAlpha() < 0.99f) {
+                    ch.setAlpha(1.0f);
+                }
+                if (ch instanceof ViewGroup) {
+                    ViewGroup sub = (ViewGroup) ch;
+                    for (int j = 0; j < sub.getChildCount(); j++) {
+                        View sc = sub.getChildAt(j);
+                        if (sc != null && !sc.isEnabled()) {
+                            sc.setEnabled(true);
+                        }
+                    }
+                }
+                if (changed) count++;
+            }
+        }
+        return count;
+    }
+
+    private static boolean hasVisibleExpandMenu(View v) {
+        if (v == null || v.getVisibility() != View.VISIBLE || v.getAlpha() < 0.05f) return false;
+        String cn = v.getClass().getName();
+        if (cn.contains("CameraMenuContainerExpandTop")) {
+            return true;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (hasVisibleExpandMenu(vg.getChildAt(i))) return true;
+            }
+        }
+        return false;
+    }
+
+    private static void restoreTopBarViews(Activity act, String phase) {
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        try {
+            Window win = act.getWindow();
+            if (win == null) return;
+            View root = win.getDecorView();
+            if (root == null) return;
+            String pkg = act.getPackageName();
+            boolean expandVisible = hasVisibleExpandMenu(root);
+            int restored = 0;
+            if (!expandVisible) {
+                int maskId = act.getResources().getIdentifier("top_expand_touch_mask", "id", pkg);
+                if (maskId == 0) maskId = 0x7f0907ac;
+                View mask = root.findViewById(maskId);
+                if (mask != null && mask.getVisibility() == View.VISIBLE) {
+                    mask.setVisibility(View.GONE);
+                    restored++;
+                }
+                for (String barName : new String[]{"oplus_setting_bar_left", "oplus_setting_bar_middle", "oplus_setting_bar_right"}) {
+                    int barId = act.getResources().getIdentifier(barName, "id", pkg);
+                    if (barId != 0) {
+                        restored += restoreSettingBarContainer(root.findViewById(barId));
+                    }
+                }
+            }
+            if (restored > 0) {
+                Log.i("DadaCameraConfig", "reenableTopSettingBar(" + phase + "): restored " + restored + " items");
+            }
+        } catch (Throwable t) {
+            Log.w("DadaCameraConfig", "reenableTopSettingBar err: " + t);
+        }
+    }
+
+    /**
+     * Hooked into BaseMode.fh(ZZJZ)V ("CameraTest Shutter clickable Restart"):
+     * Without OPPO APS, stock Hal_captureFail re-enables the shutter/beauty/filter buttons but leaves
+     * oplus_setting_bar_left (Flash, Dual Style, Global EV) and oplus_setting_bar_right (6-dot submenu)
+     * stuck at enabled=false, clickable=false. Restore them immediately plus two one-shot posts
+     * (150ms, 420ms) after trailing capture callbacks settle — zero loops.
+     */
+    public static void reenableTopSettingBar(Object baseMode) {
+        if (baseMode == null) return;
+        try {
+            Activity act = null;
+            Class<?> cls = baseMode.getClass();
+            while (cls != null && act == null) {
+                try {
+                    Field f = cls.getDeclaredField("Z0");
+                    f.setAccessible(true);
+                    Object o = f.get(baseMode);
+                    if (o instanceof Activity) {
+                        act = (Activity) o;
+                        break;
+                    }
+                } catch (NoSuchFieldException ignored) {}
+                cls = cls.getSuperclass();
+            }
+            if (act == null) return;
+            final Activity fAct = act;
+            Runnable immediate = new Runnable() {
+                @Override
+                public void run() {
+                    restoreTopBarViews(fAct, "now");
+                    Window w = fAct.getWindow();
+                    View d = (w != null) ? w.getDecorView() : null;
+                    if (d != null) {
+                        d.postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                restoreTopBarViews(fAct, "150ms");
+                            }
+                        }, 150L);
+                        d.postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                restoreTopBarViews(fAct, "420ms");
+                            }
+                        }, 420L);
+                    }
+                }
+            };
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                immediate.run();
+            } else {
+                fAct.runOnUiThread(immediate);
+            }
+        } catch (Throwable t) {
+            Log.w("DadaCameraConfig", "reenableTopSettingBar lookup err: " + t);
+        }
     }
 }

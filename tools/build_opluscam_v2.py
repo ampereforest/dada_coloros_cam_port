@@ -17,20 +17,19 @@ import sys
 import zipfile
 from pathlib import Path
 
-PROJECT = Path(os.environ.get("OPLUSCAM_PROJECT_ROOT", Path(__file__).resolve().parents[1]))
-WORK = Path(os.environ.get("OPLUSCAM_WORK_DIR", PROJECT / "work"))
-PMX_MNT = Path(os.environ.get("OPLUSCAM_DONOR_MNT", PROJECT / "donor_mnt"))
+PROJECT = Path("/run/media/low/Local Disk/Project1")
+WORK = PROJECT / "work-v90/opluscam_work"
+PMX_MNT = PROJECT / "work-v90/pmx202_mnt"
 OUT = WORK / "out"
-SDK_JAR = Path(os.environ.get("ANDROID_JAR", PROJECT / "sdk/android.jar"))
-BUILD_TOOLS = Path(os.environ.get("ANDROID_BUILD_TOOLS", PROJECT / "sdk/build-tools"))
-BAKSMALI = Path(os.environ.get("BAKSMALI_BIN", "baksmali"))
-SMALI = Path(os.environ.get("SMALI_BIN", "smali"))
+SDK_JAR = PROJECT / "phase3_work/openeuicc/toolchain/sdk/platforms/android-37.0/android.jar"
+BUILD_TOOLS = PROJECT / "tools/android-sdk/build-tools-37.0.0"
+BAKSMALI = PROJECT / "tools/bin/baksmali"
+SMALI = PROJECT / "tools/bin/smali"
 D8 = BUILD_TOOLS / "d8"
 ZIPALIGN = BUILD_TOOLS / "zipalign"
 APKSIGNER_JAR = BUILD_TOOLS / "lib/apksigner.jar"
-KEY_P12 = Path(os.environ.get("SIGN_KEYSTORE", PROJECT / "keys/release.p12"))
-_PASS_FILE = Path(os.environ.get("SIGN_PASS_FILE", PROJECT / "keys/release.pass"))
-KEY_PASS = os.environ.get("SIGN_KEY_PASS", _PASS_FILE.read_text().strip() if _PASS_FILE.is_file() else "")
+KEY_P12 = PROJECT / "KEYS/openeuicc-release.p12"
+KEY_PASS = (PROJECT / "KEYS/openeuicc.pass").read_text().strip()
 
 
 def run(cmd, **kw):
@@ -393,7 +392,7 @@ def patch_opluscamera_apk():
     apk_dir = WORK / "build_apk"
     if apk_dir.exists():
         shutil.rmtree(apk_dir)
-    for dex in ("classes", "classes2", "classes3", "classes7"):
+    for dex in ("classes", "classes2", "classes3", "classes4", "classes7"):
         shutil.copytree(WORK / f"live_smali/{dex}", apk_dir / dex)
 
     # 1. Compile DadaCameraConfig into classes
@@ -1120,19 +1119,366 @@ def patch_opluscamera_apk():
     pkb.write_text(pkbtxt, encoding="utf-8")
     print("  [OK] Patched Slow Motion 6-mode matrix (hb/j + qm/m + pm/l0 + pm/k$b exact 4x/8x PTS stretch)")
 
-    # 5. Reassemble classes.dex, classes2.dex, classes3.dex, classes7.dex and repack OplusCamera.apk
-    for dex in ("classes", "classes2", "classes3", "classes7"):
+    # 4e. v9.6 Sprint 3: Auto-collapse top-left Dual Style expand capsule on selection (fixes top_expand_touch_mask swallow/freeze)
+    etc_c = apk_dir / "classes7/com/oplus/camera/ui/newsetting/container/CameraMenuContainerExpandTopSingle$c.smali"
+    etctxt = etc_c.read_text(encoding="utf-8")
+    old_etc = """    invoke-virtual {v7, v5, v0}, Lcom/oplus/camera/ui/newsetting/container/CameraMenuContainerExpandTopSingle;->I0(Lho/b;Lcom/oplus/camera/ui/newsetting/container/j3;)V
+
+    .line 519
+    .line 520
+    .line 521
+    return-void"""
+    new_etc = """    invoke-virtual {v7, v5, v0}, Lcom/oplus/camera/ui/newsetting/container/CameraMenuContainerExpandTopSingle;->I0(Lho/b;Lcom/oplus/camera/ui/newsetting/container/j3;)V
+
+    invoke-static {v7, v5}, Lcom/oplus/camera/configure/DadaCameraConfig;->maybeAutoCollapseTopExpand(Landroid/view/View;Ljava/lang/Object;)V
+
+    .line 519
+    .line 520
+    .line 521
+    return-void"""
+    assert old_etc in etctxt, "CameraMenuContainerExpandTopSingle$c.a() return anchor not found!"
+    etc_c.write_text(etctxt.replace(old_etc, new_etc, 1), encoding="utf-8")
+    print("  [OK] Hooked DadaCameraConfig.maybeAutoCollapseTopExpand into CameraMenuContainerExpandTopSingle$c.a()")
+
+    # 4f. v9.6 Sprint 3: Sync active FilterPresenter filterType -> DadaPreviewStyle (3D LUT live preview + 1:1 DadaJpegSaver)
+    bgv = apk_dir / "classes4/bg/v.smali"
+    bgvtxt = bgv.read_text(encoding="utf-8")
+    old_bgv = """    :cond_94
+    invoke-interface {v0, p1}, Ljava/util/List;->get(I)Ljava/lang/Object;
+
+    .line 150
+    .line 151
+    .line 152
+    move-result-object p1
+
+    .line 153
+    check-cast p1, Ljava/lang/String;"""
+    new_bgv = """    :cond_94
+    invoke-interface {v0, p1}, Ljava/util/List;->get(I)Ljava/lang/Object;
+
+    .line 150
+    .line 151
+    .line 152
+    move-result-object p1
+
+    .line 153
+    check-cast p1, Ljava/lang/String;
+
+    invoke-static {p1}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->setActiveFilter(Ljava/lang/String;)V"""
+    assert old_bgv in bgvtxt, "classes4/bg/v.smali updateFilterParam :cond_94 anchor not found!"
+    bgv.write_text(bgvtxt.replace(old_bgv, new_bgv, 1), encoding="utf-8")
+    print("  [OK] Hooked DadaPreviewStyle.setActiveFilter into classes4/bg/v.smali updateFilterParam()")
+
+    # 4g. v9.6 Sprint 3: Silence per-frame OplusCaptureResult==null warning spam for com.oplus.preview.skip.draw.frame (60fps CPU savings)
+    omle = apk_dir / "classes7/om/l$e.smali"
+    omletxt = omle.read_text(encoding="utf-8")
+    old_omle = "    sget-object v10, Lcb/q;->v1:Landroid/hardware/camera2/CaptureResult$Key;"
+    new_omle = "    if-eqz v4, :cond_2af\n\n    sget-object v10, Lcb/q;->v1:Landroid/hardware/camera2/CaptureResult$Key;"
+    assert omletxt.count(old_omle) == 1, f"classes7/om/l$e.smali skip.draw.frame anchor count={omletxt.count(old_omle)}"
+    omle.write_text(omletxt.replace(old_omle, new_omle, 1), encoding="utf-8")
+    print("  [OK] Added OplusCaptureResult null-guard in classes7/om/l$e.smali (zero per-frame skip.draw.frame spam)")
+
+    # 4h. v9.6 Sprint 3: Re-enable top setting bar items (Flash, Dual Style, Global EV, 6-dot submenu) after capture (Hal_captureFail without APS)
+    bm_fh = apk_dir / "classes7/com/oplus/camera/module/BaseMode.smali"
+    bm_fhtxt = bm_fh.read_text(encoding="utf-8")
+    old_fh = """.method public fh(ZZJZ)V
+    .registers 6
+
+    .line 1
+    iget-object p0, p0, Lcom/oplus/camera/module/BaseMode;->m:Ljava/lang/String;
+
+    .line 2
+    .line 3
+    const-string p1, "CameraTest Shutter clickable Restart\""""
+    new_fh = """.method public fh(ZZJZ)V
+    .registers 6
+
+    invoke-static {p0}, Lcom/oplus/camera/configure/DadaCameraConfig;->reenableTopSettingBar(Ljava/lang/Object;)V
+
+    .line 1
+    iget-object p0, p0, Lcom/oplus/camera/module/BaseMode;->m:Ljava/lang/String;
+
+    .line 2
+    .line 3
+    const-string p1, "CameraTest Shutter clickable Restart\""""
+    assert bm_fhtxt.count(old_fh) == 1, f"BaseMode.fh anchor count={bm_fhtxt.count(old_fh)}"
+    bm_fh.write_text(bm_fhtxt.replace(old_fh, new_fh, 1), encoding="utf-8")
+    print("  [OK] Hooked DadaCameraConfig.reenableTopSettingBar into BaseMode.fh()")
+
+    # 4i. v9.6 Sprint 3: Pure-GLES20 live 3D-LUT Filter carousel thumbnail atlas renderer (replaces APS-gated IpuFilterSdk.initThumb)
+    ipu_f = apk_dir / "classes7/com/oplus/camera/filter/ipu/IpuFilterSdk.smali"
+    iputxt = ipu_f.read_text(encoding="utf-8")
+
+    old_init_thumb = """.method public initThumb(Landroid/content/Context;II)V
+    .registers 4
+
+    .line 1
+    invoke-virtual {p1}, Landroid/content/Context;->getApplicationContext()Landroid/content/Context;
+
+    .line 2
+    .line 3
+    .line 4
+    move-result-object p2
+
+    .line 5
+    iput-object p2, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mContext:Landroid/content/Context;
+
+    .line 6
+    .line 7
+    iget-object p2, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mFilterIpuAdapter:Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;
+
+    .line 8
+    .line 9
+    invoke-virtual {p2, p1}, Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;->createFeature(Landroid/content/Context;)V
+
+    .line 10
+    .line 11
+    .line 12
+    iget-object p1, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mFilterIpuAdapter:Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;
+
+    .line 13
+    .line 14
+    const/4 p2, 0x2
+
+    .line 15
+    invoke-virtual {p1, p2}, Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;->init(I)V
+
+    .line 16
+    .line 17
+    .line 18
+    iput p2, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mProcessType:I
+
+    .line 19
+    .line 20
+    return-void"""
+    new_init_thumb = """.method public initThumb(Landroid/content/Context;II)V
+    .registers 4
+
+    .line 1
+    invoke-virtual {p1}, Landroid/content/Context;->getApplicationContext()Landroid/content/Context;
+
+    .line 2
+    .line 3
+    .line 4
+    move-result-object p2
+
+    .line 5
+    iput-object p2, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mContext:Landroid/content/Context;
+
+    .line 6
+    const/4 p2, 0x2
+
+    .line 7
+    iput p2, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mProcessType:I
+
+    .line 8
+    return-void"""
+    assert iputxt.count(old_init_thumb) == 1, f"IpuFilterSdk.initThumb anchor count={iputxt.count(old_init_thumb)}"
+    iputxt = iputxt.replace(old_init_thumb, new_init_thumb, 1)
+
+    old_is_inited = """.method public isInited()Z
+    .registers 2
+
+    .line 1
+    iget-object v0, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mFilterIpuAdapter:Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;
+
+    .line 2
+    .line 3
+    iget p0, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mProcessType:I
+
+    .line 4
+    .line 5
+    invoke-virtual {v0, p0}, Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;->isInited(I)Z"""
+    new_is_inited = """.method public isInited()Z
+    .registers 2
+
+    iget v0, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mProcessType:I
+
+    const/4 v1, 0x2
+
+    if-ne v0, v1, :cond_dada_ipu_chk
+
+    const/4 p0, 0x1
+
+    return p0
+
+    :cond_dada_ipu_chk
+    .line 1
+    iget-object v0, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mFilterIpuAdapter:Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;
+
+    .line 2
+    .line 3
+    iget p0, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mProcessType:I
+
+    .line 4
+    .line 5
+    invoke-virtual {v0, p0}, Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;->isInited(I)Z"""
+    # Note: .registers 2 only has v0 and p0; bump to .registers 3 for v1!
+    new_is_inited = new_is_inited.replace(".registers 2", ".registers 3", 1)
+    assert iputxt.count(old_is_inited) == 1, f"IpuFilterSdk.isInited anchor count={iputxt.count(old_is_inited)}"
+    iputxt = iputxt.replace(old_is_inited, new_is_inited, 1)
+
+    old_draw_map = """    .line 1
+    iget-object v0, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mFilterIpuAdapter:Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;
+
+    .line 2
+    .line 3
+    iget-object v1, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mContext:Landroid/content/Context;
+
+    .line 4
+    .line 5
+    invoke-virtual {v0, v1}, Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;->createFeature(Landroid/content/Context;)V
+
+    .line 6
+    .line 7
+    .line 8
+    iget-object v0, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mFilterIpuAdapter:Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;
+
+    .line 9
+    .line 10
+    const/4 v1, 0x2
+
+    .line 11
+    invoke-virtual {v0, v1}, Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;->init(I)V
+
+    .line 12
+    .line 13
+    .line 14
+    iget-object v2, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mFilterIpuAdapter:Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;
+
+    .line 15
+    .line 16
+    move-object v3, p1
+
+    .line 17
+    move v4, p2
+
+    .line 18
+    move v5, p3
+
+    .line 19
+    move v6, p4
+
+    .line 20
+    move v7, p5
+
+    .line 21
+    move v8, p6
+
+    .line 22
+    invoke-virtual/range {v2 .. v8}, Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;->drawFiltersFrame(Ljava/util/List;IIIFF)V
+
+    .line 23
+    .line 24
+    .line 25
+    return-void"""
+    new_draw_map = """    .line 1
+    iget-object p0, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mContext:Landroid/content/Context;
+
+    invoke-static/range {p0 .. p6}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->drawFilterMenuThumbs(Landroid/content/Context;Ljava/util/List;IIIFF)V
+
+    return-void"""
+    assert iputxt.count(old_draw_map) == 1, f"IpuFilterSdk.drawFiltersFrameMap anchor count={iputxt.count(old_draw_map)}"
+    iputxt = iputxt.replace(old_draw_map, new_draw_map, 1)
+
+    ipu_f.write_text(iputxt, encoding="utf-8")
+    print("  [OK] Hooked DadaPreviewStyle.drawFilterMenuThumbs into IpuFilterSdk (initThumb/isInited/drawFiltersFrameMap)")
+
+    # 4j. v9.6 Sprint 3: Short-circuit APS-gated FilterTexturePreview.process() (cg/b.smali) & IpuFilterSdk.init(1)
+    #     DadaPreviewStyle already applies all 157 3D LUTs directly in the main OES preview shader with zero extra FBO pass;
+    #     skipping APS init(1) eliminates BaseProcessUnitSDK.init client-is-null & AbstractFilterSdk.setGrainAmount NPE crash!
+    old_init_prev = """.method public init(Landroid/content/Context;IIZ)V
+    .registers 5
+
+    .line 1
+    iput-object p1, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mContext:Landroid/content/Context;
+
+    .line 2
+    .line 3
+    iput p2, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mWidth:I
+
+    .line 4
+    .line 5
+    iput p3, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mHeight:I
+
+    .line 6
+    .line 7
+    iget-object p2, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mFilterIpuAdapter:Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;
+
+    .line 8
+    .line 9
+    invoke-virtual {p2, p1}, Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;->createFeature(Landroid/content/Context;)V
+
+    .line 10
+    .line 11
+    .line 12
+    iget-object p1, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mFilterIpuAdapter:Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;
+
+    .line 13
+    .line 14
+    const/4 p2, 0x1
+
+    .line 15
+    invoke-virtual {p1, p2}, Lcom/oplus/camera/filter/ipuadapter/FilterIpuAdapter;->init(I)V
+
+    .line 16
+    .line 17
+    .line 18
+    iput p2, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mProcessType:I
+
+    .line 19
+    .line 20
+    return-void"""
+    new_init_prev = """.method public init(Landroid/content/Context;IIZ)V
+    .registers 5
+
+    .line 1
+    iput-object p1, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mContext:Landroid/content/Context;
+
+    iput p2, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mWidth:I
+
+    iput p3, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mHeight:I
+
+    const/4 p1, 0x1
+
+    iput p1, p0, Lcom/oplus/camera/filter/ipu/IpuFilterSdk;->mProcessType:I
+
+    return-void"""
+    assert iputxt.count(old_init_prev) == 1, f"IpuFilterSdk.init anchor count={iputxt.count(old_init_prev)}"
+    ipu_f.write_text(iputxt.replace(old_init_prev, new_init_prev, 1), encoding="utf-8")
+
+    cgb = apk_dir / "classes4/cg/b.smali"
+    cgbtxt = cgb.read_text(encoding="utf-8")
+    old_cgb = """.method public final process(Lcom/oplus/camera/filter/texturepreview/FrameInfo;)Z
+    .registers 40"""
+    new_cgb = """.method public final process(Lcom/oplus/camera/filter/texturepreview/FrameInfo;)Z
+    .registers 40
+
+    const/4 v0, 0x0
+
+    return v0"""
+    assert cgbtxt.count(old_cgb) == 1, f"classes4/cg/b.smali process anchor count={cgbtxt.count(old_cgb)}"
+    cgb.write_text(cgbtxt.replace(old_cgb, new_cgb, 1), encoding="utf-8")
+    print("  [OK] Short-circuited APS FilterTexturePreview.process() (cg/b.smali) & IpuFilterSdk.init(1) (0 NPE)")
+
+    # 5. Reassemble classes.dex, classes2.dex, classes3.dex, classes4.dex, classes7.dex and repack OplusCamera.apk
+    for dex in ("classes", "classes2", "classes3", "classes4", "classes7"):
         run([SMALI, "a", "--api", "35", apk_dir / dex, "-o", apk_dir / f"{dex}.dex"])
 
     repack = apk_dir / "OplusCamera_repack.apk"
     shutil.copyfile(WORK / "live/OplusCamera.apk", repack)
     # Strip old signature files before zipalign+apksigner, preserving all non-sig META-INF/*
+    lut_src = PROJECT / "tmp/v96/pmx_luts"
+    if not lut_src.is_dir():
+        lut_src = WORK / "dada_luts"
     with zipfile.ZipFile(WORK / "live/OplusCamera.apk", "r") as zin, \
          zipfile.ZipFile(repack, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        replace_dex = {f"{d}.dex": (apk_dir / f"{d}.dex").read_bytes() for d in ("classes", "classes2", "classes3", "classes7")}
+        replace_dex = {f"{d}.dex": (apk_dir / f"{d}.dex").read_bytes() for d in ("classes", "classes2", "classes3", "classes4", "classes7")}
         for info in zin.infolist():
             fn = info.filename
             if fn.startswith("META-INF/") and (fn.endswith(".SF") or fn.endswith(".RSA") or fn.endswith(".DSA") or fn.endswith(".EC") or fn == "META-INF/MANIFEST.MF"):
+                continue
+            if fn.startswith("assets/dada_luts/"):
                 continue
             if fn in replace_dex:
                 zi = zipfile.ZipInfo(fn, date_time=(2009, 1, 1, 0, 0, 0))
@@ -1143,12 +1489,21 @@ def patch_opluscamera_apk():
                 zi.compress_type = info.compress_type
                 zi.external_attr = info.external_attr
                 zout.writestr(zi, zin.read(fn))
+        lut_added = 0
+        if lut_src.is_dir():
+            for lp in sorted(lut_src.iterdir()):
+                if lp.is_file() and lp.stat().st_size in (16384, 131072):
+                    zi = zipfile.ZipInfo(f"assets/dada_luts/{lp.name}", date_time=(2009, 1, 1, 0, 0, 0))
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    zout.writestr(zi, lp.read_bytes())
+                    lut_added += 1
+        print(f"  [OK] Bundled {lut_added} authentic 3D LUT binaries into assets/dada_luts/")
 
     aligned = apk_dir / "OplusCamera_aligned.apk"
     out_apk = OUT / "OplusCamera.apk"
     run([ZIPALIGN, "-f", "-P", "16", "4", repack, aligned])
     run([
-        "java", "-Xmx1024M", f"-Djava.io.tmpdir={PROJECT / 'tmp_build'}",
+        "java", "-Xmx1024M", f"-Djava.io.tmpdir={PROJECT / 'tmp/v96'}",
         "-jar", APKSIGNER_JAR, "sign",
         "--ks", KEY_P12,
         "--ks-type", "PKCS12",
@@ -1163,7 +1518,7 @@ def patch_opluscamera_apk():
     ])
     run([ZIPALIGN, "-c", "-P", "16", "4", out_apk])
     v = subprocess.run([
-        "java", "-Xmx1024M", f"-Djava.io.tmpdir={PROJECT / 'tmp_build'}",
+        "java", "-Xmx1024M", f"-Djava.io.tmpdir={PROJECT / 'tmp/v96'}",
         "-jar", str(APKSIGNER_JAR), "verify", "--min-sdk-version", "21", "--verbose", str(out_apk)
     ], capture_output=True, text=True, check=True)
     assert "Verified using v1 scheme (JAR signing): true" in v.stdout
