@@ -62,6 +62,94 @@ def patch_sdk():
     compile_java_to_smali(WORK / "src/DadaTelemetry.java", sdk_dir / "smali", "telemetry")
     compile_java_to_smali(WORK / "src/DadaCameraEnhancer.java", sdk_dir / "smali", "enhancer", extra_cp=WORK / "jbuild_telemetry/obj")
 
+    # Section 6: Ensure SurfacePool.createImageReader() cache hits verify format compatibility
+    # (prevents reusing stale YUV/JPEG ImageReader when MASTER Format switches JPG <-> RAW <-> RAW+!)
+    sp_f = sdk_dir / "smali/com/oplus/ocs/camera/common/surface/SurfacePool.smali"
+    sp_txt = sp_f.read_text(encoding="utf-8")
+    if "DadaCameraEnhancer;->isCachedImageReaderCompatible" not in sp_txt:
+        old_sp_chk = """    invoke-virtual {v4}, Landroid/util/Size;->getHeight()I
+
+    move-result v5
+
+    if-eq v0, v5, :cond_cc"""
+        new_sp_chk = """    invoke-virtual {v4}, Landroid/util/Size;->getHeight()I
+
+    move-result v5
+
+    if-ne v0, v5, :cond_5c
+
+    invoke-static {p1, v3, v4}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->isCachedImageReaderCompatible(Ljava/lang/Object;Landroid/media/ImageReader;Landroid/util/Size;)Z
+
+    move-result v0
+
+    if-eqz v0, :cond_5c
+
+    goto :cond_cc"""
+        assert sp_txt.count(old_sp_chk) == 1, f"SurfacePool.createImageReader cache-check anchor count={sp_txt.count(old_sp_chk)}"
+        sp_txt = sp_txt.replace(old_sp_chk, new_sp_chk, 1)
+        sp_f.write_text(sp_txt, encoding="utf-8")
+        print("  [OK] Hooked DadaCameraEnhancer.isCachedImageReaderCompatible into SurfacePool.createImageReader()")
+
+    # Section 6: Guard missing null check on BaseMode.mPreviewResult at BaseMode.createRequestTag:1538
+    # (prevents NPE right after live ModeManager.reconfigureSession() when switching RAW/RAW+/50MP)
+    bm_f = sdk_dir / "smali/com/oplus/ocs/camera/producer/mode/BaseMode.smali"
+    bm_txt = bm_f.read_text(encoding="utf-8")
+    old_bm_npe = """    if-eqz p2, :cond_1c3
+
+    iget-object p2, p0, Lcom/oplus/ocs/camera/producer/mode/BaseMode;->mPreviewResult:Lcom/oplus/ocs/camera/appinterface/CameraPreviewCallbackAdapter$PreviewResult;
+
+    sget-object v5, Lcom/oplus/ocs/camera/common/parameter/apsadapter/ApsDecisionParameter;->KEY_PREVIEW_LIVEPHOTO_ENABLE:Lcom/oplus/ocs/camera/common/parameter/apsadapter/ApsBaseParameter$Key;"""
+    new_bm_npe = """    if-eqz p2, :cond_1c3
+
+    iget-object p2, p0, Lcom/oplus/ocs/camera/producer/mode/BaseMode;->mPreviewResult:Lcom/oplus/ocs/camera/appinterface/CameraPreviewCallbackAdapter$PreviewResult;
+
+    if-eqz p2, :cond_1c3
+
+    sget-object v5, Lcom/oplus/ocs/camera/common/parameter/apsadapter/ApsDecisionParameter;->KEY_PREVIEW_LIVEPHOTO_ENABLE:Lcom/oplus/ocs/camera/common/parameter/apsadapter/ApsBaseParameter$Key;"""
+    if new_bm_npe not in bm_txt:
+        assert bm_txt.count(old_bm_npe) == 1, f"BaseMode.createRequestTag mPreviewResult anchor count={bm_txt.count(old_bm_npe)}"
+        bm_txt = bm_txt.replace(old_bm_npe, new_bm_npe, 1)
+    old_sel_pr = """    .line 4519
+    :try_start_9
+    sget-object v4, Lcom/oplus/ocs/camera/metadata/UPreviewKeys;->KEY_FAST_SHOT_VERSION:Lcom/oplus/ocs/camera/metadata/PreviewKey;"""
+    new_sel_pr = """    .line 4519
+    :try_start_9
+    iget-object v4, p0, Lcom/oplus/ocs/camera/producer/mode/BaseMode;->mPreviewResult:Lcom/oplus/ocs/camera/appinterface/CameraPreviewCallbackAdapter$PreviewResult;
+
+    invoke-static {v4}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->ensurePreviewResult(Ljava/lang/Object;)Ljava/lang/Object;
+
+    move-result-object v4
+
+    check-cast v4, Lcom/oplus/ocs/camera/appinterface/CameraPreviewCallbackAdapter$PreviewResult;
+
+    iput-object v4, p0, Lcom/oplus/ocs/camera/producer/mode/BaseMode;->mPreviewResult:Lcom/oplus/ocs/camera/appinterface/CameraPreviewCallbackAdapter$PreviewResult;
+
+    sget-object v4, Lcom/oplus/ocs/camera/metadata/UPreviewKeys;->KEY_FAST_SHOT_VERSION:Lcom/oplus/ocs/camera/metadata/PreviewKey;"""
+    if "DadaCameraEnhancer;->ensurePreviewResult" not in bm_txt:
+        assert bm_txt.count(old_sel_pr) == 1, f"BaseMode.selectTakePicturePreviewResult anchor count={bm_txt.count(old_sel_pr)}"
+        bm_txt = bm_txt.replace(old_sel_pr, new_sel_pr, 1)
+    bm_f.write_text(bm_txt, encoding="utf-8")
+    print("  [OK] Guarded BaseMode.createRequestTag:1538 + hooked ensurePreviewResult() in selectTakePicturePreviewResult()")
+
+    # Section 6: Record active ProducerImpl so intercepted RAW/50MP/Night captures reset mbApsFinishAddFrame=true
+    prod_f = sdk_dir / "smali/com/oplus/ocs/camera/producer/ProducerImpl.smali"
+    prod_txt = prod_f.read_text(encoding="utf-8")
+    old_prod = """.method public setApsFinishAddFrame(Z)V
+    .registers 4
+
+    .line 303"""
+    new_prod = """.method public setApsFinishAddFrame(Z)V
+    .registers 4
+
+    invoke-static {p0}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->recordProducer(Ljava/lang/Object;)V
+
+    .line 303"""
+    if "DadaCameraEnhancer;->recordProducer" not in prod_txt:
+        assert prod_txt.count(old_prod) == 1, f"ProducerImpl.setApsFinishAddFrame anchor count={prod_txt.count(old_prod)}"
+        prod_txt = prod_txt.replace(old_prod, new_prod, 1)
+        prod_f.write_text(prod_txt, encoding="utf-8")
+        print("  [OK] Hooked DadaCameraEnhancer.recordProducer() into ProducerImpl.setApsFinishAddFrame()")
+
     # 1b. Hook DadaCameraEnhancer.onBuildRequest into CaptureRequestBuilderProxy.build() (zero-haze 60fps video + 50MP MAX_RES)
     crbp = sdk_dir / "smali/com/oplus/ocs/camera/metadata/parameter/CaptureRequestBuilderProxy.smali"
     crbptxt = crbp.read_text(encoding="utf-8")
@@ -741,11 +829,16 @@ def patch_opluscamera_apk():
     idg.write_text(idgtxt, encoding="utf-8")
     print("  [OK] Unlocked front 720p60 in ke/g.smali & id/g.smali (all 6 front video modes enabled)")
 
-    # 3b. Compile DadaPreviewStyle into classes/ and hook live OES viewfinder grading (y0.h, y0.s, dd/e.G2)
+    # 3b. Compile DadaPunchHoleGlowView + DadaPreviewStyle into classes/ and hook live OES viewfinder grading (y0.h, y0.s, dd/e.G2)
     gl_dir = apk_dir / "classes/com/oplus/camera/common/gl"
-    for old_ps in gl_dir.glob("DadaPreviewStyle*.smali"):
-        old_ps.unlink()
-    compile_java_to_smali(WORK / "src/DadaPreviewStyle.java", apk_dir / "classes", "previewstyle")
+    for pat in ("DadaPreviewStyle*.smali", "DadaPunchHoleGlowView*.smali"):
+        for old_ps in gl_dir.glob(pat):
+            old_ps.unlink()
+    compile_java_to_smali(
+        [WORK / "src/DadaPunchHoleGlowView.java", WORK / "src/DadaPreviewStyle.java"],
+        apk_dir / "classes",
+        "previewstyle",
+    )
 
     y0 = apk_dir / "classes/com/oplus/camera/common/gl/y0.smali"
     y0txt = y0.read_text(encoding="utf-8")
@@ -823,9 +916,66 @@ def patch_opluscamera_apk():
     invoke-virtual {p0, p1}, Lcom/oplus/camera/common/gl/y0;->e(Ljava/lang/String;)I"""
     assert old_y0n in y0txt, "y0.smali n() anchor not found!"
     y0txt = y0txt.replace(old_y0n, new_y0n, 1)
+
+    old_y0a = """.method public final a()V
+    .registers 1
+
+    .line 1
+    invoke-virtual {p0}, Lcom/oplus/camera/common/gl/y0;->c()I
+
+    .line 2
+    .line 3
+    .line 4
+    move-result p0
+
+    .line 5
+    invoke-static {p0}, Landroid/opengl/GLES20;->glDisableVertexAttribArray(I)V
+
+    .line 6
+    .line 7
+    .line 8
+    return-void"""
+    new_y0a = """.method public final a()V
+    .registers 2
+
+    .line 1
+    invoke-virtual {p0}, Lcom/oplus/camera/common/gl/y0;->c()I
+
+    .line 2
+    .line 3
+    .line 4
+    move-result v0
+
+    .line 5
+    invoke-static {v0}, Landroid/opengl/GLES20;->glDisableVertexAttribArray(I)V
+
+    iget v0, p0, Lcom/oplus/camera/common/gl/y0;->a:I
+
+    invoke-static {v0}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onAfterGlDraw(I)V
+
+    .line 6
+    .line 7
+    .line 8
+    return-void"""
+    assert old_y0a in y0txt, "y0.smali a() anchor not found!"
+    y0txt = y0txt.replace(old_y0a, new_y0a, 1)
     y0.write_text(y0txt, encoding="utf-8")
 
-    # 3b2. Hook CameraManager.Z1() so toggling PRO Extra HD (pref_high_resolution_key) triggers h3() session reconfigure
+    # 3b1b. Hook ka/t1.c(II)I so DadaPreviewStyle records exact live OES texture ID on every glBindTexture
+    t1 = apk_dir / "classes/ka/t1.smali"
+    t1txt = t1.read_text(encoding="utf-8")
+    old_t1 = """    :cond_1f
+    invoke-static {p0, p1}, Landroid/opengl/GLES20;->glBindTexture(II)V"""
+    new_t1 = """    :cond_1f
+    invoke-static {p0, p1}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onBindTexture(II)V
+
+    invoke-static {p0, p1}, Landroid/opengl/GLES20;->glBindTexture(II)V"""
+    assert old_t1 in t1txt, "ka/t1.smali c() glBindTexture anchor not found!"
+    t1txt = t1txt.replace(old_t1, new_t1, 1)
+    t1.write_text(t1txt, encoding="utf-8")
+
+    # 3b2. Hook CameraManager.Z1() so toggling PRO/MASTER RAW (pref_raw/pref_super_raw) or Extra HD 50MP
+    # (pref_high_resolution_key) triggers REAL ModeManager.reconfigureSession() (this.R.c1.U()V)!
     cm = apk_dir / "classes/com/oplus/camera/CameraManager.smali"
     cmtxt = cm.read_text(encoding="utf-8")
     old_cm = """    iget-object v2, v1, Lcom/oplus/camera/data/DataKey;->f:Ljava/lang/String;
@@ -849,6 +999,14 @@ def patch_opluscamera_apk():
 
     if-nez v5, :cond_dada_reconf
 
+    const-string v5, "pref_super_raw_control_key"
+
+    invoke-virtual {v5, v2}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    move-result v5
+
+    if-nez v5, :cond_dada_reconf
+
     const-string v5, "pref_high_resolution_key"
 
     invoke-virtual {v5, v2}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
@@ -857,11 +1015,98 @@ def patch_opluscamera_apk():
 
     if-eqz v5, :cond_63
 
-    :cond_dada_reconf"""
+    :cond_dada_reconf
+    iget-object v2, v0, Lcom/oplus/camera/CameraManager;->R:Lfm/k4;
+
+    if-eqz v2, :cond_dada_reconf_h3
+
+    iget-object v2, v2, Lfm/k4;->c1:Lfm/k4$a;
+
+    if-eqz v2, :cond_dada_reconf_h3
+
+    invoke-virtual {v2}, Lfm/k4$a;->U()V
+
+    :cond_dada_reconf_h3"""
     assert old_cm in cmtxt, "CameraManager.Z1 pref_raw_control_key anchor not found!"
     cmtxt = cmtxt.replace(old_cm, new_cm, 1)
     cm.write_text(cmtxt, encoding="utf-8")
-    print("  [OK] Hooked y0.n() optical parallax matrix + CameraManager.Z1() PRO Extra HD h3() reconfigure")
+
+    # 3b2b. Hook CameraManager$e.smali so toggling MASTER Format (pref_super_raw_control_key: JPG/RAW/RAW+)
+    # also triggers ModeManager.reconfigureSession() (this.a.R.c1.U()V) cleanly
+    cme = apk_dir / "classes/com/oplus/camera/CameraManager$e.smali"
+    cmetxt = cme.read_text(encoding="utf-8")
+    old_cme = """    const-string p2, "pref_super_raw_control_key"
+
+    .line 453
+    .line 454
+    invoke-virtual {p2, p1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    .line 455
+    .line 456
+    .line 457
+    move-result p2
+
+    .line 458
+    if-eqz p2, :cond_1fd
+
+    .line 459
+    .line 460
+    const-string p2, "com.oplus.feature.professional.super.raw.support\""""
+    new_cme = """    const-string p2, "pref_super_raw_control_key"
+
+    .line 453
+    .line 454
+    invoke-virtual {p2, p1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    .line 455
+    .line 456
+    .line 457
+    move-result p2
+
+    .line 458
+    if-eqz p2, :cond_1fd
+
+    iget-object p2, p0, Lcom/oplus/camera/CameraManager$e;->a:Lcom/oplus/camera/CameraManager;
+
+    if-eqz p2, :cond_dada_sraw_done
+
+    iget-object p2, p2, Lcom/oplus/camera/CameraManager;->R:Lfm/k4;
+
+    if-eqz p2, :cond_dada_sraw_done
+
+    iget-object p2, p2, Lfm/k4;->c1:Lfm/k4$a;
+
+    if-eqz p2, :cond_dada_sraw_done
+
+    invoke-virtual {p2}, Lfm/k4$a;->U()V
+
+    :cond_dada_sraw_done
+    .line 459
+    .line 460
+    const-string p2, "com.oplus.feature.professional.super.raw.support\""""
+    assert old_cme in cmetxt, "CameraManager$e.smali pref_super_raw_control_key anchor not found!"
+    cmetxt = cmetxt.replace(old_cme, new_cme, 1)
+    cme.write_text(cmetxt, encoding="utf-8")
+
+    # 3b2c. Remove stray 0.0 zoom dot in Master mode (hm/k0.E7 sets y0=true even when second.zoom.point=0.0)
+    k0f = apk_dir / "classes7/hm/k0.smali"
+    k0txt = k0f.read_text(encoding="utf-8")
+    old_k0_zoom = """    iput v2, v0, Ldb/c;->L0:F
+
+    .line 24
+    .line 25
+    iput-boolean v1, v0, Ldb/c;->y0:Z"""
+    new_k0_zoom = """    iput v2, v0, Ldb/c;->L0:F
+
+    .line 24
+    .line 25
+    const/4 v2, 0x0
+
+    iput-boolean v2, v0, Ldb/c;->y0:Z"""
+    assert old_k0_zoom in k0txt, "hm/k0.smali E7() y0 zoom dot anchor not found!"
+    k0txt = k0txt.replace(old_k0_zoom, new_k0_zoom, 1)
+    k0f.write_text(k0txt, encoding="utf-8")
+    print("  [OK] Hooked y0.n()/y0.a() + ka/t1.c() + ModeManager.reconfigureSession() (R.c1.U) + Master zoom bar clean [0.6,1,2,2.6]")
 
     dde = apk_dir / "classes3/dd/e.smali"
     ddetxt = dde.read_text(encoding="utf-8")
@@ -1011,8 +1256,33 @@ def patch_opluscamera_apk():
     )
     cptxt, n_cp = pat_cp.subn(repl_cp, cptxt, count=1)
     assert n_cp == 1, "CaptureProcessor.l() CameraRequestTag.A anchor not found!"
+    pat_dec = re.compile(
+        r'(:goto_6a' + ws_ln_cp + r'if-eqz v6, :cond_70' + ws_ln_cp + r'iget-object v1, v6, Lcb/e;->e:Ljava/lang/String;)',
+        re.S,
+    )
+    repl_dec = (
+        r':goto_6a\n\n'
+        r'    invoke-static {v6}, Lcom/oplus/camera/configure/DadaCameraConfig;->ensureDecisionResult(Ljava/lang/Object;)Ljava/lang/Object;\n\n'
+        r'    move-result-object v1\n\n'
+        r'    check-cast v1, Lcb/e;\n\n'
+        r'    move-object v6, v1\n\n'
+        r'    if-eqz v6, :cond_70\n\n'
+        r'    iget-object v1, v6, Lcb/e;->e:Ljava/lang/String;'
+    )
+    cptxt, n_dec = pat_dec.subn(repl_dec, cptxt, count=1)
+    assert n_dec == 1, "CaptureProcessor.capture() decisionResult :goto_6a anchor not found!"
+    pat_rec = re.compile(
+        r'(new-instance v15, Lmm/b;' + ws_ln_cp + r'invoke-direct \{v15, v10, v11\}, Lmm/b;-><init>\(J\)V)',
+        re.S,
+    )
+    repl_rec = (
+        r'\1\n\n'
+        r'    invoke-static {v7, v15}, Lcom/oplus/camera/configure/DadaCameraConfig;->recordActiveCapture(Ljava/lang/Object;Ljava/lang/Object;)V'
+    )
+    cptxt, n_rec = pat_rec.subn(repl_rec, cptxt, count=1)
+    assert n_rec == 1, "CaptureProcessor.capture() recordActiveCapture Lmm/b anchor not found!"
     cpf.write_text(cptxt, encoding="utf-8")
-    print("  [OK] Clamped CaptureProcessor.l() CameraRequestTag.A <= 0 -> 1 (fixes Night burstCapture count=0)")
+    print("  [OK] Clamped CaptureProcessor.l() + ensureDecisionResult() + recordActiveCapture()/completeActiveCapture()")
 
     # 4c. Slow Motion 6-mode unlock (720p/1080p/4K @ 120fps/240fps) + real 4x/8x PTS stretch
     # (a) Bypass protobuf conflict table for pref_slow_video_size_key <-> pref_slow_video_rear_fps_v2_key in classes2/hb/j.smali
@@ -1147,7 +1417,27 @@ def patch_opluscamera_apk():
     return-void"""
     assert old_etc in etctxt, "CameraMenuContainerExpandTopSingle$c.a() return anchor not found!"
     etc_c.write_text(etctxt.replace(old_etc, new_etc, 1), encoding="utf-8")
-    print("  [OK] Hooked DadaCameraConfig.maybeAutoCollapseTopExpand into CameraMenuContainerExpandTopSingle$c.a()")
+
+    # Also hook CameraMenuContainerExpandTopSingle$d (handles pref_super_raw_control_key Format JPG/RAW/RAW+)
+    etc_d = apk_dir / "classes7/com/oplus/camera/ui/newsetting/container/CameraMenuContainerExpandTopSingle$d.smali"
+    etcdtxt = etc_d.read_text(encoding="utf-8")
+    old_etcd = """    invoke-virtual {p1, p0, p2}, Lcom/oplus/camera/ui/newsetting/container/CameraMenuContainerExpandTopSingle;->I0(Lho/b;Lcom/oplus/camera/ui/newsetting/container/j3;)V
+
+    .line 20
+    .line 21
+    .line 22
+    return-void"""
+    new_etcd = """    invoke-virtual {p1, p0, p2}, Lcom/oplus/camera/ui/newsetting/container/CameraMenuContainerExpandTopSingle;->I0(Lho/b;Lcom/oplus/camera/ui/newsetting/container/j3;)V
+
+    invoke-static {p1, p0}, Lcom/oplus/camera/configure/DadaCameraConfig;->maybeAutoCollapseTopExpand(Landroid/view/View;Ljava/lang/Object;)V
+
+    .line 20
+    .line 21
+    .line 22
+    return-void"""
+    assert old_etcd in etcdtxt, "CameraMenuContainerExpandTopSingle$d return anchor not found!"
+    etc_d.write_text(etcdtxt.replace(old_etcd, new_etcd, 1), encoding="utf-8")
+    print("  [OK] Hooked DadaCameraConfig.maybeAutoCollapseTopExpand into CameraMenuContainerExpandTopSingle$c & $d")
 
     # 4f. v9.6 Sprint 3: Sync active FilterPresenter filterType -> DadaPreviewStyle (3D LUT live preview + 1:1 DadaJpegSaver)
     bgv = apk_dir / "classes4/bg/v.smali"
@@ -1644,6 +1934,33 @@ def patch_opluscamera_apk():
     llh.write_text(llh_txt.replace(old_llh, new_llh, 1), encoding="utf-8")
     print("  [OK] Hooked DadaPreviewStyle.mapZoomToFocalMm into ZoomStreetFocalLengthUnit (ll/h.b -> 14/23/46/60mm, 0mm eliminated)")
 
+    # 4m. v9.7 Sprint 2 (Section 3): Bypass BaseMode CF_AF_STATE_CHECK capture refusal when shaking/handheld!
+    bm_f = apk_dir / "classes7/com/oplus/camera/module/BaseMode.smali"
+    bm_txt = bm_f.read_text(encoding="utf-8")
+    old_af_gate = """    if-eqz v2, :cond_77
+
+    .line 101
+    .line 102
+    iget-object v0, p0, Lcom/oplus/camera/module/BaseMode;->m:Ljava/lang/String;
+
+    .line 103
+    .line 104
+    const-string v1, "capture, checkStateBeforeCapture true, so return\""""
+    new_af_gate = """    const/4 v2, 0x0
+
+    if-eqz v2, :cond_77
+
+    .line 101
+    .line 102
+    iget-object v0, p0, Lcom/oplus/camera/module/BaseMode;->m:Ljava/lang/String;
+
+    .line 103
+    .line 104
+    const-string v1, "capture, checkStateBeforeCapture true, so return\""""
+    assert bm_txt.count(old_af_gate) == 1, f"BaseMode CF_AF_STATE_CHECK anchor count={bm_txt.count(old_af_gate)}"
+    bm_f.write_text(bm_txt.replace(old_af_gate, new_af_gate, 1), encoding="utf-8")
+    print("  [OK] Bypassed BaseMode CF_AF_STATE_CHECK refusal (shutter NEVER drops on handheld shake!)")
+
     # 5. Reassemble classes.dex, classes2.dex, classes3.dex, classes4.dex, classes7.dex and repack OplusCamera.apk
     for dex in ("classes", "classes2", "classes3", "classes4", "classes7"):
         run([SMALI, "a", "--api", "35", apk_dir / dex, "-o", apk_dir / f"{dex}.dex"])
@@ -1661,9 +1978,9 @@ def patch_opluscamera_apk():
             fn = info.filename
             if fn.startswith("META-INF/") and (fn.endswith(".SF") or fn.endswith(".RSA") or fn.endswith(".DSA") or fn.endswith(".EC") or fn == "META-INF/MANIFEST.MF"):
                 continue
-            if fn.startswith("assets/dada_luts/"):
+            if fn.startswith("assets/dada_luts/") or fn.startswith("assets/dada_ncnn/"):
                 continue
-            if fn == "lib/arm64-v8a/libdada_isp.so":
+            if fn in ("lib/arm64-v8a/libdada_isp.so", "lib/arm64-v8a/libdada_ncnn.so"):
                 continue
             if fn in replace_dex:
                 zi = zipfile.ZipInfo(fn, date_time=(2009, 1, 1, 0, 0, 0))
@@ -1674,12 +1991,23 @@ def patch_opluscamera_apk():
                 zi.compress_type = info.compress_type
                 zi.external_attr = info.external_attr
                 zout.writestr(zi, zin.read(fn))
-        native_isp_so = WORK / "native/libdada_isp.so"
-        assert native_isp_so.is_file(), f"Missing compiled native ISP library: {native_isp_so}"
-        zi_so = zipfile.ZipInfo("lib/arm64-v8a/libdada_isp.so", date_time=(2009, 1, 1, 0, 0, 0))
-        zi_so.compress_type = zipfile.ZIP_STORED
-        zout.writestr(zi_so, native_isp_so.read_bytes())
-        print(f"  [OK] Bundled uncompressed lib/arm64-v8a/libdada_isp.so ({native_isp_so.stat().st_size:,} B)")
+        for so_name in ("libdada_isp.so", "libdada_ncnn.so"):
+            native_so = WORK / "native" / so_name
+            assert native_so.is_file(), f"Missing compiled native library: {native_so}"
+            zi_so = zipfile.ZipInfo(f"lib/arm64-v8a/{so_name}", date_time=(2009, 1, 1, 0, 0, 0))
+            zi_so.compress_type = zipfile.ZIP_STORED
+            zout.writestr(zi_so, native_so.read_bytes())
+            print(f"  [OK] Bundled uncompressed lib/arm64-v8a/{so_name} ({native_so.stat().st_size:,} B)")
+        ncnn_dir = WORK / "dada_ncnn"
+        ncnn_added = 0
+        if ncnn_dir.is_dir():
+            for mp in sorted(ncnn_dir.iterdir()):
+                if mp.is_file() and (mp.name.endswith(".param") or mp.name.endswith(".bin")):
+                    zi = zipfile.ZipInfo(f"assets/dada_ncnn/{mp.name}", date_time=(2009, 1, 1, 0, 0, 0))
+                    zi.compress_type = zipfile.ZIP_STORED
+                    zout.writestr(zi, mp.read_bytes())
+                    ncnn_added += 1
+        print(f"  [OK] Bundled {ncnn_added} uncompressed ncnn Vulkan AI model files into assets/dada_ncnn/")
         lut_added = 0
         if lut_src.is_dir():
             for lp in sorted(lut_src.iterdir()):
@@ -1832,6 +2160,94 @@ def patch_sdk_rebase():
         p.unlink()
     compile_java_to_smali(WORK / "src/DadaTelemetry.java", sdk_dir / "smali", "telemetry")
     compile_java_to_smali(WORK / "src/DadaCameraEnhancer.java", sdk_dir / "smali", "enhancer", extra_cp=WORK / "jbuild_telemetry/obj")
+
+    # Section 6: Ensure SurfacePool.createImageReader() cache hits verify format compatibility
+    # (prevents reusing stale YUV/JPEG ImageReader when MASTER Format switches JPG <-> RAW <-> RAW+!)
+    sp_f = sdk_dir / "smali/com/oplus/ocs/camera/common/surface/SurfacePool.smali"
+    sp_txt = sp_f.read_text(encoding="utf-8")
+    if "DadaCameraEnhancer;->isCachedImageReaderCompatible" not in sp_txt:
+        old_sp_chk = """    invoke-virtual {v4}, Landroid/util/Size;->getHeight()I
+
+    move-result v5
+
+    if-eq v0, v5, :cond_cc"""
+        new_sp_chk = """    invoke-virtual {v4}, Landroid/util/Size;->getHeight()I
+
+    move-result v5
+
+    if-ne v0, v5, :cond_5c
+
+    invoke-static {p1, v3, v4}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->isCachedImageReaderCompatible(Ljava/lang/Object;Landroid/media/ImageReader;Landroid/util/Size;)Z
+
+    move-result v0
+
+    if-eqz v0, :cond_5c
+
+    goto :cond_cc"""
+        assert sp_txt.count(old_sp_chk) == 1, f"SurfacePool.createImageReader cache-check anchor count={sp_txt.count(old_sp_chk)}"
+        sp_txt = sp_txt.replace(old_sp_chk, new_sp_chk, 1)
+        sp_f.write_text(sp_txt, encoding="utf-8")
+        print("  [OK] Hooked DadaCameraEnhancer.isCachedImageReaderCompatible into SurfacePool.createImageReader()")
+
+    # Section 6: Guard missing null check on BaseMode.mPreviewResult at BaseMode.createRequestTag:1538
+    # (prevents NPE right after live ModeManager.reconfigureSession() when switching RAW/RAW+/50MP)
+    bm_f = sdk_dir / "smali/com/oplus/ocs/camera/producer/mode/BaseMode.smali"
+    bm_txt = bm_f.read_text(encoding="utf-8")
+    old_bm_npe = """    if-eqz p2, :cond_1c3
+
+    iget-object p2, p0, Lcom/oplus/ocs/camera/producer/mode/BaseMode;->mPreviewResult:Lcom/oplus/ocs/camera/appinterface/CameraPreviewCallbackAdapter$PreviewResult;
+
+    sget-object v5, Lcom/oplus/ocs/camera/common/parameter/apsadapter/ApsDecisionParameter;->KEY_PREVIEW_LIVEPHOTO_ENABLE:Lcom/oplus/ocs/camera/common/parameter/apsadapter/ApsBaseParameter$Key;"""
+    new_bm_npe = """    if-eqz p2, :cond_1c3
+
+    iget-object p2, p0, Lcom/oplus/ocs/camera/producer/mode/BaseMode;->mPreviewResult:Lcom/oplus/ocs/camera/appinterface/CameraPreviewCallbackAdapter$PreviewResult;
+
+    if-eqz p2, :cond_1c3
+
+    sget-object v5, Lcom/oplus/ocs/camera/common/parameter/apsadapter/ApsDecisionParameter;->KEY_PREVIEW_LIVEPHOTO_ENABLE:Lcom/oplus/ocs/camera/common/parameter/apsadapter/ApsBaseParameter$Key;"""
+    if new_bm_npe not in bm_txt:
+        assert bm_txt.count(old_bm_npe) == 1, f"BaseMode.createRequestTag mPreviewResult anchor count={bm_txt.count(old_bm_npe)}"
+        bm_txt = bm_txt.replace(old_bm_npe, new_bm_npe, 1)
+    old_sel_pr = """    .line 4519
+    :try_start_9
+    sget-object v4, Lcom/oplus/ocs/camera/metadata/UPreviewKeys;->KEY_FAST_SHOT_VERSION:Lcom/oplus/ocs/camera/metadata/PreviewKey;"""
+    new_sel_pr = """    .line 4519
+    :try_start_9
+    iget-object v4, p0, Lcom/oplus/ocs/camera/producer/mode/BaseMode;->mPreviewResult:Lcom/oplus/ocs/camera/appinterface/CameraPreviewCallbackAdapter$PreviewResult;
+
+    invoke-static {v4}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->ensurePreviewResult(Ljava/lang/Object;)Ljava/lang/Object;
+
+    move-result-object v4
+
+    check-cast v4, Lcom/oplus/ocs/camera/appinterface/CameraPreviewCallbackAdapter$PreviewResult;
+
+    iput-object v4, p0, Lcom/oplus/ocs/camera/producer/mode/BaseMode;->mPreviewResult:Lcom/oplus/ocs/camera/appinterface/CameraPreviewCallbackAdapter$PreviewResult;
+
+    sget-object v4, Lcom/oplus/ocs/camera/metadata/UPreviewKeys;->KEY_FAST_SHOT_VERSION:Lcom/oplus/ocs/camera/metadata/PreviewKey;"""
+    if "DadaCameraEnhancer;->ensurePreviewResult" not in bm_txt:
+        assert bm_txt.count(old_sel_pr) == 1, f"BaseMode.selectTakePicturePreviewResult anchor count={bm_txt.count(old_sel_pr)}"
+        bm_txt = bm_txt.replace(old_sel_pr, new_sel_pr, 1)
+    bm_f.write_text(bm_txt, encoding="utf-8")
+    print("  [OK] Guarded BaseMode.createRequestTag:1538 + hooked ensurePreviewResult() in selectTakePicturePreviewResult()")
+
+    # Section 6: Record active ProducerImpl so intercepted RAW/50MP/Night captures reset mbApsFinishAddFrame=true
+    prod_f = sdk_dir / "smali/com/oplus/ocs/camera/producer/ProducerImpl.smali"
+    prod_txt = prod_f.read_text(encoding="utf-8")
+    old_prod = """.method public setApsFinishAddFrame(Z)V
+    .registers 4
+
+    .line 303"""
+    new_prod = """.method public setApsFinishAddFrame(Z)V
+    .registers 4
+
+    invoke-static {p0}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->recordProducer(Ljava/lang/Object;)V
+
+    .line 303"""
+    if "DadaCameraEnhancer;->recordProducer" not in prod_txt:
+        assert prod_txt.count(old_prod) == 1, f"ProducerImpl.setApsFinishAddFrame anchor count={prod_txt.count(old_prod)}"
+        prod_txt = prod_txt.replace(old_prod, new_prod, 1)
+        prod_f.write_text(prod_txt, encoding="utf-8")
+        print("  [OK] Hooked DadaCameraEnhancer.recordProducer() into ProducerImpl.setApsFinishAddFrame()")
 
     # v9.6 Sprint 4: Hook Camera2Impl.requestRepeating() -> recordActiveCamera() + add dadaRefreshPreview()
     # and refresh DadaZoomAnimator (zero-lag 120Hz GPU-synced displayZoom + zoom-out early HAL lead).

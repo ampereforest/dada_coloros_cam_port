@@ -1,7 +1,10 @@
 package com.oplus.ocs.camera.common.util;
 
+import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
+import android.hardware.camera2.params.ColorSpaceTransform;
+import android.hardware.camera2.params.RggbChannelVector;
 import android.util.Log;
 
 /**
@@ -27,6 +30,12 @@ public final class DadaTelemetry {
     public static volatile boolean sHasLiveResult = false;
     public static volatile int sLastPostRawBoost = 100;
     public static volatile long sLastSensorTimestampNs = 0L;
+    // Live preview-calibrated hardware AWB gains & 3x3 CCM (replayed on 2.6x Tele still captures
+    // where s5kjn5_tele3x_i lacks awbSnapshotWbgainV1 in opMode=0 default scenario!)
+    public static volatile RggbChannelVector sLastPreviewWbGains = null;
+    public static volatile ColorSpaceTransform sLastPreviewCcm = null;
+    public static volatile String sLastPreviewWbPid = "";
+    public static volatile TotalCaptureResult sLastTotalResult = null;
 
     // 32-slot ring buffer mapping hardware SENSOR_TIMESTAMP -> (resZoom, isTele, isFront)
     // Eliminates CaptureResult-vs-SurfaceTexture BufferQueue phase skew (1-4 frames at 30/60fps & Video).
@@ -111,6 +120,7 @@ public final class DadaTelemetry {
 
     public static void record(TotalCaptureResult result) {
         if (result == null) return;
+        sLastTotalResult = result;
         try {
             Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
             if (iso != null && iso > 0) {
@@ -162,6 +172,29 @@ public final class DadaTelemetry {
             }
             sIsTeleActive = isTele;
             sIsFrontActive = isFront;
+
+            // Record calibrated preview AWB gains & CCM (strictly from PREVIEW frames so snapshot never poisons them!)
+            try {
+                CaptureRequest req = result.getRequest();
+                Integer reqIntent = (req != null) ? req.get(CaptureRequest.CONTROL_CAPTURE_INTENT) : null;
+                if (reqIntent == null || reqIntent.intValue() == CaptureRequest.CONTROL_CAPTURE_INTENT_PREVIEW) {
+                    RggbChannelVector gains = result.get(CaptureResult.COLOR_CORRECTION_GAINS);
+                    ColorSpaceTransform ccm = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM);
+                    if (gains != null && gains.getRed() > 0.5f && gains.getBlue() > 0.5f) {
+                        sLastPreviewWbGains = gains;
+                        if (ccm != null) sLastPreviewCcm = ccm;
+                        sLastPreviewWbPid = (pid != null) ? pid : "";
+                    }
+                } else if (isTele) {
+                    RggbChannelVector sg = result.get(CaptureResult.COLOR_CORRECTION_GAINS);
+                    Integer awbSt = result.get(CaptureResult.CONTROL_AWB_STATE);
+                    Integer awbMd = result.get(CaptureResult.CONTROL_AWB_MODE);
+                    Log.i(TAG, "TeleStillResult: intent=" + reqIntent + " pid=" + pid
+                            + " awbMode=" + awbMd + " awbState=" + awbSt
+                            + " gains=" + (sg != null ? String.format(java.util.Locale.US, "[%.2f,%.2f,%.2f,%.2f]",
+                            sg.getRed(), sg.getGreenEven(), sg.getGreenOdd(), sg.getBlue()) : "null"));
+                }
+            } catch (Throwable ignored) {}
 
             Long tsObj = result.get(CaptureResult.SENSOR_TIMESTAMP);
             if (tsObj != null && tsObj.longValue() > 0L) {

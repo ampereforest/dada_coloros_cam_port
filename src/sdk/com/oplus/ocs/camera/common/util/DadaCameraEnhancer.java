@@ -10,6 +10,8 @@ import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.ColorSpaceTransform;
+import android.hardware.camera2.params.RggbChannelVector;
 import android.hardware.camera2.params.TonemapCurve;
 import android.media.ExifInterface;
 import android.media.Image;
@@ -53,6 +55,26 @@ public final class DadaCameraEnhancer {
     private static final int HI_RES_MIN_WIDTH = 8000;
 
     private static volatile boolean sActive50MP = false;
+    private static volatile int sActiveRawMode = 0; // 0=JPG, 1=RAW, 2=URAW/RAW_MAX
+    private static volatile Object sLastPreviewResult = null;
+
+    /**
+     * Hooked into BaseMode.selectTakePicturePreviewResult():
+     * Caches every non-null CameraPreviewCallbackAdapter$PreviewResult and restores it when
+     * mid-session ModeManager.reconfigureSession() (MASTER RAW/RAW+/50MP toggle) clears
+     * BaseMode.mPreviewResult before APS posts a new decision.
+     */
+    public static Object ensurePreviewResult(Object cur) {
+        if (cur != null) {
+            sLastPreviewResult = cur;
+            return cur;
+        }
+        Object cached = sLastPreviewResult;
+        if (cached != null) {
+            Log.i(TAG, "ensurePreviewResult: restored cached PreviewResult after session reconfigure");
+        }
+        return cached;
+    }
     public static volatile boolean sIsNightMode = false;
     public static volatile boolean sIsVideoMode = false;
     private static volatile boolean sIsProMode = false;
@@ -87,20 +109,29 @@ public final class DadaCameraEnhancer {
     private static final Range<Integer> PHOTO_FPS_60 = new Range<Integer>(Integer.valueOf(60), Integer.valueOf(60));
     private static volatile WeakReference<Object> sActiveCamRef = null;
     private static volatile WeakReference<Handler> sActiveHandlerRef = null;
+    private static volatile WeakReference<Object> sActiveProducerRef = null;
+
+    public static void recordProducer(Object producer) {
+        if (producer != null) {
+            sActiveProducerRef = new WeakReference<Object>(producer);
+        }
+    }
     private static final ExecutorService sSaveExec = Executors.newSingleThreadExecutor();
     private static volatile Method sIspBeginBurst = null;
     private static volatile Method sIspOnBurstImage = null;
+    private static volatile Method sIspIsBusy = null;
     private static volatile boolean sIspLoadAttempted = false;
 
     // Phase A Macro Hand-Tremor Anti-Shake: zero-idle-cost Gyroscope-gated sharp-frame shutter trigger.
     // Registered ONLY while Macro shot is ON in foreground; unregistered immediately on OFF / mode exit!
+    // Hard ceiling <= 65 ms and ALWAYS falls through to capture (NEVER refuses/drops shutter on shake!).
     private static volatile SensorManager sGyroMgr = null;
     private static volatile SensorEventListener sGyroListener = null;
     private static volatile boolean sGyroActive = false;
     private static volatile float sGyroOmegaRadS = 0.0f;
     private static volatile long sGyroLastTsMs = 0L;
     private static final float MACRO_TREMOR_GATE_RAD_S = 0.14f;
-    private static final long MACRO_TREMOR_MAX_WAIT_MS = 150L;
+    private static final long MACRO_TREMOR_MAX_WAIT_MS = 65L;
 
     private static Context getAppContext() {
         try {
@@ -121,11 +152,22 @@ public final class DadaCameraEnhancer {
                 sIspBeginBurst = cls.getMethod("beginBurst",
                         Context.class, int.class, int.class, float.class, int.class, boolean.class);
                 sIspOnBurstImage = cls.getMethod("onBurstImage", Context.class, Image.class);
+                sIspIsBusy = cls.getMethod("isBusyForNewBurst");
                 Log.i(TAG, "ensureIspEngineLoaded: linked DadaIspEngine multi-frame computational ISP");
             } catch (Throwable t) {
                 Log.w(TAG, "ensureIspEngineLoaded: unavailable, falling back to single-frame", t);
             }
         }
+    }
+
+    private static boolean isIspEngineBusy() {
+        Method m = sIspIsBusy;
+        if (m == null) return false;
+        try {
+            Object v = m.invoke(null);
+            return (v instanceof Boolean) && ((Boolean) v).booleanValue();
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     public static boolean isMultiFrameBurstCandidate() {
@@ -797,8 +839,88 @@ public final class DadaCameraEnhancer {
      * and drops OPPO auxiliary RAW streams so CamX opens a clean 2-stream 50MP session.
      * When Extra HD is OFF, returns null so stock 12.5MP (4096x3072) sizing runs untouched.
      */
+    private static ClassLoader getOplusAppClassLoader() {
+        Context ctx = getAppContext();
+        return (ctx != null && ctx.getClassLoader() != null)
+                ? ctx.getClassLoader()
+                : DadaCameraEnhancer.class.getClassLoader();
+    }
+
+    private static boolean readIsMasterModeActive() {
+        try {
+            ClassLoader cl = getOplusAppClassLoader();
+            Class<?> cfg = Class.forName("com.oplus.camera.configure.DadaCameraConfig", true, cl);
+            return cfg.getField("sIsMasterModeActive").getBoolean(null);
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static void notifyInterceptCaptureCompleted() {
+        try {
+            WeakReference<Object> pr = sActiveProducerRef;
+            Object prod = (pr != null) ? pr.get() : null;
+            if (prod != null) {
+                try {
+                    prod.getClass().getMethod("setApsFinishAddFrame", boolean.class).invoke(prod, Boolean.TRUE);
+                } catch (Throwable ignored) {}
+                try {
+                    prod.getClass().getMethod("setApsFinishProcessFrame", boolean.class).invoke(prod, Boolean.TRUE);
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "notifyInterceptCaptureCompleted producer err: " + t);
+        }
+        try {
+            ClassLoader cl = getOplusAppClassLoader();
+            Class<?> cfg = Class.forName("com.oplus.camera.configure.DadaCameraConfig", true, cl);
+            cfg.getMethod("completeActiveCapture").invoke(null);
+        } catch (Throwable t) {
+            Log.w(TAG, "notifyInterceptCaptureCompleted err: " + t);
+        }
+    }
+
+    private static int readMasterRawMode() {
+        try {
+            ClassLoader cl = getOplusAppClassLoader();
+            Class<?> dmCls = Class.forName("com.oplus.camera.data.DataManager", true, cl);
+            Object dm = dmCls.getMethod("getInstance").invoke(null);
+            if (dm != null) {
+                Class<?> p9e = Class.forName("p9.e", true, cl);
+                Class<?> dkCls = Class.forName("com.oplus.camera.data.DataKey", true, cl);
+                Method getM = dmCls.getMethod("b", dkCls, Object.class);
+                // Check pref_super_raw_control_key & pref_raw_control_key across DataKey fields
+                Field fKeyName = null;
+                try {
+                    fKeyName = dkCls.getField("f");
+                } catch (Throwable ignored) {}
+                for (Field f : p9e.getDeclaredFields()) {
+                    if (!dkCls.isAssignableFrom(f.getType())) continue;
+                    f.setAccessible(true);
+                    Object dk = f.get(null);
+                    if (dk == null) continue;
+                    String kStr = (fKeyName != null) ? String.valueOf(fKeyName.get(dk)) : String.valueOf(dk);
+                    if (kStr.contains("pref_super_raw_control_key") || kStr.contains("pref_raw_control_key")) {
+                        Object v = getM.invoke(dm, dk, "off");
+                        String sv = (v != null) ? String.valueOf(v).trim().toLowerCase(java.util.Locale.US) : "off";
+                        if (sv.contains("super") || sv.contains("hq_raw") || sv.contains("raw_max") || sv.contains("ultra")) {
+                            return 2;
+                        }
+                        if ("on".equals(sv) || "raw".equals(sv)) {
+                            return 1;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "readMasterRawMode err: " + t);
+        }
+        return 0;
+    }
+
     public static List<Pair<Size, Size>> overrideProSurfaceSize(Object sdkCfg, String surfaceType) {
         if (sdkCfg == null || surfaceType == null) return null;
+        int rawMode = readMasterRawMode();
+        sActiveRawMode = rawMode;
         boolean pro50 = false;
         try {
             Object listObj = sdkCfg.getClass().getMethod("getPictureSurfaces").invoke(sdkCfg);
@@ -820,22 +942,44 @@ public final class DadaCameraEnhancer {
                 }
             }
         } catch (Throwable ignored) {}
+
+        // Always drop OPPO-only multi-stream auxiliary RAW surfaces that cause Xiaomi CamX configure status=-1
+        if ("capture_raw10_dol".equals(surfaceType)
+                || "capture_raw10_3dol".equals(surfaceType)
+                || "capture_raw_dol".equals(surfaceType)
+                || "capture_raw_mfnr".equals(surfaceType)
+                || "capture_raw16_cs".equals(surfaceType)
+                || "raw12_output".equals(surfaceType)
+                || "tuning_data_raw".equals(surfaceType)) {
+            return Collections.emptyList();
+        }
+
+        if (rawMode > 0) {
+            // Master RAW / URAW / 50MP RAW: keep ONE clean still surface (8192x6144 for 50MP RAW, 4096x3072 for 12.5MP RAW)
+            if (pro50 && "capture_yuv".equals(surfaceType)) {
+                Size s50 = new Size(8192, 6144);
+                Log.i(TAG, "overrideProSurfaceSize: MASTER 50MP RAW(mode=" + rawMode + ") capture_yuv -> 8192x6144");
+                return Collections.singletonList(new Pair<Size, Size>(s50, s50));
+            }
+            if ("capture_raw".equals(surfaceType) || "raw_output".equals(surfaceType)
+                    || "raw16_output".equals(surfaceType) || "capture_raw10_fullsize".equals(surfaceType)) {
+                Size rs = pro50 ? new Size(8192, 6144) : new Size(4096, 3072);
+                Log.i(TAG, "overrideProSurfaceSize: MASTER RAW(mode=" + rawMode + ") " + surfaceType + " -> " + rs);
+                return Collections.singletonList(new Pair<Size, Size>(rs, rs));
+            }
+            return null;
+        }
+
         if (!pro50) {
             return null;
         }
         if ("capture_yuv".equals(surfaceType)) {
             Size s50 = new Size(8192, 6144);
-            Log.i(TAG, "overrideProSurfaceSize: PRO 50MP capture_yuv -> 8192x6144");
+            Log.i(TAG, "overrideProSurfaceSize: MASTER 50MP JPG capture_yuv -> 8192x6144");
             return Collections.singletonList(new Pair<Size, Size>(s50, s50));
         }
         if ("capture_raw10_fullsize".equals(surfaceType)
-                || "capture_raw10_dol".equals(surfaceType)
-                || "capture_raw10_3dol".equals(surfaceType)
-                || "capture_raw_dol".equals(surfaceType)
-                || "capture_raw_mfnr".equals(surfaceType)
-                || "capture_raw16_cs".equals(surfaceType)
                 || "raw_output".equals(surfaceType)
-                || "tuning_data_raw".equals(surfaceType)
                 || "capture_raw".equals(surfaceType)) {
             return Collections.emptyList();
         }
@@ -863,10 +1007,78 @@ public final class DadaCameraEnhancer {
         return -1;
     }
 
+    private static String getWrapperUsage(Object surfaceWrapper) {
+        if (surfaceWrapper == null) return "";
+        try {
+            Object uObj = surfaceWrapper.getClass().getMethod("getSurfaceUsage").invoke(surfaceWrapper);
+            if (uObj instanceof String && !((String) uObj).isEmpty()) {
+                return (String) uObj;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object uObj = surfaceWrapper.getClass().getMethod("getUsage").invoke(surfaceWrapper);
+            if (uObj instanceof String && !((String) uObj).isEmpty()) {
+                return (String) uObj;
+            }
+        } catch (Throwable ignored) {}
+        return String.valueOf(surfaceWrapper);
+    }
+
+    private static boolean isPictureWrapper(String usage, int fmt) {
+        return usage.contains("surface_key_picture")
+                || usage.contains("picture")
+                || usage.contains("capture_raw")
+                || fmt == ImageFormat.RAW_SENSOR
+                || fmt == ImageFormat.RAW10;
+    }
+
+    /**
+     * Hooked into SurfacePool.createImageReader() cache hit path:
+     * Ensures switching JPG <-> RAW <-> RAW+ (same 4096x3072 or 8192x6144 size, wrapper fmt=35)
+     * never reuses a stale YUV/JPEG ImageReader when RAW_SENSOR(32) is requested (or vice versa).
+     */
+    public static boolean isCachedImageReaderCompatible(Object surfaceWrapper, ImageReader existing, Size size) {
+        if (surfaceWrapper == null || existing == null || size == null) return true;
+        int w = size.getWidth();
+        int fmt = 0;
+        try {
+            Object fObj = surfaceWrapper.getClass().getMethod("getFormat").invoke(surfaceWrapper);
+            if (fObj instanceof Integer) fmt = ((Integer) fObj).intValue();
+        } catch (Throwable ignored) {}
+        String usage = getWrapperUsage(surfaceWrapper);
+        if (!isPictureWrapper(usage, fmt)) {
+            return true;
+        }
+        boolean isProNow = sIsProMode || readIsMasterModeActive();
+        int rawMode = isProNow ? readMasterRawMode() : 0;
+        sActiveRawMode = rawMode;
+        int curFmt = existing.getImageFormat();
+        if (w >= HI_RES_MIN_WIDTH) {
+            sActive50MP = true;
+            int wantFmt = (isProNow && rawMode > 0) ? ImageFormat.RAW_SENSOR : ImageFormat.JPEG;
+            if (curFmt != wantFmt) {
+                Log.i(TAG, "isCachedImageReaderCompatible: 50MP fmt mismatch cur=" + curFmt
+                        + " want=" + wantFmt + " rawMode=" + rawMode + " -> recreating ImageReader");
+                return false;
+            }
+            return true;
+        }
+        if (w >= 3000) {
+            sActive50MP = false;
+            int wantFmt = (isProNow && rawMode > 0) ? ImageFormat.RAW_SENSOR : fmt;
+            if (wantFmt > 0 && curFmt != wantFmt) {
+                Log.i(TAG, "isCachedImageReaderCompatible: 12.5MP fmt mismatch cur=" + curFmt
+                        + " want=" + wantFmt + " rawMode=" + rawMode + " -> recreating ImageReader");
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Hooked into SurfacePool.createImageReader(SurfaceWrapper) right before Builder / newInstance.
-     * Returns a clean JPEG(256) ImageReader for >=8000px 50MP still surfaces (bypasses YUV 1920x1440 clamp
-     * and RAW_SENSOR 32 multi-stream configure failure), or null to let stock SurfacePool handle all other surfaces.
+     * Returns a clean JPEG(256) or RAW_SENSOR(32) ImageReader for 50MP & MASTER RAW still surfaces,
+     * or null to let stock SurfacePool handle all other surfaces.
      */
     public static ImageReader maybeCreate50MPImageReader(Object surfaceWrapper, Size size) {
         if (size == null) return null;
@@ -879,12 +1091,29 @@ public final class DadaCameraEnhancer {
                 fmt = ((Integer) fObj).intValue();
             }
         } catch (Throwable ignored) {}
+        String usage = getWrapperUsage(surfaceWrapper);
+        boolean isPic = isPictureWrapper(usage, fmt);
+
+        boolean isProNow = sIsProMode || readIsMasterModeActive();
+        int rawMode = isProNow ? readMasterRawMode() : 0;
+        sActiveRawMode = rawMode;
 
         if (w >= HI_RES_MIN_WIDTH && (fmt == ImageFormat.RAW_SENSOR || fmt == ImageFormat.RAW10
                 || fmt == ImageFormat.YUV_420_888 || fmt == ImageFormat.JPEG || fmt == 34)) {
             sActive50MP = true;
+            if (isProNow && rawMode > 0 && isPic) {
+                Log.i(TAG, "maybeCreate50MPImageReader: MASTER 50MP RAW(mode=" + rawMode + ") " + w + "x" + h
+                        + " fmt=" + fmt + " -> ImageFormat.RAW_SENSOR(32)");
+                return ImageReader.newInstance(w, h, ImageFormat.RAW_SENSOR, 2);
+            }
             Log.i(TAG, "maybeCreate50MPImageReader: upgrading " + w + "x" + h + " fmt=" + fmt + " -> ImageFormat.JPEG(256)");
             return ImageReader.newInstance(w, h, ImageFormat.JPEG, 2);
+        }
+        if (isProNow && rawMode > 0 && w >= 3000 && w < HI_RES_MIN_WIDTH && isPic) {
+            sActive50MP = false;
+            Log.i(TAG, "maybeCreate50MPImageReader: MASTER 12.5MP RAW(mode=" + rawMode + ") " + w + "x" + h
+                    + " fmt=" + fmt + " -> ImageFormat.RAW_SENSOR(32)");
+            return ImageReader.newInstance(w, h, ImageFormat.RAW_SENSOR, 2);
         }
 
         // Reset 50MP flag when a standard high-res still capture surface (e.g. 4096x3072 or 3264x2448) is created
@@ -945,7 +1174,7 @@ public final class DadaCameraEnhancer {
                 // PRO/Master mode: enable native HQ tonemap + clean hardware LTM without touching user's manual exposure
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
                 builder.set(CaptureRequest.TONEMAP_CURVE, null);
-                safeSetInt(builder, KEY_ENABLE_MFNR, 1);
+                safeSetInt(builder, KEY_ENABLE_MFNR, sActiveRawMode > 0 ? 0 : 1);
                 safeSetFloat(builder, KEY_LTM_CONTRAST, 20.0f);
                 safeSetFloat(builder, KEY_LTM_DARK_BOOST, 35.0f);
                 safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 25.0f);
@@ -1030,6 +1259,16 @@ public final class DadaCameraEnhancer {
                     waitForMacroSharpWindow();
                 }
 
+                float curZoom = DadaTelemetry.sResultZoomRatio;
+                boolean isTeleStill = isStill && !DadaTelemetry.sIsFrontActive
+                        && (DadaTelemetry.sIsTeleActive || curZoom >= 2.50f);
+                if (!DadaTelemetry.sIsFrontActive && curZoom >= 1.85f && curZoom < 2.50f && !use60Preview) {
+                    baseAe = Math.min(9, baseAe + 4);
+                } else if (isTeleStill && !use60Preview) {
+                    // 2.6x Tele (TeleClean stock tonemap/HDR): +2 AE lift matches MiuiCamera luma (~102) with pure hardware color!
+                    baseAe = Math.min(7, baseAe + 2);
+                }
+
                 int userEv = resolveUserEvSteps(builder);
                 int finalAe = Math.max(-24, Math.min(24, baseAe + userEv));
                 builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(finalAe));
@@ -1038,8 +1277,10 @@ public final class DadaCameraEnhancer {
                 }
                 sLastAppliedAe = finalAe;
 
-                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
-                builder.set(CaptureRequest.TONEMAP_CURVE, null);
+                if (!isTeleStill) {
+                    builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+                    builder.set(CaptureRequest.TONEMAP_CURVE, null);
+                }
                 String fpsTag = (fpsRange != null) ? fpsRange.toString() : "def";
                 // CRITICAL: NEVER touch CONTROL_AE_TARGET_FPS_RANGE on STILL_CAPTURE (isStill / intent=2)!
                 // Setting [60,60] OR [14,60] on intent=2 breaks Xiaomi 15 CamX still AWB/stride (green tint + black bottom bar).
@@ -1070,33 +1311,44 @@ public final class DadaCameraEnhancer {
                     } catch (Throwable ignored) {}
                 }
 
-                if (autoHdr) {
-                    safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 1);
-                    safeSetFloat(builder, KEY_LTM_DARK_BOOST, darkBoost);
-                    safeSetFloat(builder, KEY_LTM_CONTRAST, contrast);
-                    safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, brightSuppress);
-                } else {
-                    // Auto HDR OFF: true linear single-exposure output (disables Spectra AutoHDR & LTM highlight/shadow compression)
-                    safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 0);
-                    safeSetFloat(builder, KEY_LTM_DARK_BOOST, 0.0f);
-                    safeSetFloat(builder, KEY_LTM_CONTRAST, 0.0f);
-                    safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 0.0f);
+                if (!isTeleStill) {
+                    if (autoHdr) {
+                        safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 1);
+                        safeSetFloat(builder, KEY_LTM_DARK_BOOST, darkBoost);
+                        safeSetFloat(builder, KEY_LTM_CONTRAST, contrast);
+                        safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, brightSuppress);
+                    } else {
+                        // Auto HDR OFF: true linear single-exposure output (disables Spectra AutoHDR & LTM highlight/shadow compression)
+                        safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 0);
+                        safeSetFloat(builder, KEY_LTM_DARK_BOOST, 0.0f);
+                        safeSetFloat(builder, KEY_LTM_CONTRAST, 0.0f);
+                        safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 0.0f);
+                    }
+                    safeSetInt(builder, KEY_ENABLE_MFNR, 1);
                 }
-                safeSetInt(builder, KEY_ENABLE_MFNR, 1);
 
                 if (isStill) {
-                    builder.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY);
+                    if (!isTeleStill) {
+                        builder.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY);
+                    }
                     if (actionOn) {
                         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
                         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
                         try { builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, Boolean.TRUE); } catch (Throwable ignored) {}
-                    } else if (isMultiFrameBurstCandidate()) {
-                        // NOISE_REDUCTION_MODE_MINIMAL preserves 100% of fine optical wood grain & paper fibers
-                        // (FAST/HQ single-frame NR smears fine textures before our 8-frame merge!),
-                        // while EDGE_MODE_OFF eliminates single-frame ringing before 8-frame HDR+ DCT Wiener merge!
+                    } else if (isMultiFrameBurstCandidate() && !isIspEngineBusy() && !isTeleStill) {
+                        // 0.6x (UW), 1x (OVX9000), and 2x (46mm crop): NOISE_REDUCTION_MODE_MINIMAL + EDGE_MODE_OFF
+                        // prevents CamX artificial sharpening grain (2x rawSig 7.98 -> ~2.9) and feeds 100% clean
+                        // optical detail into our 8-frame NEON HDR+ DCT Wiener + Adreno 830 Vulkan AI pipeline!
                         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
                         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL);
+                    } else if (isTeleStill) {
+                        // 2.6x Tele (s5kjn5_tele3x_i, phys=4): leave stock TONEMAP/SHADING/AutoHDR/MFNR untouched
+                        // + clean EDGE_MODE_OFF / NR_MINIMAL to isolate highlight-only green tint in opMode=0!
+                        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
+                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL);
+                        Log.i(TAG, "onBuildRequest[TeleClean]: stock tonemap/shading/hdr/mfnr + EDGE_OFF/NR_MIN zoom=" + curZoom);
                     } else {
+                        // Rapid-fire single-frame fallback: full hardware Spectra HQ NR + HQ Edge
                         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
                         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
                     }
@@ -1208,6 +1460,44 @@ public final class DadaCameraEnhancer {
             final int w = image.getWidth();
             final int h = image.getHeight();
 
+            // Section 6: Native RAW / URAW / 50MP RAW DNG capture via Android DngCreator + DadaRtFix!
+            if (fmt == ImageFormat.RAW_SENSOR && w >= 2000) {
+                final long ts = image.getTimestamp();
+                Image.Plane[] planes = image.getPlanes();
+                if (planes == null || planes.length == 0) {
+                    image.close();
+                    return true;
+                }
+                final int rowStride = planes[0].getRowStride();
+                final int pixStride = planes[0].getPixelStride();
+                ByteBuffer buf = planes[0].getBuffer();
+                final byte[] rawBytes = new byte[buf.remaining()];
+                buf.get(rawBytes);
+                image.close();
+                final boolean isUltraRaw = (sActiveRawMode >= 2);
+                Log.i(TAG, "interceptJpeg50MP[RAW_DNG]: captured RAW_SENSOR " + w + "x" + h
+                        + " (" + rawBytes.length + " B, stride=" + rowStride + ", ultraRaw=" + isUltraRaw + ")");
+                sSaveExec.execute(() -> {
+                    try {
+                        Context ctx = getAppContext();
+                        if (ctx != null) {
+                            Class<?> saverCls = Class.forName(
+                                    "com.oplus.camera.util.DadaJpegSaver", true, ctx.getClassLoader());
+                            Method m = saverCls.getMethod("saveRawDng",
+                                    Context.class, byte[].class, int.class, int.class,
+                                    int.class, int.class, boolean.class, long.class);
+                            m.invoke(null, ctx, rawBytes, Integer.valueOf(w), Integer.valueOf(h),
+                                    Integer.valueOf(rowStride), Integer.valueOf(pixStride),
+                                    Boolean.valueOf(isUltraRaw), Long.valueOf(ts));
+                        }
+                    } catch (Throwable t) {
+                        Log.e(TAG, "interceptJpeg50MP[RAW_DNG]: saveRawDng failed", t);
+                    }
+                });
+                notifyInterceptCaptureCompleted();
+                return true;
+            }
+
             // v9.7 On-Demand Multi-Frame Computational ISP burst intercept for rear 12MP YUV_420_888 still frames
             if (fmt == ImageFormat.YUV_420_888 && w >= 2500 && w < HI_RES_MIN_WIDTH && isMultiFrameBurstCandidate()) {
                 Context ctx = getAppContext();
@@ -1285,6 +1575,7 @@ public final class DadaCameraEnhancer {
                     Log.e(TAG, "interceptJpeg50MP: DadaJpegSaver.save failed", t);
                 }
             });
+            notifyInterceptCaptureCompleted();
             return true;
         } catch (Throwable t) {
             Log.e(TAG, "interceptJpeg50MP err", t);

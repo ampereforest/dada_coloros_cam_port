@@ -1,6 +1,7 @@
 package com.oplus.camera.util;
 
 import android.content.Context;
+import android.content.res.AssetManager;
 import android.graphics.Bitmap;
 import android.graphics.ImageFormat;
 import android.media.Image;
@@ -10,40 +11,57 @@ import android.os.SystemClock;
 import android.util.Log;
 
 import java.nio.ByteBuffer;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * v9.7 On-Demand Multi-Frame Computational ISP Engine (HDR+/PhotonCamera DCT Wiener + Guided Clarity).
+ * v9.7 Sprint 2 On-Demand Multi-Frame Computational ISP Engine (HDR+ DCT Wiener + Guided Clarity + Vulkan AI).
  *
- * Lifecycle (strictly on-demand, 0% idle CPU/memory cost):
- *  1. DadaCameraEnhancer.expandBurstRequests() calls beginBurst(...) when rear 12MP Photo fires.
- *  2. ConsumerImpl -> interceptJpeg50MP() feeds frames 0..N-1 into onBurstImage(...):
- *     - Frame 0 is copied zero-mutation (positions preserved) and returns 1 so OplusCamera natively
- *       updates its bottom-left thumbnail animation and re-enables the shutter; DadaJpegSaver.save()
- *       calls claimSingleFrameSkip() to skip committing the noisy single-frame APS JPEG.
- *     - Frames 1..N-1 are copied in ~3ms, closed immediately, and return 2 (bypassing APS).
- *  3. Once N frames arrive (or 1800ms failsafe timeout fires), a single background merge task runs
- *     nativeMergeToBitmap() in libdada_isp.so (which immediately frees all burst buffers via RAII)
- *     and commits the crisp, noise-free Bitmap directly via DadaJpegSaver.saveProcessedBitmap()
- *     (eliminating double-JPEG compression completely!).
+ * Hardened for zero-delay rapid-fire shutters & zero 0 B _quick.JPG ghosts:
+ *  - Serialized single-worker merge queue capped at MAX_INFLIGHT_MERGES=2 (zero native OOM / zero buffer races).
+ *  - While a burst is actively collecting frames or queue is full, rapid-fire shutter taps cleanly fall back
+ *    to single-frame HQ ISP capture without aborting the in-progress burst or dropping any photo.
+ *  - Per-timestamp ownership table (exact Image.getTimestamp() match) guarantees claimSingleFrameSkip() ONLY
+ *    skips frame 0 of an owned multi-frame burst and NEVER drops a rapid-fire fallback shot.
+ *  - Per-timestamp orientation map prevents rapid-fire captures from clobbering orientation.
+ *  - Progress callback hooks (onProcessingStateChanged) drive the punch-hole glow overlay on-demand (0% idle).
  */
 public final class DadaIspEngine {
     private static final String TAG = "DadaIspEngine";
     private static final long FRAME_TIMEOUT_MS = 1800L;
     private static final long ARM_EXPIRE_MS = 5500L;
+    private static final long OWNED_TS_TTL_MS = 18000L;
+    private static final int MAX_INFLIGHT_MERGES = 2;
 
     private static final boolean sNativeLoaded;
+    private static final boolean sNcnnLoaded;
     static {
         boolean ok = false;
         try {
             System.loadLibrary("dada_isp");
             ok = true;
-            Log.i(TAG, "Loaded libdada_isp.so (v9.7 ARM64 NEON HDR+ DCT Wiener + Guided Clarity)");
+            Log.i(TAG, "Loaded libdada_isp.so (v9.7 Sprint 2 ARM64 NEON HDR+ DCT Wiener + Guided Clarity)");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to load libdada_isp.so — falling back to single-frame save", t);
         }
         sNativeLoaded = ok;
+        boolean ncnnOk = false;
+        try {
+            System.loadLibrary("dada_ncnn");
+            ncnnOk = true;
+            Log.i(TAG, "Loaded libdada_ncnn.so (v9.7 Sprint 2 Tencent/ncnn Adreno 830 Vulkan FP16 Photo AI)");
+        } catch (Throwable t) {
+            Log.w(TAG, "libdada_ncnn.so unavailable — continuing with NEON ISP only", t);
+        }
+        sNcnnLoaded = ncnnOk;
+    }
+
+    public interface ProcessingListener {
+        void onProcessingStateChanged(int activeCount);
     }
 
     private static native long nativeBeginBurst(int width, int height, int expectedFrames,
@@ -56,10 +74,19 @@ public final class DadaIspEngine {
     private static native boolean nativeMergeToBitmap(long handle, Bitmap outBitmap,
                                                       boolean isMacro, boolean isNatural,
                                                       int[] outStatsArr);
+    private static native boolean nativeApplyTeleWb(Bitmap bitmap,
+                                                    float rGain, float gGain, float bGain,
+                                                    float[] ccm9);
+    private static native boolean nativeEnhanceBitmapVulkan(AssetManager assetMgr, Bitmap bitmap,
+                                                            int iso, float zoomRatio, boolean isMacro,
+                                                            int[] outStatsArr);
 
     private static final Object LOCK = new Object();
     private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
     private static final ExecutorService sMergeExec = Executors.newSingleThreadExecutor();
+    private static final AtomicInteger sInFlightMerges = new AtomicInteger(0);
+    private static volatile ProcessingListener sListener = null;
+    private static volatile boolean sStartupPurgeDone = false;
 
     private static long sHandle = 0L;
     private static int sSessionId = 0;
@@ -70,16 +97,16 @@ public final class DadaIspEngine {
     private static int sIso = 100;
     private static float sEv100 = 5.0f;
     private static int sIsMacro = 0;
-    private static volatile int sOrientation = 90;
+    private static int sSessionOrient = -1;
     private static long sFirstTs = 0L;
     private static long sArmedAtMs = 0L;
     private static boolean sDispatched = true;
     private static Context sAppCtx = null;
     private static Runnable sTimeoutRunnable = null;
 
-    // Track recently owned burst timestamp so ThumbnailHelper's delayed single-frame callback skips cleanly
-    private static volatile long sOwnedFirstTs = -1L;
-    private static volatile long sOwnedUntilMs = 0L;
+    // Exact per-burst frame-0 timestamp ownership (ts -> expireUptimeMs) & per-ts resolved orientation
+    private static final LinkedHashMap<Long, Long> sOwnedFirstTsMap = new LinkedHashMap<Long, Long>(16, 0.75f, false);
+    private static final LinkedHashMap<Long, Integer> sOrientByTsMap = new LinkedHashMap<Long, Integer>(16, 0.75f, false);
 
     private DadaIspEngine() {}
 
@@ -87,23 +114,98 @@ public final class DadaIspEngine {
         return sNativeLoaded;
     }
 
+    public static void setProcessingListener(ProcessingListener listener) {
+        sListener = listener;
+        int cur = sInFlightMerges.get();
+        if (listener != null && cur > 0) {
+            notifyProcessingChanged(cur);
+        }
+    }
+
+    public static int getActiveMergeCount() {
+        return sInFlightMerges.get();
+    }
+
+    private static void notifyProcessingChanged(final int count) {
+        final ProcessingListener l = sListener;
+        if (l == null) return;
+        sMainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    l.onProcessingStateChanged(count);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    /**
+     * Returns true when a burst is actively collecting frames or merge queue is saturated.
+     * Callers cleanly fall back to single-frame HQ capture instead of aborting/corrupting in-flight bursts.
+     */
+    public static boolean isBusyForNewBurst() {
+        if (!sNativeLoaded) return true;
+        if (sInFlightMerges.get() >= MAX_INFLIGHT_MERGES) return true;
+        synchronized (LOCK) {
+            if (!sDispatched) {
+                long age = SystemClock.uptimeMillis() - sArmedAtMs;
+                if (sReceivedFrames >= 1 && age < ARM_EXPIRE_MS) {
+                    return true; // frames actively draining from HAL right now
+                }
+                if (sReceivedFrames == 0 && age < 1200L) {
+                    return true; // just armed, frame 0 in flight
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void pruneOwnedLocked(long now) {
+        Iterator<Map.Entry<Long, Long>> it = sOwnedFirstTsMap.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<Long, Long> e = it.next();
+            if (now > e.getValue().longValue() || sOwnedFirstTsMap.size() > 16) {
+                sOrientByTsMap.remove(e.getKey());
+                it.remove();
+            }
+        }
+    }
+
     public static boolean beginBurst(Context ctx, int targetFrames, int iso, float ev100,
                                      int orientation, boolean isMacro) {
         if (!sNativeLoaded || ctx == null || targetFrames < 2) {
             return false;
         }
+        Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        if (!sStartupPurgeDone) {
+            sStartupPurgeDone = true;
+            DadaJpegSaver.purgeAppPendingRowsAsync(app, "startup");
+        }
+        if (sInFlightMerges.get() >= MAX_INFLIGHT_MERGES) {
+            Log.i(TAG, "beginBurst: merge queue busy (" + sInFlightMerges.get()
+                    + "/" + MAX_INFLIGHT_MERGES + ") — rapid-fire single-frame HQ fallback");
+            return false;
+        }
         if (targetFrames > 8) targetFrames = 8;
         final int sid;
         synchronized (LOCK) {
-            cancelTimeoutLocked();
-            if (sHandle != 0L && !sDispatched) {
-                long oldH = sHandle;
-                sHandle = 0L;
-                nativeAbortBurst(oldH);
+            long now = SystemClock.uptimeMillis();
+            if (!sDispatched) {
+                long age = now - sArmedAtMs;
+                if ((sReceivedFrames >= 1 && age < ARM_EXPIRE_MS) || (sReceivedFrames == 0 && age < 1200L)) {
+                    Log.i(TAG, "beginBurst: prior burst[sid=" + sSessionId + "] collecting ("
+                            + sReceivedFrames + "/" + sTargetFrames + ", age=" + age
+                            + "ms) — rapid-fire single-frame HQ fallback");
+                    return false;
+                }
+                // Stale unreceived session (>1200ms with 0 frames): cleanly abort before arming fresh burst
+                abortLocked();
             }
+            cancelTimeoutLocked();
+            pruneOwnedLocked(now);
             sSessionId++;
             sid = sSessionId;
-            sAppCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            sAppCtx = app;
             sTargetFrames = targetFrames;
             sReceivedFrames = 0;
             sWidth = 0;
@@ -111,12 +213,11 @@ public final class DadaIspEngine {
             sIso = Math.max(50, iso);
             sEv100 = ev100;
             sIsMacro = isMacro ? 1 : 0;
-            sOrientation = (orientation >= 0) ? orientation : -1;
+            sSessionOrient = (orientation == 0 || orientation == 90 || orientation == 180 || orientation == 270)
+                    ? orientation : -1;
             sFirstTs = 0L;
-            sArmedAtMs = SystemClock.uptimeMillis();
+            sArmedAtMs = now;
             sDispatched = false;
-            sOwnedFirstTs = -1L;
-            sOwnedUntilMs = sArmedAtMs + ARM_EXPIRE_MS;
 
             sTimeoutRunnable = new Runnable() {
                 @Override
@@ -128,7 +229,8 @@ public final class DadaIspEngine {
         }
         Log.i(TAG, "beginBurst[sid=" + sid + "]: target=" + targetFrames
                 + " iso=" + iso + " ev100=" + String.format(java.util.Locale.US, "%.1f", ev100)
-                + " orient=" + orientation + " macro=" + isMacro);
+                + " orient=" + orientation + " macro=" + isMacro
+                + " inFlight=" + sInFlightMerges.get());
         return true;
     }
 
@@ -141,25 +243,36 @@ public final class DadaIspEngine {
     }
 
     /**
-     * Called by DadaJpegSaver.save() from ThumbnailHelper$c.k() on frame 0's single-frame APS JPEG.
-     * Returns true to skip committing the redundant noisy single-frame JPEG while our native burst
-     * merge owns this shutter press.
+     * Called by DadaJpegSaver.save() from ThumbnailHelper$c.k() on single-frame APS JPEG.
+     * ONLY returns true for the EXACT frame-0 sensor timestamp owned by a multi-frame burst!
+     * Rapid-fire fallback shots carry distinct timestamps and are ALWAYS saved cleanly.
      */
     public static boolean claimSingleFrameSkip(long ts, int orient) {
-        if (!sNativeLoaded) return false;
+        if (!sNativeLoaded || ts <= 0L) return false;
         long now = SystemClock.uptimeMillis();
-        if (now > sOwnedUntilMs) return false;
         synchronized (LOCK) {
-            boolean matchTs = (sOwnedFirstTs > 0L && ts == sOwnedFirstTs);
-            boolean activeWindow = (now <= sOwnedUntilMs) && (!sDispatched || sReceivedFrames >= 1);
-            if (matchTs || activeWindow) {
+            pruneOwnedLocked(now);
+            Long exp = sOwnedFirstTsMap.get(Long.valueOf(ts));
+            if (exp != null && now <= exp.longValue()) {
                 if (orient == 0 || orient == 90 || orient == 180 || orient == 270) {
-                    sOrientation = orient;
+                    sOrientByTsMap.put(Long.valueOf(ts), Integer.valueOf(orient));
                 }
                 return true;
             }
         }
         return false;
+    }
+
+    private static int resolveOrientationForTs(long ts, int fallbackOrient) {
+        synchronized (LOCK) {
+            Integer o = sOrientByTsMap.get(Long.valueOf(ts));
+            if (o != null) {
+                int v = o.intValue();
+                if (v == 0 || v == 90 || v == 180 || v == 270) return v;
+            }
+        }
+        return (fallbackOrient == 0 || fallbackOrient == 90 || fallbackOrient == 180 || fallbackOrient == 270)
+                ? fallbackOrient : 90;
     }
 
     /**
@@ -184,7 +297,6 @@ public final class DadaIspEngine {
         ByteBuffer vRaw = planes[2].getBuffer();
         if (yRaw == null || uRaw == null || vRaw == null) return 0;
 
-        // Zero-copy direct view with base at current position; never mutates original buffer positions!
         ByteBuffer yBuf = (yRaw.position() == 0) ? yRaw : yRaw.slice();
         ByteBuffer uBuf = (uRaw.position() == 0) ? uRaw : uRaw.slice();
         ByteBuffer vBuf = (vRaw.position() == 0) ? vRaw : vRaw.slice();
@@ -197,7 +309,8 @@ public final class DadaIspEngine {
 
         int retCode = 0;
         long dispatchHandle = 0L;
-        int dispatchW = 0, dispatchH = 0, dispatchSid = 0, dispatchCount = 0;
+        int dispatchW = 0, dispatchH = 0, dispatchSid = 0, dispatchCount = 0, dispatchOrient = -1, dispatchIso = 100;
+        boolean dispatchMacro = false;
         long dispatchTs = 0L;
         Context dispatchCtx = null;
 
@@ -205,7 +318,8 @@ public final class DadaIspEngine {
             if (sDispatched || sTargetFrames < 2) {
                 return 0;
             }
-            if (SystemClock.uptimeMillis() - sArmedAtMs >= ARM_EXPIRE_MS) {
+            long now = SystemClock.uptimeMillis();
+            if (now - sArmedAtMs >= ARM_EXPIRE_MS) {
                 abortLocked();
                 return 0;
             }
@@ -213,17 +327,17 @@ public final class DadaIspEngine {
                 sWidth = w;
                 sHeight = h;
                 sFirstTs = ts;
-                sOwnedFirstTs = ts;
-                sOwnedUntilMs = SystemClock.uptimeMillis() + 5000L;
                 sHandle = nativeBeginBurst(w, h, sTargetFrames, sIso, sEv100);
                 if (sHandle == 0L) {
                     Log.e(TAG, "nativeBeginBurst failed for " + w + "x" + h);
                     sDispatched = true;
-                    sOwnedUntilMs = 0L;
                     cancelTimeoutLocked();
                     return 0;
                 }
-                // Re-arm tighter timeout starting from frame 0 arrival
+                sOwnedFirstTsMap.put(Long.valueOf(ts), Long.valueOf(now + OWNED_TS_TTL_MS));
+                if (sSessionOrient >= 0) {
+                    sOrientByTsMap.put(Long.valueOf(ts), Integer.valueOf(sSessionOrient));
+                }
                 cancelTimeoutLocked();
                 final int sid = sSessionId;
                 sTimeoutRunnable = new Runnable() {
@@ -244,11 +358,15 @@ public final class DadaIspEngine {
                     vBuf, vRowStride, vPixStride);
             if (cnt <= 0) {
                 Log.w(TAG, "nativeAddYuvFrame rejected frame " + idx);
-                if (idx > 0) {
-                    try { image.close(); } catch (Throwable ignored) {}
-                    return 2;
+                if (idx == 0) {
+                    // Do not claim frame 0 if native rejected it; let single-frame path save it!
+                    sOwnedFirstTsMap.remove(Long.valueOf(ts));
+                    sOrientByTsMap.remove(Long.valueOf(ts));
+                    abortLocked();
+                    return 0;
                 }
-                return 0;
+                try { image.close(); } catch (Throwable ignored) {}
+                return 2;
             }
 
             sReceivedFrames = cnt;
@@ -269,20 +387,25 @@ public final class DadaIspEngine {
                 dispatchSid = sSessionId;
                 dispatchCount = sReceivedFrames;
                 dispatchTs = sFirstTs;
+                dispatchOrient = sSessionOrient;
+                dispatchIso = sIso;
+                dispatchMacro = (sIsMacro != 0);
                 dispatchCtx = (sAppCtx != null) ? sAppCtx : ctx;
-                sOwnedUntilMs = SystemClock.uptimeMillis() + 4000L;
+                sOwnedFirstTsMap.put(Long.valueOf(dispatchTs), Long.valueOf(now + OWNED_TS_TTL_MS));
             }
         }
 
         if (dispatchHandle != 0L) {
-            submitMergeTask(dispatchCtx, dispatchHandle, dispatchW, dispatchH, dispatchSid, dispatchCount, dispatchTs);
+            submitMergeTask(dispatchCtx, dispatchHandle, dispatchW, dispatchH, dispatchSid,
+                    dispatchCount, dispatchTs, dispatchOrient, dispatchIso, dispatchMacro);
         }
         return retCode;
     }
 
     private static void finalizeIfStuck(int sid) {
         long dispatchHandle = 0L;
-        int dispatchW = 0, dispatchH = 0, dispatchCount = 0;
+        int dispatchW = 0, dispatchH = 0, dispatchCount = 0, dispatchOrient = -1, dispatchIso = 100;
+        boolean dispatchMacro = false;
         long dispatchTs = 0L;
         Context dispatchCtx = null;
 
@@ -297,8 +420,12 @@ public final class DadaIspEngine {
                 dispatchH = sHeight;
                 dispatchCount = sReceivedFrames;
                 dispatchTs = sFirstTs;
+                dispatchOrient = sSessionOrient;
+                dispatchIso = sIso;
+                dispatchMacro = (sIsMacro != 0);
                 dispatchCtx = sAppCtx;
-                sOwnedUntilMs = SystemClock.uptimeMillis() + 4000L;
+                sOwnedFirstTsMap.put(Long.valueOf(dispatchTs),
+                        Long.valueOf(SystemClock.uptimeMillis() + OWNED_TS_TTL_MS));
                 Log.w(TAG, "finalizeIfStuck[sid=" + sid + "]: partial burst timeout with "
                         + dispatchCount + "/" + sTargetFrames + " frames — merging now");
             } else {
@@ -306,7 +433,8 @@ public final class DadaIspEngine {
             }
         }
         if (dispatchHandle != 0L) {
-            submitMergeTask(dispatchCtx, dispatchHandle, dispatchW, dispatchH, sid, dispatchCount, dispatchTs);
+            submitMergeTask(dispatchCtx, dispatchHandle, dispatchW, dispatchH, sid,
+                    dispatchCount, dispatchTs, dispatchOrient, dispatchIso, dispatchMacro);
         }
     }
 
@@ -327,43 +455,114 @@ public final class DadaIspEngine {
         sDispatched = true;
         sTargetFrames = 0;
         sReceivedFrames = 0;
-        sOwnedUntilMs = 0L;
     }
 
     private static void submitMergeTask(final Context ctx, final long handle,
                                         final int w, final int h, final int sid,
-                                        final int count, final long firstTs) {
-        final boolean macroFlag = (sIsMacro != 0);
+                                        final int count, final long firstTs,
+                                        final int fallbackOrient, final int isoVal,
+                                        final boolean macroFlag) {
+        final int activeNow = sInFlightMerges.incrementAndGet();
+        notifyProcessingChanged(activeNow);
+
         sMergeExec.execute(new Runnable() {
             @Override
             public void run() {
                 Bitmap outBmp = null;
+                boolean handleConsumed = false;
                 long t0 = SystemClock.uptimeMillis();
                 try {
-                    outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    try {
+                        outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    } catch (OutOfMemoryError oom) {
+                        System.gc();
+                        outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    }
                     boolean isNatural = DadaJpegSaver.isNaturalStyleActive(ctx);
                     int[] stats = new int[6];
+                    handleConsumed = true;
                     boolean ok = nativeMergeToBitmap(handle, outBmp, macroFlag, isNatural, stats);
-                    long dt = SystemClock.uptimeMillis() - t0;
+                    long dtNeon = SystemClock.uptimeMillis() - t0;
                     if (!ok) {
-                        Log.e(TAG, "MergeFailed[sid=" + sid + "]: frames=" + count + " dt=" + dt + "ms");
-                        outBmp.recycle();
+                        Log.e(TAG, "MergeFailed[sid=" + sid + "]: frames=" + count + " dt=" + dtNeon + "ms");
+                        if (outBmp != null && !outBmp.isRecycled()) outBmp.recycle();
+                        outBmp = null;
+                        DadaJpegSaver.purgeAppPendingRowsAsync(ctx, "merge_fail");
                         return;
                     }
-                    int orient = (sOrientation >= 0) ? sOrientation : 90;
+                    float zoomRatio = DadaJpegSaver.readLastZoomRatio();
+                    if (false && zoomRatio >= 2.45f) {
+                        try {
+                            Class<?> telCls = Class.forName("com.oplus.ocs.camera.common.util.DadaTelemetry");
+                            Object wbObj = telCls.getField("sLastPreviewWbGains").get(null);
+                            Object ccmObj = telCls.getField("sLastPreviewCcm").get(null);
+                            float rG = 1.55f, gG = 1.0f, bG = 1.85f;
+                            if (wbObj instanceof android.hardware.camera2.params.RggbChannelVector) {
+                                android.hardware.camera2.params.RggbChannelVector wb =
+                                        (android.hardware.camera2.params.RggbChannelVector) wbObj;
+                                float ge = wb.getGreenEven(), go = wb.getGreenOdd();
+                                float gm = 0.5f * (ge + go);
+                                if (wb.getRed() > 0.5f && gm > 0.5f && wb.getBlue() > 0.5f) {
+                                    rG = wb.getRed();
+                                    gG = gm;
+                                    bG = wb.getBlue();
+                                }
+                            }
+                            float[] ccm9 = null;
+                            if (ccmObj instanceof android.hardware.camera2.params.ColorSpaceTransform) {
+                                android.hardware.camera2.params.ColorSpaceTransform ct =
+                                        (android.hardware.camera2.params.ColorSpaceTransform) ccmObj;
+                                ccm9 = new float[9];
+                                for (int rr = 0; rr < 3; rr++) {
+                                    for (int cc = 0; cc < 3; cc++) {
+                                        android.util.Rational rat = ct.getElement(cc, rr);
+                                        ccm9[rr * 3 + cc] = (rat != null) ? rat.floatValue() : ((rr == cc) ? 1.0f : 0.0f);
+                                    }
+                                }
+                            }
+                            nativeApplyTeleWb(outBmp, rG, gG, bG, ccm9);
+                        } catch (Throwable wt) {
+                            Log.w(TAG, "TeleWB[sid=" + sid + "] err", wt);
+                        }
+                    }
+                    boolean ncnnRan = false;
+                    int ncnnMs = 0;
+                    if (sNcnnLoaded && ctx != null) {
+                        try {
+                            int[] ncnnStats = new int[4];
+                            ncnnRan = nativeEnhanceBitmapVulkan(
+                                    ctx.getAssets(), outBmp, isoVal, zoomRatio, macroFlag, ncnnStats);
+                            ncnnMs = ncnnStats[3];
+                        } catch (Throwable nt) {
+                            Log.w(TAG, "VulkanAI[sid=" + sid + "] err — keeping NEON output", nt);
+                        }
+                    }
+                    long dt = SystemClock.uptimeMillis() - t0;
+                    int orient = resolveOrientationForTs(firstTs, fallbackOrient);
                     Log.i(TAG, "MergeReady[sid=" + sid + "]: " + w + "x" + h
                             + " frames=" + stats[0] + " ref=" + stats[1]
                             + " align=" + stats[2] + "ms merge=" + stats[3] + "ms clarity=" + stats[4]
-                            + "ms finalSig=" + String.format(java.util.Locale.US, "%.2f", stats[5] / 100.0f)
+                            + "ms ncnnVk=" + ncnnRan + "(" + ncnnMs + "ms)"
+                            + " finalSig=" + String.format(java.util.Locale.US, "%.2f", stats[5] / 100.0f)
                             + " orient=" + orient + " totalMs=" + dt);
                     DadaJpegSaver.saveProcessedBitmap(ctx, outBmp, orient, firstTs, true);
                     outBmp = null; // owned & recycled by saveProcessedBitmap
                 } catch (Throwable t) {
                     Log.e(TAG, "submitMergeTask[sid=" + sid + "] failed", t);
+                    DadaJpegSaver.purgeAppPendingRowsAsync(ctx, "merge_err");
                 } finally {
+                    if (!handleConsumed && handle != 0L) {
+                        try { nativeAbortBurst(handle); } catch (Throwable ignored) {}
+                    }
                     if (outBmp != null && !outBmp.isRecycled()) {
                         outBmp.recycle();
                     }
+                    int rem = sInFlightMerges.decrementAndGet();
+                    if (rem < 0) {
+                        sInFlightMerges.set(0);
+                        rem = 0;
+                    }
+                    notifyProcessingChanged(rem);
                 }
             }
         });

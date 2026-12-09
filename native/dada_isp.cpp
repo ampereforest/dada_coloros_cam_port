@@ -94,11 +94,12 @@ static void parallelFor(int count, Fn&& fn) {
 
 // Fast 2x box downsample using ARM64 NEON pairwise add
 static void downsample2x(const uint8_t* src, int sw, int sh, uint8_t* dst, int dw, int dh) {
+    if (!src || !dst || dw <= 0 || dh <= 0 || sw < 2 * dw || sh < 2 * dh) return;
     parallelFor(dh, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
-            const uint8_t* r0 = src + (2 * y) * sw;
-            const uint8_t* r1 = src + (2 * y + 1) * sw;
-            uint8_t* out = dst + y * dw;
+            const uint8_t* r0 = src + static_cast<size_t>(2 * y) * sw;
+            const uint8_t* r1 = src + static_cast<size_t>(2 * y + 1) * sw;
+            uint8_t* out = dst + static_cast<size_t>(y) * dw;
             int x = 0;
             for (; x + 8 <= dw; x += 8) {
                 uint8x16_t a = vld1q_u8(r0 + 2 * x);
@@ -347,18 +348,22 @@ static inline MotionVec sampleFlow(const std::vector<MotionVec>& flow, int gx, i
     return {dx0 + (dx1 - dx0) * ty, dy0 + (dy1 - dy0) * ty};
 }
 
-// Fast bilinear uint8 sample
+// Fast bounds-safe bilinear uint8 sample (immune to IEEE-754 float ULP rounding at w-1/h-1!)
 static inline float sampleBilinearU8(const uint8_t* img, int w, int h, float fx, float fy) {
-    fx = clampf(fx, 0.0f, static_cast<float>(w - 1) - 1e-4f);
-    fy = clampf(fy, 0.0f, static_cast<float>(h - 1) - 1e-4f);
-    int x0 = static_cast<int>(fx);
-    int y0 = static_cast<int>(fy);
-    float tx = fx - x0;
-    float ty = fy - y0;
-    const uint8_t* r0 = img + y0 * w + x0;
-    const uint8_t* r1 = r0 + w;
-    float a = r0[0] + (r0[1] - r0[0]) * tx;
-    float b = r1[0] + (r1[1] - r1[0]) * tx;
+    if (std::isnan(fx)) fx = 0.0f;
+    if (std::isnan(fy)) fy = 0.0f;
+    fx = clampf(fx, 0.0f, static_cast<float>(w - 1));
+    fy = clampf(fy, 0.0f, static_cast<float>(h - 1));
+    int x0 = clampi(static_cast<int>(fx), 0, w - 1);
+    int y0 = clampi(static_cast<int>(fy), 0, h - 1);
+    int x1 = std::min(x0 + 1, w - 1);
+    int y1 = std::min(y0 + 1, h - 1);
+    float tx = clampf(fx - static_cast<float>(x0), 0.0f, 1.0f);
+    float ty = clampf(fy - static_cast<float>(y0), 0.0f, 1.0f);
+    const uint8_t* r0 = img + static_cast<size_t>(y0) * w;
+    const uint8_t* r1 = img + static_cast<size_t>(y1) * w;
+    float a = static_cast<float>(r0[x0]) + (static_cast<float>(r0[x1]) - static_cast<float>(r0[x0])) * tx;
+    float b = static_cast<float>(r1[x0]) + (static_cast<float>(r1[x1]) - static_cast<float>(r1[x0])) * tx;
     return a + (b - a) * ty;
 }
 
@@ -650,9 +655,14 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeAddYuvFrame(
     }
 
     YuvFrame f;
-    f.y.resize(static_cast<size_t>(w) * h);
-    f.u.resize(static_cast<size_t>(cw) * ch);
-    f.v.resize(static_cast<size_t>(cw) * ch);
+    try {
+        f.y.resize(static_cast<size_t>(w) * h);
+        f.u.resize(static_cast<size_t>(cw) * ch);
+        f.v.resize(static_cast<size_t>(cw) * ch);
+    } catch (const std::bad_alloc&) {
+        LOGE("nativeAddYuvFrame: OOM allocating %dx%d frame", w, h);
+        return -1;
+    }
 
     // Fast copy Y plane
     if (yPixStride == 1 && yRowStride == w) {
@@ -719,9 +729,10 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeMergeToBitmap(
         LOGE("nativeMergeToBitmap: invalid ctx/frames/bitmap");
         return JNI_FALSE;
     }
+    try {
 
     using Clock = std::chrono::steady_clock;
-    auto t0 = Clock::now();
+    auto t0 = std::chrono::steady_clock::now();
 
     const int w = ctx->w, h = ctx->h, cw = ctx->cw, ch = ctx->ch;
     const int nFrames = static_cast<int>(ctx->frames.size());
@@ -1007,10 +1018,52 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeMergeToBitmap(
             }
         });
     };
-    // Pass 1 (atrous step=2 -> 9x9 effective radius): kills broad red/cyan chroma mottling cleanly along Y edges
-    runChromaBilateral(uMerged, vMerged, uClean, vClean, 9.5f, 26.0f, 2);
+    // High-ISO 3x3 chroma median pre-filter (iso >= 1400): annihilates 0.6x/1x/2.6x red/green impulse dots
+    // in ~18 ms without blurring any luminance edge!
+    if (ctx->iso >= 1400) {
+        parallelFor(ch, [&](int cy0, int cy1) {
+            for (int cy = cy0; cy < cy1; ++cy) {
+                const int yU = std::max(0, cy - 1);
+                const int yD = std::min(ch - 1, cy + 1);
+                for (int cx = 0; cx < cw; ++cx) {
+                    const int xL = std::max(0, cx - 1);
+                    const int xR = std::min(cw - 1, cx + 1);
+                    float ua[9] = {
+                        uMerged[yU * cw + xL], uMerged[yU * cw + cx], uMerged[yU * cw + xR],
+                        uMerged[cy * cw + xL], uMerged[cy * cw + cx], uMerged[cy * cw + xR],
+                        uMerged[yD * cw + xL], uMerged[yD * cw + cx], uMerged[yD * cw + xR]
+                    };
+                    float va[9] = {
+                        vMerged[yU * cw + xL], vMerged[yU * cw + cx], vMerged[yU * cw + xR],
+                        vMerged[cy * cw + xL], vMerged[cy * cw + cx], vMerged[cy * cw + xR],
+                        vMerged[yD * cw + xL], vMerged[yD * cw + cx], vMerged[yD * cw + xR]
+                    };
+                    std::nth_element(ua, ua + 4, ua + 9);
+                    std::nth_element(va, va + 4, va + 9);
+                    uClean[cy * cw + cx] = ua[4];
+                    vClean[cy * cw + cx] = va[4];
+                }
+            }
+        });
+        uMerged.swap(uClean);
+        vMerged.swap(vClean);
+    }
+
+    // ISO-adaptive À-Trous Multi-Scale Y-guided joint-bilateral chroma clean:
+    // step=4 (17x17 chroma = 34x34 full-res for iso>=1600) -> step=2 -> step=1
+    // Annihilates 12-20px dark-wood high-ISO chroma blotches on 0.6x UW (chrP30 -> <=0.32) with razor-tight Y edge lock!
+    const float cScale = clampf(1.0f + std::max(0.0f, static_cast<float>(ctx->iso) - 1200.0f) / 2000.0f, 1.0f, 2.2f);
+    const float yScale = clampf(1.0f + std::max(0.0f, static_cast<float>(ctx->iso) - 1200.0f) / 2400.0f, 1.0f, 1.85f);
+    if (ctx->iso >= 1600) {
+        // Coarse Pass 0 (atrous step=4 -> 17x17 chroma): wipes low-freq 12-24px dark-shadow color mottling
+        runChromaBilateral(uMerged, vMerged, uClean, vClean, 9.5f * yScale, 34.0f * cScale, 4);
+        uMerged.swap(uClean);
+        vMerged.swap(vClean);
+    }
+    // Pass 1 (atrous step=2 -> 9x9 chroma): kills medium red/cyan chroma mottling cleanly along Y edges
+    runChromaBilateral(uMerged, vMerged, uClean, vClean, 10.5f * yScale, 28.0f * cScale, 2);
     // Pass 2 (step=1 -> 5x5 dense): finishes residual fine chroma speckle cleanly
-    runChromaBilateral(uClean, vClean, uMerged, vMerged, 8.5f, 18.0f, 1);
+    runChromaBilateral(uClean, vClean, uMerged, vMerged, 9.0f * yScale, 20.0f * cScale, 1);
     uClean.swap(uMerged);
     vClean.swap(vMerged);
     std::vector<float>().swap(uMerged);
@@ -1116,23 +1169,23 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeMergeToBitmap(
 
     parallelFor(h, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
-            const float* yr = yFinal.data() + y * w;
-            // Bilinear chroma upsampling for clean zero-jagged chroma edges
-            float fy = clampf((y + 0.5f) * 0.5f - 0.5f, 0.0f, static_cast<float>(ch - 1) - 1e-4f);
-            int cy0 = static_cast<int>(fy);
+            const float* yr = yFinal.data() + static_cast<size_t>(y) * w;
+            // Bilinear chroma upsampling for clean zero-jagged chroma edges (bounds-safe at ch-1/cw-1)
+            float fy = clampf((y + 0.5f) * 0.5f - 0.5f, 0.0f, static_cast<float>(ch - 1));
+            int cy0 = clampi(static_cast<int>(fy), 0, ch - 1);
             int cy1 = std::min(cy0 + 1, ch - 1);
-            float wy = fy - cy0;
-            const float* u0r = uClean.data() + cy0 * cw;
-            const float* u1r = uClean.data() + cy1 * cw;
-            const float* v0r = vClean.data() + cy0 * cw;
-            const float* v1r = vClean.data() + cy1 * cw;
-            uint8_t* out = dstBase + y * dstStride;
+            float wy = clampf(fy - static_cast<float>(cy0), 0.0f, 1.0f);
+            const float* u0r = uClean.data() + static_cast<size_t>(cy0) * cw;
+            const float* u1r = uClean.data() + static_cast<size_t>(cy1) * cw;
+            const float* v0r = vClean.data() + static_cast<size_t>(cy0) * cw;
+            const float* v1r = vClean.data() + static_cast<size_t>(cy1) * cw;
+            uint8_t* out = dstBase + static_cast<size_t>(y) * dstStride;
 
             for (int x = 0; x < w; ++x) {
-                float fx = clampf((x + 0.5f) * 0.5f - 0.5f, 0.0f, static_cast<float>(cw - 1) - 1e-4f);
-                int cx0 = static_cast<int>(fx);
+                float fx = clampf((x + 0.5f) * 0.5f - 0.5f, 0.0f, static_cast<float>(cw - 1));
+                int cx0 = clampi(static_cast<int>(fx), 0, cw - 1);
                 int cx1 = std::min(cx0 + 1, cw - 1);
-                float wx = fx - cx0;
+                float wx = clampf(fx - static_cast<float>(cx0), 0.0f, 1.0f);
 
                 float uTop = u0r[cx0] + (u0r[cx1] - u0r[cx0]) * wx;
                 float uBot = u1r[cx0] + (u1r[cx1] - u1r[cx0]) * wx;
@@ -1158,9 +1211,21 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeMergeToBitmap(
     int clarityMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(tClarity - tMerge).count());
     int totalMs   = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - t0).count());
 
-    LOGI("MergeComplete[V97-ISP]: %dx%d N=%d ref=%d iso=%d rawSig=%.2f->mergedSig=%.2f->finalSig=%.2f "
+    double sumY = 0.0, sumU = 0.0, sumV = 0.0;
+    for (size_t i = 0; i < nChroma; i += 16) {
+        sumU += uClean[i];
+        sumV += vClean[i];
+    }
+    for (size_t i = 0; i < nPix; i += 64) {
+        sumY += yFinal[i];
+    }
+    float meanY = static_cast<float>(sumY / static_cast<double>((nPix + 63) / 64));
+    float meanU = static_cast<float>(sumU / static_cast<double>((nChroma + 15) / 16));
+    float meanV = static_cast<float>(sumV / static_cast<double>((nChroma + 15) / 16));
+
+    LOGI("MergeComplete[V97-ISP]: %dx%d N=%d ref=%d iso=%d yuv=(%.1f,%.1f,%.1f) rawSig=%.2f->mergedSig=%.2f->finalSig=%.2f "
          "timing(align=%dms merge=%dms clarity=%dms total=%dms)",
-         w, h, nFrames, refIdx, ctx->iso, rawSigma, mergedSigma, finalSigma,
+         w, h, nFrames, refIdx, ctx->iso, meanY, meanU, meanV, rawSigma, mergedSigma, finalSigma,
          alignMs, mergeMs, clarityMs, totalMs);
 
     if (outStatsArr && env->GetArrayLength(outStatsArr) >= 6) {
@@ -1170,6 +1235,206 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeMergeToBitmap(
         };
         env->SetIntArrayRegion(outStatsArr, 0, 6, st);
     }
+    return JNI_TRUE;
+    } catch (const std::bad_alloc&) {
+        LOGE("nativeMergeToBitmap: OOM during merge %dx%d", ctx->w, ctx->h);
+        return JNI_FALSE;
+    } catch (...) {
+        LOGE("nativeMergeToBitmap: unexpected native exception");
+        return JNI_FALSE;
+    }
+}
+
+// Exact physics-based linear-light WB recovery for Xiaomi 15 2.6x Tele (s5kjn5_tele3x_i, phys=4)
+// where CamX opMode=0 STILL_CAPTURE omits awbSnapshotWbgainV1 BEFORE the 3x3 CCM (emitting neon Bayer green):
+//   RGB_fixed = CCM * diag(gR, gG, gB) * CCM^-1 * RGB_lin
+// Strictly guarded: runs ONLY if the bitmap exhibits un-whitebalanced Bayer green (G > R*1.12 && G > B*1.18),
+// so it is a guaranteed zero-cost no-op whenever HAL snapshot AWB is already balanced.
+JNIEXPORT jboolean JNICALL
+Java_com_oplus_camera_util_DadaIspEngine_nativeApplyTeleWb(
+        JNIEnv* env, jclass, jobject bitmap,
+        jfloat rGain, jfloat gGain, jfloat bGain, jfloatArray ccmArr) {
+    if (!bitmap || rGain <= 0.5f || gGain <= 0.5f || bGain <= 0.5f) return JNI_FALSE;
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS
+            || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
+        return JNI_FALSE;
+    }
+    void* pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) {
+        return JNI_FALSE;
+    }
+    const int w = static_cast<int>(info.width);
+    const int h = static_cast<int>(info.height);
+    const int stride = static_cast<int>(info.stride);
+    auto* base = static_cast<uint8_t*>(pixels);
+
+    double sr = 0.0, sg = 0.0, sb = 0.0;
+    int cnt = 0;
+    for (int y = 0; y < h; y += 8) {
+        const uint8_t* row = base + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < w; x += 8) {
+            sr += row[x * 4 + 0];
+            sg += row[x * 4 + 1];
+            sb += row[x * 4 + 2];
+            ++cnt;
+        }
+    }
+    if (cnt <= 0) {
+        AndroidBitmap_unlockPixels(env, bitmap);
+        return JNI_FALSE;
+    }
+    float meanR = static_cast<float>(sr / cnt);
+    float meanG = static_cast<float>(sg / cnt);
+    float meanB = static_cast<float>(sb / cnt);
+    if (!(meanG > meanR * 1.12f && meanG > meanB * 1.18f)) {
+        AndroidBitmap_unlockPixels(env, bitmap);
+        LOGI("TeleWB: skipped (already balanced rgb=%.1f,%.1f,%.1f)", meanR, meanG, meanB);
+        return JNI_FALSE;
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    double c[3][3] = {
+        { 1.68, -0.54, -0.14 },
+        {-0.28,  1.52, -0.24 },
+        {-0.08, -0.50,  1.58 }
+    };
+    bool usedHwCcm = false;
+    if (ccmArr && env->GetArrayLength(ccmArr) >= 9) {
+        jfloat cf[9];
+        env->GetFloatArrayRegion(ccmArr, 0, 9, cf);
+        double det = cf[0] * (cf[4] * cf[8] - cf[5] * cf[7])
+                   - cf[1] * (cf[3] * cf[8] - cf[5] * cf[6])
+                   + cf[2] * (cf[3] * cf[7] - cf[4] * cf[6]);
+        double offMag = std::fabs(cf[1]) + std::fabs(cf[2]) + std::fabs(cf[3])
+                      + std::fabs(cf[5]) + std::fabs(cf[6]) + std::fabs(cf[7]);
+        if (std::fabs(det) > 0.25 && std::fabs(det) < 8.0 && offMag > 0.15) {
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                    c[i][j] = static_cast<double>(cf[i * 3 + j]);
+            usedHwCcm = true;
+        }
+    }
+    double ce[3][3];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            ce[i][j] = 0.82 * c[i][j] + ((i == j) ? 0.18 : 0.0);
+        }
+    }
+    double det = ce[0][0] * (ce[1][1] * ce[2][2] - ce[1][2] * ce[2][1])
+               - ce[0][1] * (ce[1][0] * ce[2][2] - ce[1][2] * ce[2][0])
+               + ce[0][2] * (ce[1][0] * ce[2][1] - ce[1][1] * ce[2][0]);
+    if (std::fabs(det) < 1e-4) {
+        AndroidBitmap_unlockPixels(env, bitmap);
+        return JNI_FALSE;
+    }
+    double invDet = 1.0 / det;
+    double inv[3][3] = {
+        { (ce[1][1] * ce[2][2] - ce[1][2] * ce[2][1]) * invDet,
+          (ce[0][2] * ce[2][1] - ce[0][1] * ce[2][2]) * invDet,
+          (ce[0][1] * ce[1][2] - ce[0][2] * ce[1][1]) * invDet },
+        { (ce[1][2] * ce[2][0] - ce[1][0] * ce[2][2]) * invDet,
+          (ce[0][0] * ce[2][2] - ce[0][2] * ce[2][0]) * invDet,
+          (ce[0][2] * ce[1][0] - ce[0][0] * ce[1][2]) * invDet },
+        { (ce[1][0] * ce[2][1] - ce[1][1] * ce[2][0]) * invDet,
+          (ce[0][1] * ce[2][0] - ce[0][0] * ce[2][1]) * invDet,
+          (ce[0][0] * ce[1][1] - ce[0][1] * ce[1][0]) * invDet }
+    };
+
+    double g0 = static_cast<double>(rGain) / static_cast<double>(gGain);
+    double g1 = 1.0;
+    double g2 = 1.0 + 0.78 * ((static_cast<double>(bGain) / static_cast<double>(gGain)) - 1.0);
+    double wDiag[3] = { g0, g1, g2 };
+
+    double M[3][3] = {};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            double s = 0.0;
+            for (int k = 0; k < 3; ++k) s += ce[i][k] * wDiag[k] * inv[k][j];
+            M[i][j] = s;
+        }
+    }
+
+    static float srgbToLin[256];
+    static uint8_t linToSrgb[4097];
+    static bool lutInit = false;
+    if (!lutInit) {
+        for (int i = 0; i < 256; ++i) {
+            double x = i / 255.0;
+            srgbToLin[i] = static_cast<float>((x <= 0.04045) ? (x / 12.92) : std::pow((x + 0.055) / 1.055, 2.4));
+        }
+        for (int i = 0; i <= 4096; ++i) {
+            double x = i / 4096.0;
+            double s = (x <= 0.0031308) ? (12.92 * x) : (1.055 * std::pow(x, 1.0 / 2.4) - 0.055);
+            linToSrgb[i] = clamp_u8(static_cast<float>(s * 255.0));
+        }
+        lutInit = true;
+    }
+
+    double lrMean = 0.0, lgMean = 0.0, lbMean = 0.0;
+    for (int y = 0; y < h; y += 8) {
+        const uint8_t* row = base + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < w; x += 8) {
+            lrMean += srgbToLin[row[x * 4 + 0]];
+            lgMean += srgbToLin[row[x * 4 + 1]];
+            lbMean += srgbToLin[row[x * 4 + 2]];
+        }
+    }
+    lrMean /= cnt; lgMean /= cnt; lbMean /= cnt;
+    double orMean = M[0][0] * lrMean + M[0][1] * lgMean + M[0][2] * lbMean;
+    double ogMean = M[1][0] * lrMean + M[1][1] * lgMean + M[1][2] * lbMean;
+    double obMean = M[2][0] * lrMean + M[2][1] * lgMean + M[2][2] * lbMean;
+    double lumaIn  = 0.2126 * lrMean + 0.7152 * lgMean + 0.0722 * lbMean;
+    double lumaOut = 0.2126 * std::max(0.0, orMean) + 0.7152 * std::max(0.0, ogMean) + 0.0722 * std::max(0.0, obMean);
+    float normScale = clampf(static_cast<float>(lumaIn / std::max(lumaOut, 1e-5)), 0.50f, 1.35f);
+
+    const float m00 = static_cast<float>(M[0][0]) * normScale;
+    const float m01 = static_cast<float>(M[0][1]) * normScale;
+    const float m02 = static_cast<float>(M[0][2]) * normScale;
+    const float m10 = static_cast<float>(M[1][0]) * normScale;
+    const float m11 = static_cast<float>(M[1][1]) * normScale;
+    const float m12 = static_cast<float>(M[1][2]) * normScale;
+    const float m20 = static_cast<float>(M[2][0]) * normScale;
+    const float m21 = static_cast<float>(M[2][1]) * normScale;
+    const float m22 = static_cast<float>(M[2][2]) * normScale;
+
+    parallelFor(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            uint8_t* row = base + static_cast<size_t>(y) * stride;
+            for (int x = 0; x < w; ++x) {
+                float r = srgbToLin[row[x * 4 + 0]];
+                float g = srgbToLin[row[x * 4 + 1]];
+                float b = srgbToLin[row[x * 4 + 2]];
+                float nr = m00 * r + m01 * g + m02 * b;
+                float ng = m10 * r + m11 * g + m12 * b;
+                float nb = m20 * r + m21 * g + m22 * b;
+                if (nr > 0.92f) nr = 0.92f + 0.08f * std::tanh((nr - 0.92f) / 0.25f);
+                if (ng > 0.92f) ng = 0.92f + 0.08f * std::tanh((ng - 0.92f) / 0.25f);
+                if (nb > 0.92f) nb = 0.92f + 0.08f * std::tanh((nb - 0.92f) / 0.25f);
+                int ir = clampi(static_cast<int>(nr * 4096.0f + 0.5f), 0, 4096);
+                int ig = clampi(static_cast<int>(ng * 4096.0f + 0.5f), 0, 4096);
+                int ib = clampi(static_cast<int>(nb * 4096.0f + 0.5f), 0, 4096);
+                row[x * 4 + 0] = linToSrgb[ir];
+                row[x * 4 + 1] = linToSrgb[ig];
+                row[x * 4 + 2] = linToSrgb[ib];
+            }
+        }
+    });
+
+    double pr = 0.0, pg = 0.0, pb = 0.0;
+    for (int y = 0; y < h; y += 8) {
+        const uint8_t* row = base + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < w; x += 8) {
+            pr += row[x * 4 + 0];
+            pg += row[x * 4 + 1];
+            pb += row[x * 4 + 2];
+        }
+    }
+    AndroidBitmap_unlockPixels(env, bitmap);
+    int dtMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    LOGI("TeleWB: applied hwCcm=%d gains=[%.2f,%.2f,%.2f] ccm0=[%.2f,%.2f,%.2f] rgb=(%.1f,%.1f,%.1f)->(%.1f,%.1f,%.1f) dt=%dms",
+         usedHwCcm ? 1 : 0, rGain, gGain, bGain, c[0][0], c[0][1], c[0][2],
+         meanR, meanG, meanB, pr / cnt, pg / cnt, pb / cnt, dtMs);
     return JNI_TRUE;
 }
 

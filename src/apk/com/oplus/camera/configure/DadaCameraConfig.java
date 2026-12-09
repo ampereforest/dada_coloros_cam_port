@@ -23,6 +23,81 @@ import java.util.Set;
 public final class DadaCameraConfig {
     private static final HashMap<String, String> W_OVERRIDES = new HashMap<>();
     private static final HashMap<String, String> Y_OVERRIDES = new HashMap<>();
+    public static volatile boolean sIsMasterModeActive = false;
+    private static volatile Object sLastDecisionResult = null;
+    private static volatile java.lang.ref.WeakReference<Object> sActiveCaptureProcRef = null;
+    private static volatile java.lang.ref.WeakReference<Object> sActiveCaptureInfoRef = null;
+
+    public static void recordActiveCapture(Object captureProc, Object captureInfo) {
+        if (captureProc != null && captureInfo != null) {
+            sActiveCaptureProcRef = new java.lang.ref.WeakReference<>(captureProc);
+            sActiveCaptureInfoRef = new java.lang.ref.WeakReference<>(captureInfo);
+        }
+    }
+
+    /**
+     * One-shot unlock called when DadaCameraEnhancer.interceptJpeg50MP() intercepts a RAW_SENSOR,
+     * 50MP JPEG, or Night capture (bypassing APS). Invokes CaptureProcessor.v(info, true) on the
+     * main thread after a single 90ms settle post so mForegroundCaptureId resets to -1 and top bar,
+     * Format pill, Extra HD submenu, zoom, shutter, and mode switch unlock cleanly. Zero loops.
+     */
+    public static void completeActiveCapture() {
+        java.lang.ref.WeakReference<Object> pr = sActiveCaptureProcRef;
+        java.lang.ref.WeakReference<Object> ir = sActiveCaptureInfoRef;
+        final Object proc = (pr != null) ? pr.get() : null;
+        final Object info = (ir != null) ? ir.get() : null;
+        if (proc == null || info == null) return;
+        new android.os.Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Method m = proc.getClass().getMethod("v", info.getClass(), boolean.class);
+                    m.invoke(proc, info, Boolean.TRUE);
+                    Log.i("DadaCameraConfig", "completeActiveCapture: CaptureProcessor.v(info, true) unlocked UI cleanly");
+                } catch (Throwable t) {
+                    Log.w("DadaCameraConfig", "completeActiveCapture err: " + t);
+                }
+            }
+        }, 90L);
+    }
+
+    /**
+     * Hooked into CaptureProcessor.capture() right after fetching decisionResult (Lcb/e;).
+     * Caches valid non-null decisionResults and provides a safe fallback (cached Lcb/e or fresh
+     * default Lcb/e with a=true, f=1, e=null) when mid-session ModeManager.reconfigureSession()
+     * (e.g. MASTER 50MP / RAW toggle) clears CaptureProcessor.A before APS posts a new decision.
+     */
+    public static Object ensureDecisionResult(Object cur) {
+        if (cur != null) {
+            sLastDecisionResult = cur;
+            return cur;
+        }
+        Object cached = sLastDecisionResult;
+        if (cached != null) {
+            try {
+                Field fErr = cached.getClass().getField("e");
+                if (fErr.get(cached) == null) {
+                    Field fAllow = cached.getClass().getField("a");
+                    fAllow.setBoolean(cached, true);
+                    Field fCnt = cached.getClass().getField("f");
+                    if (fCnt.getInt(cached) <= 0) {
+                        fCnt.setInt(cached, 1);
+                    }
+                    Log.i("DadaCameraConfig", "ensureDecisionResult: reusing cached Lcb/e after session reconfigure");
+                    return cached;
+                }
+            } catch (Throwable ignored) {}
+        }
+        try {
+            Class<?> cls = Class.forName("cb.e");
+            Object fresh = cls.getDeclaredConstructor().newInstance();
+            Log.i("DadaCameraConfig", "ensureDecisionResult: created fresh default Lcb/e after session reconfigure");
+            return fresh;
+        } catch (Throwable t) {
+            Log.w("DadaCameraConfig", "ensureDecisionResult err: " + t);
+            return null;
+        }
+    }
 
     static {
         // 1. Authentic Hasselblad UI & Branding
@@ -151,6 +226,23 @@ public final class DadaCameraConfig {
         W_OVERRIDES.put("com.oplus.common.filter.support", "true");
         W_OVERRIDES.put("com.oplus.hasselblad.filter.support", "true");
         W_OVERRIDES.put("com.oplus.master.filter.support", "true");
+
+        // 13. Section 6: Native Find X9/X10 Hasselblad MASTER Mode (renames PRO -> MASTER, Auto/Pro toggle,
+        //     Master Effect tone sliders [Contrast/Warmth/Cyan-Magenta/Vignette], and JPG/JPG MAX/RAW/RAW MAX [URAW])
+        W_OVERRIDES.put("com.oplus.feature.master.mode.version", "2.1");
+        W_OVERRIDES.put("com.oplus.camera.master.captureparam.version", "2");
+        W_OVERRIDES.put("com.oplus.feature.master.mode.sat.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.master.mode.guide", "false");
+        W_OVERRIDES.put("com.oplus.feature.master.film.filter.label.enable", "true");
+        W_OVERRIDES.put("com.oplus.feature.professional.raw.support", "false");
+        W_OVERRIDES.put("com.oplus.feature.professional.super.raw.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.master.hq.raw.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.master.jpg.max.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.capture.mode.raw.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.professional.multi.picturesize.raw", "true");
+        W_OVERRIDES.put("com.oplus.feature.professional.dng.encode.inAps", "false");
+        W_OVERRIDES.put("com.oplus.disable.raw", "false");
+        W_OVERRIDES.put("com.oplus.feature.raw.camera.type.support", "rear_main,rear_wide,rear_tele,rear_sat");
     }
 
     private DadaCameraConfig() {}
@@ -196,6 +288,7 @@ public final class DadaCameraConfig {
             Field fMode = protoCfg.getClass().getDeclaredField("mModeName");
             fMode.setAccessible(true);
             String mode = (String) fMode.get(protoCfg);
+            sIsMasterModeActive = ("professional_mode".equals(mode) || "master_mode".equals(mode));
             if ("portrait_mode".equals(mode)) {
                 out.add("com.oplus.camera.feature.zoom");
                 out.add("com.oplus.camera.feature.portrait.blur");
@@ -207,7 +300,10 @@ public final class DadaCameraConfig {
             } else if ("professional_mode".equals(mode) || "master_mode".equals(mode)) {
                 out.add("com.oplus.camera.feature.high_resolution");
                 out.add("com.oplus.camera.feature.zoom");
-                Log.i("DadaCameraConfig", "augmentFeatureSet(" + mode + "): added high_resolution+zoom");
+                out.add("com.oplus.camera.feature.raw");
+                out.add("com.oplus.camera.feature.master_effect");
+                out.add("com.oplus.camera.feature.filter");
+                Log.i("DadaCameraConfig", "augmentFeatureSet(" + mode + "): added high_resolution+zoom+raw+master_effect+filter");
             } else if ("night_mode".equals(mode)) {
                 out.add("com.oplus.camera.feature.zoom");
                 out.add("com.oplus.camera.feature.night_tripod");
@@ -332,9 +428,9 @@ public final class DadaCameraConfig {
             Method mKey = optionInfo.getClass().getMethod("getOptionKey");
             Object kObj = mKey.invoke(optionInfo);
             String key = (kObj instanceof String) ? (String) kObj : "";
-            if (!"pref_dual_style_key".equals(key)) return;
+            if (!"pref_dual_style_key".equals(key) && !"pref_super_raw_control_key".equals(key)) return;
 
-            Log.i("DadaCameraConfig", "maybeAutoCollapseTopExpand: scheduling collapse for pref_dual_style_key");
+            Log.i("DadaCameraConfig", "maybeAutoCollapseTopExpand: scheduling collapse for " + key);
             expandView.postDelayed(new Runnable() {
                 @Override
                 public void run() {
@@ -377,7 +473,7 @@ public final class DadaCameraConfig {
                         }
                     }
                 }
-            }, 60L);
+            }, 140L);
 
             // One-shot safety check after collapse animation finishes (~400ms): ensure mask cannot stay stuck
             expandView.postDelayed(new Runnable() {

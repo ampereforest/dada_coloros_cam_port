@@ -18,6 +18,7 @@ import android.hardware.camera2.params.TonemapCurve;
 import android.opengl.EGL14;
 import android.opengl.EGLContext;
 import android.opengl.GLES20;
+import android.opengl.GLES30;
 import android.opengl.GLUtils;
 import android.opengl.Matrix;
 import android.os.SystemClock;
@@ -388,6 +389,24 @@ public final class DadaPreviewStyle {
     private static int sThumbSnapGen = -1;
     private static ByteBuffer sThumbUploadBuf = null;
     private static boolean sThumbLoggedLive = false;
+    private static boolean sSnapDiagLogged = false;
+    private static volatile int sBoundOesTexId = 0;
+
+    public static void onBindTexture(int target, int texId) {
+        if (target == GL_TEXTURE_EXTERNAL_OES && texId > 0) {
+            sBoundOesTexId = texId;
+        }
+    }
+
+    public static void onAfterGlDraw(int programId) {
+        if (programId <= 0) return;
+        int[] locs;
+        synchronized (sUniformLocCache) {
+            locs = sUniformLocCache.get(programId);
+        }
+        if (locs == null || locs.length == 0 || locs[0] < 0) return;
+        maybeCaptureLiveThumbSnap(programId);
+    }
 
     private static final String SNAP_VS =
             "attribute vec2 aPos;\n"
@@ -410,30 +429,50 @@ public final class DadaPreviewStyle {
 
     private static void maybeCaptureLiveThumbSnap(int callerProg) {
         long now = SystemClock.uptimeMillis();
-        if (now - sLastThumbDrawMs > 450L) return;
-        if (now - sLastSnapMs < 120L) return;
+        boolean trayOpen = (now - sLastThumbDrawMs <= 650L);
+        long minInterval = trayOpen ? 100L : (sSnapGen == 0 ? 0L : 1500L);
+        if (now - sLastSnapMs < minInterval) return;
         EGLContext curCtx = EGL14.eglGetCurrentContext();
         if (curCtx == null || curCtx.equals(EGL14.EGL_NO_CONTEXT)) return;
 
         int[] prevActive = new int[1];
         int[] prevOes = new int[1];
         GLES20.glGetIntegerv(GLES20.GL_ACTIVE_TEXTURE, prevActive, 0);
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, prevOes, 0);
-        int oesTex = prevOes[0];
+        int oesTex = sBoundOesTexId;
+        int oesUnit = GLES20.GL_TEXTURE0;
         if (oesTex <= 0) {
+            // Probe active texture unit & TEXTURE0..TEXTURE2 as secondary lookup
+            int[] probeUnits = new int[] {
+                    (prevActive[0] != 0 ? prevActive[0] : GLES20.GL_TEXTURE0),
+                    GLES20.GL_TEXTURE0, GLES20.GL_TEXTURE1, GLES20.GL_TEXTURE2
+            };
+            for (int u : probeUnits) {
+                GLES20.glActiveTexture(u);
+                prevOes[0] = 0;
+                GLES20.glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, prevOes, 0);
+                if (prevOes[0] > 0) {
+                    oesTex = prevOes[0];
+                    oesUnit = u;
+                    break;
+                }
+            }
+        }
+        int[] prevFbo = new int[1];
+        int[] prevVp = new int[4];
+        GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, prevFbo, 0);
+        GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, prevVp, 0);
+        boolean useBlit = (oesTex <= 0);
+        if (useBlit && (prevVp[2] < 64 || prevVp[3] < 64)) {
             GLES20.glActiveTexture(prevActive[0] != 0 ? prevActive[0] : GLES20.GL_TEXTURE0);
             return;
         }
         sLastSnapMs = now;
 
-        int[] prevFbo = new int[1];
-        int[] prevVp = new int[4];
         int[] prevVbo = new int[1];
+        int[] prevVao = new int[1];
         int[] prevTex2d = new int[1];
-        GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, prevFbo, 0);
-        GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, prevVp, 0);
         GLES20.glGetIntegerv(GLES20.GL_ARRAY_BUFFER_BINDING, prevVbo, 0);
+        GLES20.glGetIntegerv(0x85B5, prevVao, 0); // GL_VERTEX_ARRAY_BINDING
         GLES20.glGetIntegerv(GLES20.GL_TEXTURE_BINDING_2D, prevTex2d, 0);
         boolean wasScissor = GLES20.glIsEnabled(GLES20.GL_SCISSOR_TEST);
         boolean wasBlend = GLES20.glIsEnabled(GLES20.GL_BLEND);
@@ -441,6 +480,9 @@ public final class DadaPreviewStyle {
         boolean wasCull = GLES20.glIsEnabled(GLES20.GL_CULL_FACE);
 
         try {
+            if (prevVao[0] != 0) {
+                GLES30.glBindVertexArray(0);
+            }
             if (!curCtx.equals(sSnapCtx)) {
                 sSnapCtx = curCtx;
                 sSnapFbo = 0;
@@ -454,6 +496,7 @@ public final class DadaPreviewStyle {
                 sSnapFbo = ids[0];
                 GLES20.glGenTextures(1, ids, 0);
                 sSnapTex = ids[0];
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sSnapTex);
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
@@ -462,7 +505,7 @@ public final class DadaPreviewStyle {
                 GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, SNAP_SZ, SNAP_SZ, 0,
                         GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
             }
-            if (sSnapProg == 0) {
+            if (!useBlit && sSnapProg == 0) {
                 int vs = compileThumbShader(GLES20.GL_VERTEX_SHADER, SNAP_VS);
                 int fs = compileThumbShader(GLES20.GL_FRAGMENT_SHADER, SNAP_FS);
                 if (vs != 0 && fs != 0) {
@@ -481,43 +524,58 @@ public final class DadaPreviewStyle {
                         sSnapTexLoc = GLES20.glGetUniformLocation(p, "uOes");
                         sSnapMatLoc = GLES20.glGetUniformLocation(p, "uTexMat");
                     } else {
+                        Log.e(TAG, "maybeCaptureLiveThumbSnap: link fail: " + GLES20.glGetProgramInfoLog(p));
                         GLES20.glDeleteProgram(p);
                     }
                 }
             }
-            if (sSnapProg != 0 && sSnapFbo != 0 && sSnapTex != 0) {
+            if (sSnapFbo != 0 && sSnapTex != 0 && (useBlit || sSnapProg != 0)) {
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, sSnapFbo);
                 GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
                         GLES20.GL_TEXTURE_2D, sSnapTex, 0);
-                if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                int fboStatus = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER);
+                if (fboStatus == GLES20.GL_FRAMEBUFFER_COMPLETE) {
                     GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
                     GLES20.glDisable(GLES20.GL_BLEND);
                     GLES20.glDisable(GLES20.GL_DEPTH_TEST);
                     GLES20.glDisable(GLES20.GL_CULL_FACE);
-                    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
-                    GLES20.glViewport(0, 0, SNAP_SZ, SNAP_SZ);
-                    GLES20.glUseProgram(sSnapProg);
-                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-                    GLES20.glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTex);
-                    if (sSnapTexLoc >= 0) GLES20.glUniform1i(sSnapTexLoc, 0);
-                    if (sSnapMatLoc >= 0) {
-                        float[] m = new float[16];
-                        synchronized (sLastTexMat) {
-                            System.arraycopy(sLastTexMat, 0, m, 0, 16);
+                    if (useBlit) {
+                        // Hardware GLES3 blit of center-square live camera viewfinder from prevFbo -> sSnapFbo
+                        int sq = Math.min(prevVp[2], prevVp[3]);
+                        int sx0 = prevVp[0] + (prevVp[2] - sq) / 2;
+                        int sy0 = prevVp[1] + (prevVp[3] - sq) / 2;
+                        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, prevFbo[0]);
+                        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, sSnapFbo);
+                        GLES30.glBlitFramebuffer(sx0, sy0, sx0 + sq, sy0 + sq,
+                                0, 0, SNAP_SZ, SNAP_SZ,
+                                GLES20.GL_COLOR_BUFFER_BIT, GLES20.GL_LINEAR);
+                        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, sSnapFbo);
+                    } else {
+                        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
+                        GLES20.glViewport(0, 0, SNAP_SZ, SNAP_SZ);
+                        GLES20.glUseProgram(sSnapProg);
+                        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                        GLES20.glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTex);
+                        if (sSnapTexLoc >= 0) GLES20.glUniform1i(sSnapTexLoc, 0);
+                        if (sSnapMatLoc >= 0) {
+                            float[] m = new float[16];
+                            synchronized (sLastTexMat) {
+                                System.arraycopy(sLastTexMat, 0, m, 0, 16);
+                            }
+                            GLES20.glUniformMatrix4fv(sSnapMatLoc, 1, false, m, 0);
                         }
-                        GLES20.glUniformMatrix4fv(sSnapMatLoc, 1, false, m, 0);
+                        if (sSnapPosLoc >= 0) {
+                            GLES20.glEnableVertexAttribArray(sSnapPosLoc);
+                            sThumbPosBuf.position(0);
+                            GLES20.glVertexAttribPointer(sSnapPosLoc, 2, GLES20.GL_FLOAT, false, 0, sThumbPosBuf);
+                        }
+                        if (sSnapUvLoc >= 0) {
+                            GLES20.glEnableVertexAttribArray(sSnapUvLoc);
+                            sThumbCropUvBuf.position(0);
+                            GLES20.glVertexAttribPointer(sSnapUvLoc, 2, GLES20.GL_FLOAT, false, 0, sThumbCropUvBuf);
+                        }
+                        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
                     }
-                    if (sSnapPosLoc >= 0) {
-                        GLES20.glEnableVertexAttribArray(sSnapPosLoc);
-                        sThumbPosBuf.position(0);
-                        GLES20.glVertexAttribPointer(sSnapPosLoc, 2, GLES20.GL_FLOAT, false, 0, sThumbPosBuf);
-                    }
-                    if (sSnapUvLoc >= 0) {
-                        GLES20.glEnableVertexAttribArray(sSnapUvLoc);
-                        sThumbCropUvBuf.position(0);
-                        GLES20.glVertexAttribPointer(sSnapUvLoc, 2, GLES20.GL_FLOAT, false, 0, sThumbCropUvBuf);
-                    }
-                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
                     if (sSnapReadBuf == null) {
                         sSnapReadBuf = ByteBuffer.allocateDirect(SNAP_SZ * SNAP_SZ * 4);
                     }
@@ -529,7 +587,15 @@ public final class DadaPreviewStyle {
                         sSnapReadBuf.position(0);
                         sSnapReadBuf.get(sSnapPixels);
                         sSnapGen++;
+                        if (sSnapGen == 1) {
+                            Log.i(TAG, "maybeCaptureLiveThumbSnap: captured first live 96x96 frame (mode="
+                                    + (useBlit ? "BLIT" : "OES") + " oesTex=" + oesTex
+                                    + " prevFbo=" + prevFbo[0] + " vp=" + prevVp[2] + "x" + prevVp[3] + ")");
+                        }
                     }
+                } else if (!sSnapDiagLogged) {
+                    sSnapDiagLogged = true;
+                    Log.w(TAG, "maybeCaptureLiveThumbSnap: FBO incomplete 0x" + Integer.toHexString(fboStatus));
                 }
                 GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
                         GLES20.GL_TEXTURE_2D, 0, 0);
@@ -537,14 +603,22 @@ public final class DadaPreviewStyle {
         } catch (Throwable t) {
             Log.w(TAG, "maybeCaptureLiveThumbSnap err: " + t);
         } finally {
-            if (sSnapPosLoc >= 0) GLES20.glDisableVertexAttribArray(sSnapPosLoc);
-            if (sSnapUvLoc >= 0) GLES20.glDisableVertexAttribArray(sSnapUvLoc);
+            if (!useBlit) {
+                if (sSnapPosLoc >= 0) GLES20.glDisableVertexAttribArray(sSnapPosLoc);
+                if (sSnapUvLoc >= 0) GLES20.glDisableVertexAttribArray(sSnapUvLoc);
+            }
+            if (prevVao[0] != 0) {
+                GLES30.glBindVertexArray(prevVao[0]);
+            }
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFbo[0]);
             GLES20.glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, prevVbo[0]);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, prevTex2d[0]);
-            GLES20.glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTex);
+            if (oesTex > 0) {
+                GLES20.glActiveTexture(oesUnit);
+                GLES20.glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTex);
+            }
             GLES20.glActiveTexture(prevActive[0] != 0 ? prevActive[0] : GLES20.GL_TEXTURE0);
             if (wasScissor) GLES20.glEnable(GLES20.GL_SCISSOR_TEST); else GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
             if (wasBlend) GLES20.glEnable(GLES20.GL_BLEND); else GLES20.glDisable(GLES20.GL_BLEND);
@@ -586,7 +660,7 @@ public final class DadaPreviewStyle {
                 ? "#extension GL_OES_EGL_image_external : require\nprecision mediump float;\nuniform samplerExternalOES uInTex;\n"
                 : "precision mediump float;\n" + (mode == 1 ? "uniform sampler2D uInTex;\n" : "");
         String sampleExpr = (mode == 2)
-                ? "vec3(0.22 + 0.62 * vUv.x, 0.28 + 0.48 * vUv.y, 0.40 + 0.45 * (1.0 - vUv.x))"
+                ? "vec3(0.18 + 0.52 * (1.0 - vUv.y) + 0.10 * vUv.x, 0.16 + 0.48 * (1.0 - vUv.y) + 0.08 * vUv.x, 0.14 + 0.42 * (1.0 - vUv.y) + 0.06 * (1.0 - vUv.x))"
                 : "texture2D(uInTex, vUv).rgb";
         return header
                 + "uniform sampler2D uDadaFilterLut;\n"
@@ -1421,7 +1495,6 @@ public final class DadaPreviewStyle {
             }
         }
         if (locs[0] >= 0) {
-            maybeCaptureLiveThumbSnap(programId);
             GLES20.glUniform1i(locs[0], getActiveStyleMode());
         }
         if (locs.length > 4 && locs[4] >= 0) {
@@ -2099,6 +2172,7 @@ public final class DadaPreviewStyle {
         try {
             Activity act = unwrapActivity(anchor.getContext());
             if (act == null || act.isFinishing()) return;
+            DadaPunchHoleGlowView.attachToActivity(act);
             Window win = act.getWindow();
             if (win == null) return;
             Display disp = act.getDisplay();

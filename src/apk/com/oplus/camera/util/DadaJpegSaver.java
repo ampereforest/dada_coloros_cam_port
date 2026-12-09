@@ -56,6 +56,7 @@ public final class DadaJpegSaver {
     private static final String TAG = "DadaJpegSaver";
     private static final int MIN_BYTES = 200000;
     private static volatile long sLastTimestamp = -1L;
+    private static long sLastFileMs = 0L;
     public static volatile Uri sLastSavedUri = null;
     public static volatile String sLastSavedMime = "image/jpeg";
     private static volatile boolean sGalleryPrewarmed = false;
@@ -315,7 +316,12 @@ public final class DadaJpegSaver {
                 Log.w(TAG, "save: exif failed", t);
             }
 
-            String name = "IMG_" + now + ".jpg";
+            long fileMs;
+            synchronized (DadaJpegSaver.class) {
+                fileMs = Math.max(now, sLastFileMs + 1L);
+                sLastFileMs = fileMs;
+            }
+            String name = "IMG_" + fileMs + ".jpg";
             ContentValues cv = new ContentValues();
             cv.put("_display_name", name);
             cv.put("mime_type", "image/jpeg");
@@ -1063,10 +1069,25 @@ public final class DadaJpegSaver {
         return defVal;
     }
 
+    static void purgeAppPendingRowsAsync(final Context ctx, final String tag) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    purgeAppPendingRows(app.getContentResolver(), tag);
+                } catch (Throwable ignored) {}
+            }
+        }, "dada-purge").start();
+    }
+
     static void purgeAppPendingRows(ContentResolver cr, String tag) {
+        if (cr == null) return;
         Cursor c = null;
         int deleted = 0;
         try {
+            // 1. Purge abandoned is_pending=1 0-byte APS placeholders (IMG2*)
             Bundle q = new Bundle();
             q.putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_ONLY);
             q.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,
@@ -1078,9 +1099,25 @@ public final class DadaJpegSaver {
                     Uri u = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, c.getLong(0));
                     deleted += cr.delete(u, null, null);
                 }
+                c.close();
+                c = null;
+            }
+
+            // 2. Purge any non-pending 0-byte _quick.JPG ghosts left by interrupted/force-closed sessions
+            Bundle q2 = new Bundle();
+            q2.putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_EXCLUDE);
+            q2.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,
+                    "relative_path=? AND _display_name LIKE 'IMG2%_quick%' AND (_size IS NULL OR _size=0)");
+            q2.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, new String[]{"DCIM/Camera/"});
+            c = cr.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, new String[]{"_id"}, q2, null);
+            if (c != null) {
+                while (c.moveToNext()) {
+                    Uri u = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, c.getLong(0));
+                    deleted += cr.delete(u, null, null);
+                }
             }
             if (deleted > 0) {
-                Log.w(TAG, "purge(" + tag + "): deleted " + deleted + " abandoned pending row(s)");
+                Log.w(TAG, "purge(" + tag + "): deleted " + deleted + " abandoned 0B/pending ghost row(s)");
             }
         } catch (Throwable t) {
             Log.w(TAG, "purge(" + tag + ") failed", t);
@@ -1089,7 +1126,7 @@ public final class DadaJpegSaver {
         }
     }
 
-    private static float readLastZoomRatio() {
+    static float readLastZoomRatio() {
         try {
             Class<?> c = Class.forName("com.oplus.ocs.camera.common.util.Util");
             return c.getField("sDadaLastZoomRatio").getFloat(null);
@@ -1405,5 +1442,112 @@ public final class DadaJpegSaver {
         if (degrees == 180) return 3;
         if (degrees == 270) return 8;
         return 1;
+    }
+
+    /**
+     * Section 6: Native DNG encoder for MASTER mode RAW / URAW / 50MP RAW captures.
+     * Uses Android's hardware DngCreator (automatically hooked by ROM's DadaRtFix for:
+     *  - 8192x6144 50MP RAW full-res active/pixel array metadata fallback,
+     *  - Ultra RAW blackLevel=0 / whiteLevel=16383 when description="Xiaomi Ultra RAW").
+     * Writes atomically via MediaStore IS_PENDING=1 -> 0 with ZERO 0 B / 691KP ghosts.
+     */
+    public static void saveRawDng(Context ctx, byte[] rawBytes, int w, int h,
+                                  int rowStride, int pixStride, boolean isUltraRaw, long ts) {
+        if (ctx == null || rawBytes == null || rawBytes.length < 100000 || w < 1000 || h < 1000) {
+            return;
+        }
+        long t0 = android.os.SystemClock.uptimeMillis();
+        Uri uri = null;
+        try {
+            android.hardware.camera2.CameraManager cm =
+                    (android.hardware.camera2.CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
+            if (cm == null) return;
+
+            Class<?> telCls = Class.forName("com.oplus.ocs.camera.common.util.DadaTelemetry");
+            Object resObj = telCls.getField("sLastTotalResult").get(null);
+            Object pidObj = telCls.getField("sActivePhysicalId").get(null);
+            if (!(resObj instanceof android.hardware.camera2.TotalCaptureResult)) {
+                Log.e(TAG, "saveRawDng: sLastTotalResult unavailable");
+                return;
+            }
+            android.hardware.camera2.TotalCaptureResult res =
+                    (android.hardware.camera2.TotalCaptureResult) resObj;
+            String camId = (w >= 8000) ? "2" : (pidObj != null && !String.valueOf(pidObj).isEmpty() ? String.valueOf(pidObj) : "0");
+            android.hardware.camera2.CameraCharacteristics chars;
+            try {
+                chars = cm.getCameraCharacteristics(camId);
+            } catch (Throwable ignored) {
+                camId = "0";
+                chars = cm.getCameraCharacteristics("0");
+            }
+
+            // Repack tight if rowStride > w*2 (DngCreator.writeByteBuffer expects packed 16-bit rows)
+            byte[] packed = rawBytes;
+            int expectRow = w * 2;
+            if (rowStride > expectRow && rawBytes.length >= rowStride * h) {
+                packed = new byte[expectRow * h];
+                for (int r = 0; r < h; r++) {
+                    System.arraycopy(rawBytes, r * rowStride, packed, r * expectRow, expectRow);
+                }
+            }
+
+            String prefix = isUltraRaw ? "IMG_URAW_" : "IMG_RAW_";
+            String fname = prefix + System.currentTimeMillis() + ".dng";
+            ContentResolver cr = ctx.getContentResolver();
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Images.Media.DISPLAY_NAME, fname);
+            cv.put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng");
+            cv.put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Camera");
+            cv.put(MediaStore.Images.Media.IS_PENDING, 1);
+            uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) {
+                Log.e(TAG, "saveRawDng: MediaStore insert failed");
+                return;
+            }
+
+            Throwable lastErr = null;
+            boolean wrote = false;
+            String[] tryIds = "0".equals(camId) ? new String[]{"0"} : new String[]{camId, "0"};
+            for (String tryId : tryIds) {
+                try {
+                    android.hardware.camera2.CameraCharacteristics tryChars = cm.getCameraCharacteristics(tryId);
+                    try (android.hardware.camera2.DngCreator creator = new android.hardware.camera2.DngCreator(tryChars, res);
+                         OutputStream os = cr.openOutputStream(uri, "wt")) {
+                        if (os == null) throw new IllegalStateException("openOutputStream returned null");
+                        creator.setOrientation(ExifInterface.ORIENTATION_ROTATE_90);
+                        if (isUltraRaw) {
+                            creator.setDescription("Xiaomi Ultra RAW");
+                        }
+                        creator.writeInputStream(os, new Size(w, h), new java.io.ByteArrayInputStream(packed), 0L);
+                        os.flush();
+                    }
+                    camId = tryId;
+                    wrote = true;
+                    break;
+                } catch (Throwable t) {
+                    lastErr = t;
+                    Log.w(TAG, "saveRawDng attempt camId=" + tryId + " err: " + t.getMessage());
+                }
+            }
+            if (!wrote) {
+                throw (lastErr != null) ? lastErr : new IllegalStateException("DngCreator write failed");
+            }
+
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Images.Media.IS_PENDING, 0);
+            cr.update(uri, done, null, null);
+            sLastSavedUri = uri;
+            sLastSavedMime = "image/x-adobe-dng";
+            long dt = android.os.SystemClock.uptimeMillis() - t0;
+            Log.i(TAG, "saveRawDng: committed " + fname + " " + w + "x" + h
+                    + " camId=" + camId + " ultraRaw=" + isUltraRaw
+                    + " rawBytes=" + packed.length + "B uri=" + uri + " dt=" + dt + "ms");
+            purgeAppPendingRowsAsync(ctx, "raw_dng_commit");
+        } catch (Throwable t) {
+            Log.e(TAG, "saveRawDng failed for " + w + "x" + h, t);
+            if (uri != null) {
+                try { ctx.getContentResolver().delete(uri, null, null); } catch (Throwable ignored) {}
+            }
+        }
     }
 }
