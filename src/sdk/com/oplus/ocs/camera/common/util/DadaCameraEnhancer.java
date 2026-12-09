@@ -515,6 +515,8 @@ public final class DadaCameraEnhancer {
             new CaptureRequest.Key<Integer>("org.codeaurora.qcamera3.sessionParameters.EnableAutoHDR", Integer.class);
     private static final CaptureRequest.Key<Integer> KEY_ENABLE_MFNR =
             new CaptureRequest.Key<Integer>("org.codeaurora.qcamera3.sessionParameters.enableMFNR", Integer.class);
+    private static final CaptureRequest.Key<Integer> KEY_ENABLE_ISZ =
+            new CaptureRequest.Key<Integer>("org.codeaurora.qcamera3.sessionParameters.EnableInsensorZoom", Integer.class);
 
     private static void safeSetFloat(CaptureRequest.Builder b, CaptureRequest.Key<Float> k, float v) {
         try { b.set(k, Float.valueOf(v)); } catch (Throwable ignored) {}
@@ -1175,6 +1177,9 @@ public final class DadaCameraEnhancer {
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
                 builder.set(CaptureRequest.TONEMAP_CURVE, null);
                 safeSetInt(builder, KEY_ENABLE_MFNR, sActiveRawMode > 0 ? 0 : 1);
+                if (!sActive50MP && !DadaTelemetry.sIsFrontActive && sActiveRawMode == 0) {
+                    safeSetInt(builder, KEY_ENABLE_ISZ, 1);
+                }
                 safeSetFloat(builder, KEY_LTM_CONTRAST, 20.0f);
                 safeSetFloat(builder, KEY_LTM_DARK_BOOST, 35.0f);
                 safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 25.0f);
@@ -1309,6 +1314,12 @@ public final class DadaCameraEnhancer {
                         builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                                 Integer.valueOf(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON));
                     } catch (Throwable ignored) {}
+                }
+
+                if (!DadaTelemetry.sIsFrontActive && !sActive50MP) {
+                    // Unlock Xiaomi 15 CamX native 50MP Hardware In-Sensor Zoom (supportISZFor3rd=TRUE, role=0x02 OVX9000)
+                    // on 2x zoom: true 1:1 4096x3072 sensor readout instead of 2048x1536 digital upscale!
+                    safeSetInt(builder, KEY_ENABLE_ISZ, 1);
                 }
 
                 if (!isTeleStill) {

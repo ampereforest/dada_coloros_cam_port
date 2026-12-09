@@ -367,6 +367,39 @@ static inline float sampleBilinearU8(const uint8_t* img, int w, int h, float fx,
     return a + (b - a) * ty;
 }
 
+// Bounds-safe 4x4 Catmull-Rom bicubic sample for 2x / 2.6x multi-frame sub-pixel super-resolution
+static inline float cubicHermite(float p0, float p1, float p2, float p3, float t) {
+    float a = -0.5f * p0 + 1.5f * p1 - 1.5f * p2 + 0.5f * p3;
+    float b = p0 - 2.5f * p1 + 2.0f * p2 - 0.5f * p3;
+    float c = -0.5f * p0 + 0.5f * p2;
+    return ((a * t + b) * t + c) * t + p1;
+}
+
+static inline float sampleBicubicU8(const uint8_t* img, int w, int h, float fx, float fy) {
+    if (std::isnan(fx)) fx = 0.0f;
+    if (std::isnan(fy)) fy = 0.0f;
+    fx = clampf(fx, 0.0f, static_cast<float>(w - 1));
+    fy = clampf(fy, 0.0f, static_cast<float>(h - 1));
+    int x1 = clampi(static_cast<int>(fx), 0, w - 1);
+    int y1 = clampi(static_cast<int>(fy), 0, h - 1);
+    float tx = clampf(fx - static_cast<float>(x1), 0.0f, 1.0f);
+    float ty = clampf(fy - static_cast<float>(y1), 0.0f, 1.0f);
+    int x0 = clampi(x1 - 1, 0, w - 1);
+    int x2 = clampi(x1 + 1, 0, w - 1);
+    int x3 = clampi(x1 + 2, 0, w - 1);
+    int ys[4] = {
+        clampi(y1 - 1, 0, h - 1), y1,
+        clampi(y1 + 1, 0, h - 1), clampi(y1 + 2, 0, h - 1)
+    };
+    float rows[4];
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t* r = img + static_cast<size_t>(ys[i]) * w;
+        rows[i] = cubicHermite(static_cast<float>(r[x0]), static_cast<float>(r[x1]),
+                               static_cast<float>(r[x2]), static_cast<float>(r[x3]), tx);
+    }
+    return clampf(cubicHermite(rows[0], rows[1], rows[2], rows[3], ty), 0.0f, 255.0f);
+}
+
 // Precomputed 8x8 orthonormal DCT-II matrix + exact partition-of-unity 2D Hanning window (stride 4)
 struct DctTables {
     float C[8][8];
@@ -723,7 +756,8 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeAbortBurst(JNIEnv*, jclass, jlong
 JNIEXPORT jboolean JNICALL
 Java_com_oplus_camera_util_DadaIspEngine_nativeMergeToBitmap(
         JNIEnv* env, jclass, jlong handle, jobject outBitmap,
-        jboolean isMacro, jboolean isNatural, jintArray outStatsArr) {
+        jboolean isMacro, jboolean isNatural, jfloat zoomRatio, jintArray outStatsArr) {
+    const bool isTeleOr2x = (zoomRatio >= 1.80f);
     std::unique_ptr<BurstCtx> ctx(reinterpret_cast<BurstCtx*>(handle));
     if (!ctx || ctx->frames.empty() || !outBitmap) {
         LOGE("nativeMergeToBitmap: invalid ctx/frames/bitmap");
@@ -818,7 +852,8 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeMergeToBitmap(
     const float wienerBase = 12.0f * noiseSigma * noiseSigma;
     // Gentle HDR+ Section 5 HF-only Spatial Wiener variance (leaves low/mid f<=2 wood grain 100% untouched!):
     // Post-8-frame fine residual noise variance is ~(rawFine^2 / N); gentle Wiener shrinks flat HF grain cleanly.
-    const float spNoiseBase = clampf((rawSigma * rawSigma / static_cast<float>(std::max(1, nFrames))) * 2.15f, 1.5f, 13.0f);
+    const float spNoiseBaseRaw = clampf((rawSigma * rawSigma / static_cast<float>(std::max(1, nFrames))) * 2.15f, 1.5f, 13.0f);
+    const float spNoiseBase = isTeleOr2x ? (spNoiseBaseRaw * 0.72f) : spNoiseBaseRaw;
 
     if (nFrames == 1) {
         yMerged = refFloat;
@@ -860,7 +895,10 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeMergeToBitmap(
                                 float sy = static_cast<float>(py0 + r) + mv.dy;
                                 float* dst = patchK + r * 8;
                                 for (int c = 0; c < 8; ++c) {
-                                    dst[c] = sampleBilinearU8(altY, w, h, static_cast<float>(px0 + c) + mv.dx, sy);
+                                    float sx = static_cast<float>(px0 + c) + mv.dx;
+                                    dst[c] = isTeleOr2x
+                                            ? sampleBicubicU8(altY, w, h, sx, sy)
+                                            : sampleBilinearU8(altY, w, h, sx, sy);
                                 }
                             }
                             dct8x8Forward(patchK, dctK);
@@ -1436,6 +1474,203 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeApplyTeleWb(
          usedHwCcm ? 1 : 0, rGain, gGain, bGain, c[0][0], c[0][1], c[0][2],
          meanR, meanG, meanB, pr / cnt, pg / cnt, pb / cnt, dtMs);
     return JNI_TRUE;
+}
+
+// Post-Vulkan Optical PSF Deconvolution + AMD FidelityFX CAS Contrast-Adaptive Sharpening
+// Runs strictly for 2x & 2.6x (zoomRatio >= 1.80f) on the already-denoised post-Vulkan bitmap:
+//   - 0% change on 1x & 0.6x (immediate no-op)
+//   - 0% change on flat walls (Sobel noise-floor gate preserves silky-clean flatSig)
+//   - Inverts 2x crop / 2.6x JN5 optical PSF blur + boosts soft micro-edges via CAS without haloing
+JNIEXPORT jboolean JNICALL
+Java_com_oplus_camera_util_DadaIspEngine_nativeRestoreTeleClarity(
+        JNIEnv* env, jclass, jobject bitmap, jint iso, jfloat zoomRatio,
+        jboolean isMacro, jboolean isIszActive) {
+    if (!bitmap || zoomRatio < 1.80f) return JNI_FALSE;
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS
+            || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888
+            || info.width < 128 || info.height < 128) {
+        return JNI_FALSE;
+    }
+    try {
+    using Clock = std::chrono::steady_clock;
+    auto t0 = Clock::now();
+    const int w = static_cast<int>(info.width);
+    const int h = static_cast<int>(info.height);
+    const int stride = static_cast<int>(info.stride);
+    const size_t nPix = static_cast<size_t>(w) * h;
+
+    void* pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) {
+        return JNI_FALSE;
+    }
+    auto* base = static_cast<uint8_t*>(pixels);
+
+    // 1. Extract BT.601 luminance plane from clean post-Vulkan RGBA_8888 bitmap
+    std::vector<float> yOrig(nPix);
+    parallelFor(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const uint8_t* row = base + static_cast<size_t>(y) * stride;
+            float* dst = yOrig.data() + static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                dst[x] = 0.299f * row[x * 4 + 0] + 0.587f * row[x * 4 + 1] + 0.114f * row[x * 4 + 2];
+            }
+        }
+    });
+
+    // 2. Empirical residual flat-wall noise floor + Sobel structure mask (flat walls stay 100% untouched!)
+    const bool isTele = (zoomRatio >= 2.45f);
+    const bool is2xNonIsz = (!isTele && !isIszActive);
+    NoiseEst ne = estimateFlatNoise(yOrig, w, h);
+    float flatSig = std::max(ne.fineSig, ne.patchSig * 0.45f);
+    const float deadLo = is2xNonIsz
+            ? clampf(flatSig * 1.65f, 2.05f, 4.8f)
+            : clampf(flatSig * 1.55f, 1.80f, 4.8f);
+    const float deadHi = deadLo * 2.45f;
+
+    std::vector<float> edgeMask(nPix, 0.0f);
+    parallelFor(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const float* rU = yOrig.data() + static_cast<size_t>(std::max(0, y - 1)) * w;
+            const float* rM = yOrig.data() + static_cast<size_t>(y) * w;
+            const float* rD = yOrig.data() + static_cast<size_t>(std::min(h - 1, y + 1)) * w;
+            float* out = edgeMask.data() + static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                int xl = std::max(0, x - 1), xr = std::min(w - 1, x + 1);
+                float gx = (rU[xr] + 2.0f * rM[xr] + rD[xr]) - (rU[xl] + 2.0f * rM[xl] + rD[xl]);
+                float gy = (rD[xl] + 2.0f * rD[x] + rD[xr]) - (rU[xl] + 2.0f * rU[x] + rU[xr]);
+                float gMag = 0.25f * std::sqrt(gx * gx + gy * gy);
+                float tone = smoothstep(8.0f, 24.0f, rM[x]) * (1.0f - smoothstep(232.0f, 252.0f, rM[x]));
+                out[x] = smoothstep(deadLo, deadHi, gMag) * tone;
+            }
+        }
+    });
+
+    // 3. Stage A: Edge-Regularized Landweber Optical PSF Deconvolution (organic 5-tap, ZERO checkerboard/worms!)
+    //    ISZ-active 2x: gentle 1-iter 5-tap refinement;
+    //    Non-ISZ 2x & 2.6x JN5 tele: 2-iter 5-tap optical PSF inversion (crisp wood/text/edges, silky walls!)
+    const int nIters = (isIszActive && !isTele) ? 1 : 2;
+    const float rlAlpha = (isIszActive && !isTele) ? 0.42f : (is2xNonIsz ? 0.68f : 0.76f);
+    const float maxOver = (isIszActive && !isTele) ? 7.5f : (is2xNonIsz ? 10.5f : 13.0f);
+    static const float kPsfTele[5] = {0.06136f, 0.24477f, 0.38774f, 0.24477f, 0.06136f}; // sigma~0.92
+    static const float kPsf2x[5]   = {0.08800f, 0.23600f, 0.35200f, 0.23600f, 0.08800f}; // sigma~1.08
+    const float* kPsf = is2xNonIsz ? kPsf2x : kPsfTele;
+
+    std::vector<float> yCur = yOrig;
+    std::vector<float> tmpH(nPix);
+    std::vector<float> blur(nPix);
+
+    for (int it = 0; it < nIters; ++it) {
+        // Horizontal 5-tap PSF pass
+        parallelFor(h, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                const float* src = yCur.data() + static_cast<size_t>(y) * w;
+                float* dst = tmpH.data() + static_cast<size_t>(y) * w;
+                for (int x = 0; x < w; ++x) {
+                    int x0 = std::max(0, x - 2), x1 = std::max(0, x - 1);
+                    int x3 = std::min(w - 1, x + 1), x4 = std::min(w - 1, x + 2);
+                    dst[x] = kPsf[0]*src[x0] + kPsf[1]*src[x1] + kPsf[2]*src[x] + kPsf[3]*src[x3] + kPsf[4]*src[x4];
+                }
+            }
+        });
+        // Vertical 5-tap PSF pass + edge-gated regularized update with 3x3 anti-halo clamp
+        parallelFor(h, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                const float* r0 = tmpH.data() + static_cast<size_t>(std::max(0, y - 2)) * w;
+                const float* r1 = tmpH.data() + static_cast<size_t>(std::max(0, y - 1)) * w;
+                const float* r2 = tmpH.data() + static_cast<size_t>(y) * w;
+                const float* r3 = tmpH.data() + static_cast<size_t>(std::min(h - 1, y + 1)) * w;
+                const float* r4 = tmpH.data() + static_cast<size_t>(std::min(h - 1, y + 2)) * w;
+                const float* oU = yOrig.data() + static_cast<size_t>(std::max(0, y - 1)) * w;
+                const float* oM = yOrig.data() + static_cast<size_t>(y) * w;
+                const float* oD = yOrig.data() + static_cast<size_t>(std::min(h - 1, y + 1)) * w;
+                const float* em = edgeMask.data() + static_cast<size_t>(y) * w;
+                float* dst = blur.data() + static_cast<size_t>(y) * w;
+                const float* cur = yCur.data() + static_cast<size_t>(y) * w;
+
+                for (int x = 0; x < w; ++x) {
+                    float b = kPsf[0]*r0[x] + kPsf[1]*r1[x] + kPsf[2]*r2[x] + kPsf[3]*r3[x] + kPsf[4]*r4[x];
+                    float res = oM[x] - b;
+                    float upd = cur[x] + rlAlpha * em[x] * res;
+                    int xl = std::max(0, x - 1), xr = std::min(w - 1, x + 1);
+                    float lo = std::min({oU[xl], oU[x], oU[xr], oM[xl], oM[x], oM[xr], oD[xl], oD[x], oD[xr]});
+                    float hi = std::max({oU[xl], oU[x], oU[xr], oM[xl], oM[x], oM[xr], oD[xl], oD[x], oD[xr]});
+                    if (upd > hi) {
+                        upd = hi + maxOver * std::tanh((upd - hi) / maxOver);
+                    } else if (upd < lo) {
+                        upd = lo - maxOver * std::tanh((lo - upd) / maxOver);
+                    }
+                    dst[x] = clampf(upd, 0.0f, 255.0f);
+                }
+            }
+        });
+        yCur.swap(blur);
+    }
+    std::vector<float>().swap(tmpH);
+    std::vector<float>().swap(blur);
+
+    // 4. Stage B: Single-Pass AMD FidelityFX CAS (Contrast-Adaptive Sharpening) + Color-Locked RGB Reconstruction
+    const float casSharp = (isIszActive && !isTele) ? 0.56f : (isTele ? (isMacro ? 0.92f : 0.89f) : 0.86f);
+    const float casPeak = -1.0f / (8.0f - 3.0f * casSharp);
+
+    parallelFor(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const float* cU = yCur.data() + static_cast<size_t>(std::max(0, y - 1)) * w;
+            const float* cM = yCur.data() + static_cast<size_t>(y) * w;
+            const float* cD = yCur.data() + static_cast<size_t>(std::min(h - 1, y + 1)) * w;
+            const float* oM = yOrig.data() + static_cast<size_t>(y) * w;
+            const float* em = edgeMask.data() + static_cast<size_t>(y) * w;
+            uint8_t* row = base + static_cast<size_t>(y) * stride;
+
+            for (int x = 0; x < w; ++x) {
+                float mask = em[x];
+                if (mask <= 1e-4f) continue;
+
+                int xl = std::max(0, x - 1), xr = std::min(w - 1, x + 1);
+                float c = cM[x];
+                float n = cU[x], s = cD[x], wP = cM[xl], eP = cM[xr];
+                float nw = cU[xl], neP = cU[xr], sw = cD[xl], se = cD[xr];
+
+                float mn = std::min({c, n, s, wP, eP});
+                float mx = std::max({c, n, s, wP, eP});
+                float mn2 = std::min({mn, nw, neP, sw, se});
+                float mx2 = std::max({mx, nw, neP, sw, se});
+                float minSoft = 0.5f * (mn + mn2);
+                float maxSoft = 0.5f * (mx + mx2);
+                float amp = clampf(std::min(minSoft, 255.0f - maxSoft) / std::max(maxSoft, 1.0f), 0.0f, 1.0f);
+                amp = std::sqrt(amp);
+
+                float wgt = amp * casPeak * mask;
+                float denom = std::max(0.20f, 1.0f + 4.0f * wgt);
+                float yCas = (c + wgt * (n + s + wP + eP)) / denom;
+
+                if (yCas > mx2) {
+                    yCas = mx2 + maxOver * std::tanh((yCas - mx2) / maxOver);
+                } else if (yCas < mn2) {
+                    yCas = mn2 - maxOver * std::tanh((mn2 - yCas) / maxOver);
+                }
+                yCas = clampf(yCas, 0.0f, 255.0f);
+
+                float dy = yCas - oM[x];
+                row[x * 4 + 0] = clamp_u8(static_cast<float>(row[x * 4 + 0]) + dy);
+                row[x * 4 + 1] = clamp_u8(static_cast<float>(row[x * 4 + 1]) + dy);
+                row[x * 4 + 2] = clamp_u8(static_cast<float>(row[x * 4 + 2]) + dy);
+            }
+        }
+    });
+
+    AndroidBitmap_unlockPixels(env, bitmap);
+    int dtMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
+    LOGI("TeleClarity[PSF+CAS]: zoom=%.2fx iso=%d isz=%d iters=%d cas=%.2f flatSig=%.2f dead=[%.2f..%.2f] dt=%dms",
+         zoomRatio, iso, isIszActive ? 1 : 0, nIters, casSharp, flatSig, deadLo, deadHi, dtMs);
+    return JNI_TRUE;
+    } catch (const std::bad_alloc&) {
+        LOGE("nativeRestoreTeleClarity: OOM");
+        return JNI_FALSE;
+    } catch (...) {
+        LOGE("nativeRestoreTeleClarity: unexpected exception");
+        return JNI_FALSE;
+    }
 }
 
 } // extern "C"

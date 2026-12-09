@@ -231,6 +231,7 @@ public final class DadaCameraConfig {
         //     Master Effect tone sliders [Contrast/Warmth/Cyan-Magenta/Vignette], and JPG/JPG MAX/RAW/RAW MAX [URAW])
         W_OVERRIDES.put("com.oplus.feature.master.mode.version", "2.1");
         W_OVERRIDES.put("com.oplus.camera.master.captureparam.version", "2");
+        W_OVERRIDES.put("com.oplus.feature.effect.style.support", "true");
         W_OVERRIDES.put("com.oplus.feature.master.mode.sat.support", "true");
         W_OVERRIDES.put("com.oplus.feature.master.mode.guide", "false");
         W_OVERRIDES.put("com.oplus.feature.master.film.filter.label.enable", "true");

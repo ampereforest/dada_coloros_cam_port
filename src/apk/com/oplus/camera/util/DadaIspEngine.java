@@ -73,10 +73,12 @@ public final class DadaIspEngine {
     private static native void nativeAbortBurst(long handle);
     private static native boolean nativeMergeToBitmap(long handle, Bitmap outBitmap,
                                                       boolean isMacro, boolean isNatural,
-                                                      int[] outStatsArr);
+                                                      float zoomRatio, int[] outStatsArr);
     private static native boolean nativeApplyTeleWb(Bitmap bitmap,
                                                     float rGain, float gGain, float bGain,
                                                     float[] ccm9);
+    private static native boolean nativeRestoreTeleClarity(Bitmap bitmap, int iso, float zoomRatio,
+                                                           boolean isMacro, boolean isIszActive);
     private static native boolean nativeEnhanceBitmapVulkan(AssetManager assetMgr, Bitmap bitmap,
                                                             int iso, float zoomRatio, boolean isMacro,
                                                             int[] outStatsArr);
@@ -479,9 +481,15 @@ public final class DadaIspEngine {
                         outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
                     }
                     boolean isNatural = DadaJpegSaver.isNaturalStyleActive(ctx);
+                    float zoomRatio = DadaJpegSaver.readLastZoomRatio();
+                    boolean isIszActive = false;
+                    try {
+                        Class<?> telCls = Class.forName("com.oplus.ocs.camera.common.util.DadaTelemetry");
+                        isIszActive = (telCls.getField("sLastInSensorZoomState").getInt(null) > 0);
+                    } catch (Throwable ignored) {}
                     int[] stats = new int[6];
                     handleConsumed = true;
-                    boolean ok = nativeMergeToBitmap(handle, outBmp, macroFlag, isNatural, stats);
+                    boolean ok = nativeMergeToBitmap(handle, outBmp, macroFlag, isNatural, zoomRatio, stats);
                     long dtNeon = SystemClock.uptimeMillis() - t0;
                     if (!ok) {
                         Log.e(TAG, "MergeFailed[sid=" + sid + "]: frames=" + count + " dt=" + dtNeon + "ms");
@@ -490,7 +498,6 @@ public final class DadaIspEngine {
                         DadaJpegSaver.purgeAppPendingRowsAsync(ctx, "merge_fail");
                         return;
                     }
-                    float zoomRatio = DadaJpegSaver.readLastZoomRatio();
                     if (false && zoomRatio >= 2.45f) {
                         try {
                             Class<?> telCls = Class.forName("com.oplus.ocs.camera.common.util.DadaTelemetry");
@@ -535,6 +542,13 @@ public final class DadaIspEngine {
                             ncnnMs = ncnnStats[3];
                         } catch (Throwable nt) {
                             Log.w(TAG, "VulkanAI[sid=" + sid + "] err — keeping NEON output", nt);
+                        }
+                    }
+                    if (zoomRatio >= 1.80f) {
+                        try {
+                            nativeRestoreTeleClarity(outBmp, isoVal, zoomRatio, macroFlag, isIszActive);
+                        } catch (Throwable ct) {
+                            Log.w(TAG, "TeleClarity[sid=" + sid + "] err", ct);
                         }
                     }
                     long dt = SystemClock.uptimeMillis() - t0;

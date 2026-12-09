@@ -31,13 +31,16 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
@@ -735,9 +738,12 @@ public final class DadaPreviewStyle {
                 + "        c = clamp(mix(vec3(luma), c, mix(0.90, 0.82, smoothstep(0.35, 0.85, sat))) * vec3(1.024, 1.002, 0.960), 0.0, 1.0);\n"
                 + "    }\n"
                 + "    vec3 graded = dadaApplyFilterThumb(c);\n"
-                + "    vec2 q = abs(vUv - vec2(0.5)) - vec2(0.5 - 0.16);\n"
-                + "    float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.16;\n"
-                + "    float aa = 1.0 - smoothstep(-0.018, 0.018, dist);\n"
+                + "    // v9.7 Sprint 3 Section 7: inset 0.035 (~6px on 174px rect) + 0.195 corner radius so swatch sits pixel-perfectly inside OPPO's 4px orange ring\n"
+                + "    float halfExt = 0.465;\n"
+                + "    float rad = 0.195;\n"
+                + "    vec2 q = abs(vUv - vec2(0.5)) - vec2(halfExt - rad);\n"
+                + "    float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;\n"
+                + "    float aa = 1.0 - smoothstep(-0.012, 0.012, dist);\n"
                 + "    gl_FragColor = vec4(graded * aa, aa);\n"
                 + "}\n";
     }
@@ -1781,6 +1787,97 @@ public final class DadaPreviewStyle {
     // Row 2: Settings     | Viewfinder FPS (30fps / 60fps — UI stays 120 Hz!)
     private static final String TAG_VF_FPS_TILE = "dada_viewfinder_fps_tile";
     private static final String TAG_DADA_TILE_PREFIX = "dada_drawer_tile_";
+    private static final String TAG_DRAWER_SCROLL = "dada_drawer_scroll_v97";
+    private static volatile Drawable.ConstantState sNativeOffBgState = null;
+
+    private static Drawable buildStockDrawerCircleBg(Context ctx, float density, boolean active) {
+        if (active) {
+            // 1:1 with stock OPPO Face Metering ON circle: full warm luminous orange gradient fill
+            GradientDrawable bg = new GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[] { 0xFFFFA33F, 0xFFF18229, 0xFFE66A17 });
+            bg.setShape(GradientDrawable.OVAL);
+            bg.setStroke(Math.max(1, Math.round(0.6f * density)), 0x38FFD9A8);
+            return bg;
+        }
+        // 1:1 with stock OPPO OFF frosted translucent glass circle (Interval shooting / Focus / Histogram)
+        Drawable.ConstantState cs = sNativeOffBgState;
+        if (cs != null && ctx != null) {
+            try {
+                Drawable cloned = cs.newDrawable(ctx.getResources());
+                if (cloned != null) return cloned.mutate();
+            } catch (Throwable ignored) {}
+        }
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[] { 0x2AFFFFFF, 0x1AFFFFFF });
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setStroke(Math.max(1, Math.round(0.65f * density)), 0x26FFFFFF);
+        return bg;
+    }
+
+    private static final class DadaDrawerScrollView extends ScrollView {
+        private int mMaxHeightPx = 0;
+        private float mDownY = 0f;
+        private final int mTouchSlop;
+
+        DadaDrawerScrollView(Context ctx) {
+            super(ctx);
+            mTouchSlop = ViewConfiguration.get(ctx).getScaledTouchSlop();
+            setTag(TAG_DRAWER_SCROLL);
+            setFillViewport(false);
+            setClipToPadding(false);
+            setVerticalScrollBarEnabled(true);
+            setScrollbarFadingEnabled(true);
+            setVerticalFadingEdgeEnabled(true);
+            setFadingEdgeLength(Math.round(14f * ctx.getResources().getDisplayMetrics().density));
+            setOverScrollMode(View.OVER_SCROLL_ALWAYS);
+        }
+
+        void setMaxHeightPx(int maxH) {
+            if (mMaxHeightPx != maxH) {
+                mMaxHeightPx = maxH;
+                requestLayout();
+            }
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            if (mMaxHeightPx > 0) {
+                int hMode = MeasureSpec.getMode(heightMeasureSpec);
+                int hSize = MeasureSpec.getSize(heightMeasureSpec);
+                int cap = (hMode == MeasureSpec.UNSPECIFIED) ? mMaxHeightPx : Math.min(hSize, mMaxHeightPx);
+                heightMeasureSpec = MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST);
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent ev) {
+            if (ev != null) {
+                int act = ev.getActionMasked();
+                boolean canScroll = canScrollVertically(1) || canScrollVertically(-1);
+                ViewParent p = getParent();
+                if (act == MotionEvent.ACTION_DOWN) {
+                    mDownY = ev.getY();
+                    if (p != null && canScroll) {
+                        p.requestDisallowInterceptTouchEvent(true);
+                    }
+                } else if (act == MotionEvent.ACTION_MOVE && p != null && canScroll) {
+                    float dy = ev.getY() - mDownY;
+                    if (dy > mTouchSlop && !canScrollVertically(-1)) {
+                        // At top edge & swiping down: allow native drawer swipe-down dismiss
+                        p.requestDisallowInterceptTouchEvent(false);
+                    } else {
+                        p.requestDisallowInterceptTouchEvent(true);
+                    }
+                } else if ((act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) && p != null) {
+                    p.requestDisallowInterceptTouchEvent(false);
+                }
+            }
+            return super.dispatchTouchEvent(ev);
+        }
+    }
     private static final String PREF_FILE = "dada_cam_prefs";
     private static final String PREF_VF_FPS = "viewfinder_fps";
     private static final int ID_MENU_ITEM_ICON = 0x7f0900ea;
@@ -1899,19 +1996,8 @@ public final class DadaPreviewStyle {
                                            View tileRoot, Context ctx, float density,
                                            String label, int arrayId, int fallbackId,
                                            String fallbackGlyph, boolean active) {
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        int fgColor;
-        if (active) {
-            bg.setColor(0x45FF9E2C);
-            bg.setStroke(Math.max(2, Math.round(1.4f * density)), 0xDDFFB85C);
-            fgColor = 0xFFFFD8A3;
-        } else {
-            bg.setColor(0x28FFFFFF);
-            bg.setStroke(Math.max(1, Math.round(1.0f * density)), 0x5EFFFFFF);
-            fgColor = Color.WHITE;
-        }
-        circle.setBackground(bg);
+        circle.setBackground(buildStockDrawerCircleBg(ctx, density, active));
+        int fgColor = active ? 0xFF14110E : 0xF2FFFFFF;
 
         Drawable dr = loadNativeDrawerIcon(ctx, arrayId, fallbackId, active);
         if (dr != null) {
@@ -2120,28 +2206,22 @@ public final class DadaPreviewStyle {
     }
 
     private static void styleFpsCircle(FrameLayout circle, TextView numTv, TextView unitTv,
-                                       View tileRoot, float density, int fps) {
+                                       View tileRoot, Context ctx, float density, int fps) {
         boolean hi = (fps >= 60);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
+        circle.setBackground(buildStockDrawerCircleBg(ctx, density, hi));
         if (hi) {
-            // Active 60fps: warm luminous Hasselblad/COUI Liquid Glass ring
-            bg.setColor(0x45FF9E2C);
-            bg.setStroke(Math.max(2, Math.round(1.4f * density)), 0xDDFFB85C);
+            // Active 60fps: full stock orange gradient fill with dark crisp typography matching Face Metering ON
             numTv.setText("60");
-            numTv.setTextColor(0xFFFFD8A3);
+            numTv.setTextColor(0xFF14110E);
             unitTv.setText("FPS");
-            unitTv.setTextColor(0xE6FFD8A3);
+            unitTv.setTextColor(0xDD14110E);
         } else {
-            // Balanced 30fps: native neutral frosted COUI Liquid Glass circle matching sibling tiles
-            bg.setColor(0x28FFFFFF);
-            bg.setStroke(Math.max(1, Math.round(1.0f * density)), 0x5EFFFFFF);
+            // Balanced 30fps: native frosted translucent glass circle matching Interval shooting / Focus / Histogram OFF
             numTv.setText("30");
-            numTv.setTextColor(Color.WHITE);
+            numTv.setTextColor(0xF2FFFFFF);
             unitTv.setText("FPS");
             unitTv.setTextColor(0xCCFFFFFF);
         }
-        circle.setBackground(bg);
         String desc = "Viewfinder FPS " + (hi ? "60fps" : "30fps");
         tileRoot.setContentDescription(desc);
         circle.setContentDescription(desc);
@@ -2296,6 +2376,22 @@ public final class DadaPreviewStyle {
 
             TextView sampleTv = (sample != null) ? findFirstTextView(sample) : null;
             final Context appCtx = ctx.getApplicationContext();
+
+            // Capture native OPPO frosted glass OFF circle background from a stock OFF sibling tile (Settings/Timer/Interval)
+            if (sNativeOffBgState == null) {
+                for (View nv : nativeViews) {
+                    TextView tv = findFirstTextView(nv);
+                    String lt = (tv != null && tv.getText() != null) ? tv.getText().toString().toLowerCase(Locale.US) : "";
+                    if (lt.contains("setting") || lt.contains("timer") || lt.contains("interval") || lt.contains("histogram")) {
+                        View iv = nv.findViewById(ID_MENU_ITEM_ICON);
+                        if (iv != null && iv.getBackground() != null && iv.getBackground().getConstantState() != null) {
+                            sNativeOffBgState = iv.getBackground().getConstantState();
+                            Log.i(TAG, "ensureViewfinderFpsTile: cloned native OFF glass bg from '" + lt + "' (" + iv.getBackground().getClass().getSimpleName() + ")");
+                            break;
+                        }
+                    }
+                }
+            }
 
             // Build the 5 missing Find X9/X10 Photo swipe-up drawer tiles using OplusCamera's own icons
             View softLightTile = null, actionTile = null, macroTile = null, autoHdrTile = null, watermarkTile = null;
@@ -2555,7 +2651,7 @@ public final class DadaPreviewStyle {
             tile.addView(labelTv, lLp);
 
             int curFps = readViewfinderFps(ctx);
-            styleFpsCircle(circle, numTv, unitTv, tile, d, curFps);
+            styleFpsCircle(circle, numTv, unitTv, tile, ctx, d, curFps);
 
             final long[] lastTapMs = new long[] { 0L };
             toggleRef[0] = new Runnable() {
@@ -2567,7 +2663,7 @@ public final class DadaPreviewStyle {
                     int nowFps = readViewfinderFps(appCtx);
                     int nextFps = (nowFps >= 60) ? 30 : 60;
                     writeViewfinderFps(appCtx, nextFps);
-                    styleFpsCircle(circle, numTv, unitTv, tile, d, nextFps);
+                    styleFpsCircle(circle, numTv, unitTv, tile, ctx, d, nextFps);
                     labelTv.setSelected(true);
                     tile.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                     apply120HzWindow(grid);
@@ -2628,9 +2724,40 @@ public final class DadaPreviewStyle {
                 v.setAlpha(1.0f);
                 grid.addView(v, gLp);
             }
+
+            // v9.7 Sprint 3 Section 3: Wrap GridLayout inside vertical DadaDrawerScrollView so 4+ rows (Master mode)
+            // scroll smoothly with zero top clipping while preserving 100% native drawer width & Liquid Glass frame.
+            int rowStride = tileH + mT + mB;
+            int maxScrollH = (totalRows > 3 && rowStride > 0) ? Math.round(3.20f * rowStride) : 0;
+            ViewParent vp = grid.getParent();
+            DadaDrawerScrollView sv = null;
+            if (vp instanceof DadaDrawerScrollView) {
+                sv = (DadaDrawerScrollView) vp;
+            } else if (vp instanceof ViewGroup) {
+                ViewGroup parent = (ViewGroup) vp;
+                int gIdx = parent.indexOfChild(grid);
+                ViewGroup.LayoutParams origLp = grid.getLayoutParams();
+                parent.removeViewAt(gIdx);
+                sv = new DadaDrawerScrollView(ctx);
+                FrameLayout.LayoutParams innerLp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                sv.addView(grid, innerLp);
+                if (origLp != null) {
+                    parent.addView(sv, gIdx, origLp);
+                } else {
+                    parent.addView(sv, gIdx, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                }
+            }
+            if (sv != null) {
+                sv.setMaxHeightPx(maxScrollH);
+                sv.scrollTo(0, 0);
+            }
             Log.i(TAG, "ensureViewfinderFpsTile: populated " + ordered.size() + " drawer tiles ("
                     + totalRows + " rows x " + cols + " cols, photoSuite=" + hasAspectRatio
-                    + ", fps=" + curFps + "fps)");
+                    + ", maxScrollH=" + maxScrollH + ", fps=" + curFps + "fps)");
         } catch (Throwable t) {
             Log.w(TAG, "ensureViewfinderFpsTile err: " + t);
         }

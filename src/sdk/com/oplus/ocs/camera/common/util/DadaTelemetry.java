@@ -29,7 +29,10 @@ public final class DadaTelemetry {
     public static volatile boolean sIsFrontActive = false;
     public static volatile boolean sHasLiveResult = false;
     public static volatile int sLastPostRawBoost = 100;
+    public static volatile int sLastInSensorZoomState = 0;
     public static volatile long sLastSensorTimestampNs = 0L;
+    private static final CaptureResult.Key<Integer> KEY_ISZ_STATE =
+            new CaptureResult.Key<Integer>("org.quic.camera.inSensorZoom.InSensorZoomState", Integer.class);
     // Live preview-calibrated hardware AWB gains & 3x3 CCM (replayed on 2.6x Tele still captures
     // where s5kjn5_tele3x_i lacks awbSnapshotWbgainV1 in opMode=0 default scenario!)
     public static volatile RggbChannelVector sLastPreviewWbGains = null;
@@ -172,6 +175,16 @@ public final class DadaTelemetry {
             }
             sIsTeleActive = isTele;
             sIsFrontActive = isFront;
+
+            try {
+                Integer isz = result.get(KEY_ISZ_STATE);
+                int iszVal = (isz != null) ? isz.intValue() : 0;
+                if (iszVal != sLastInSensorZoomState) {
+                    Log.i(TAG, "ISZ state change: " + sLastInSensorZoomState + " -> " + iszVal
+                            + " pid=" + pid + " zoom=" + curZoom + " iso=" + sLastIso);
+                    sLastInSensorZoomState = iszVal;
+                }
+            } catch (Throwable ignored) {}
 
             // Record calibrated preview AWB gains & CCM (strictly from PREVIEW frames so snapshot never poisons them!)
             try {

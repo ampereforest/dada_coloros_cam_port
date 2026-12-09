@@ -1468,6 +1468,226 @@ def patch_opluscamera_apk():
     bgv.write_text(bgvtxt.replace(old_bgv, new_bgv, 1), encoding="utf-8")
     print("  [OK] Hooked DadaPreviewStyle.setActiveFilter into classes4/bg/v.smali updateFilterParam()")
 
+    # 4f2. v9.7 Sprint 3: Fix smali 3.0.x invoke-custom outsSize=0 VerifyError in Java record FilterMaskView$b$a (y0$b$a)
+    y0ba = apk_dir / "classes4/com/oplus/camera/feature/filter/view/y0$b$a.smali"
+    y0batxt = y0ba.read_text(encoding="utf-8")
+    idx_eq = y0batxt.index(".method public final equals(Ljava/lang/Object;)Z")
+    y0ba_fixed = y0batxt[:idx_eq] + """.method public final equals(Ljava/lang/Object;)Z
+    .registers 6
+
+    const/4 v0, 0x1
+
+    if-ne p0, p1, :cond_4
+
+    return v0
+
+    :cond_4
+    instance-of v1, p1, Lcom/oplus/camera/feature/filter/view/y0$b$a;
+
+    const/4 v2, 0x0
+
+    if-nez v1, :cond_a
+
+    return v2
+
+    :cond_a
+    check-cast p1, Lcom/oplus/camera/feature/filter/view/y0$b$a;
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->a:F
+
+    iget v3, p1, Lcom/oplus/camera/feature/filter/view/y0$b$a;->a:F
+
+    invoke-static {v1, v3}, Ljava/lang/Float;->compare(FF)I
+
+    move-result v1
+
+    if-nez v1, :cond_49
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->b:F
+
+    iget v3, p1, Lcom/oplus/camera/feature/filter/view/y0$b$a;->b:F
+
+    invoke-static {v1, v3}, Ljava/lang/Float;->compare(FF)I
+
+    move-result v1
+
+    if-nez v1, :cond_49
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->c:F
+
+    iget v3, p1, Lcom/oplus/camera/feature/filter/view/y0$b$a;->c:F
+
+    invoke-static {v1, v3}, Ljava/lang/Float;->compare(FF)I
+
+    move-result v1
+
+    if-nez v1, :cond_49
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->d:F
+
+    iget v3, p1, Lcom/oplus/camera/feature/filter/view/y0$b$a;->d:F
+
+    invoke-static {v1, v3}, Ljava/lang/Float;->compare(FF)I
+
+    move-result v1
+
+    if-nez v1, :cond_49
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->e:F
+
+    iget v3, p1, Lcom/oplus/camera/feature/filter/view/y0$b$a;->e:F
+
+    invoke-static {v1, v3}, Ljava/lang/Float;->compare(FF)I
+
+    move-result v1
+
+    if-nez v1, :cond_49
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->f:F
+
+    iget v3, p1, Lcom/oplus/camera/feature/filter/view/y0$b$a;->f:F
+
+    invoke-static {v1, v3}, Ljava/lang/Float;->compare(FF)I
+
+    move-result v1
+
+    if-nez v1, :cond_49
+
+    return v0
+
+    :cond_49
+    return v2
+.end method
+
+.method public final hashCode()I
+    .registers 3
+
+    iget v0, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->a:F
+
+    invoke-static {v0}, Ljava/lang/Float;->floatToIntBits(F)I
+
+    move-result v0
+
+    mul-int/lit8 v0, v0, 0x1f
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->b:F
+
+    invoke-static {v1}, Ljava/lang/Float;->floatToIntBits(F)I
+
+    move-result v1
+
+    add-int/2addr v0, v1
+
+    mul-int/lit8 v0, v0, 0x1f
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->c:F
+
+    invoke-static {v1}, Ljava/lang/Float;->floatToIntBits(F)I
+
+    move-result v1
+
+    add-int/2addr v0, v1
+
+    mul-int/lit8 v0, v0, 0x1f
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->d:F
+
+    invoke-static {v1}, Ljava/lang/Float;->floatToIntBits(F)I
+
+    move-result v1
+
+    add-int/2addr v0, v1
+
+    mul-int/lit8 v0, v0, 0x1f
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->e:F
+
+    invoke-static {v1}, Ljava/lang/Float;->floatToIntBits(F)I
+
+    move-result v1
+
+    add-int/2addr v0, v1
+
+    mul-int/lit8 v0, v0, 0x1f
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->f:F
+
+    invoke-static {v1}, Ljava/lang/Float;->floatToIntBits(F)I
+
+    move-result v1
+
+    add-int/2addr v0, v1
+
+    return v0
+.end method
+
+.method public final toString()Ljava/lang/String;
+    .registers 3
+
+    new-instance v0, Ljava/lang/StringBuilder;
+
+    const-string v1, "a["
+
+    invoke-direct {v0, v1}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->a:F
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
+
+    const-string v1, ","
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->b:F
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
+
+    const-string v1, ","
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->c:F
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
+
+    const-string v1, ","
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->d:F
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
+
+    const-string v1, ","
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->e:F
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
+
+    const-string v1, ","
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    iget v1, p0, Lcom/oplus/camera/feature/filter/view/y0$b$a;->f:F
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
+
+    const-string v1, "]"
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object v0
+
+    return-object v0
+.end method
+"""
+    y0ba.write_text(y0ba_fixed, encoding="utf-8")
+    print("  [OK] Replaced invoke-custom record methods in classes4/y0$b$a.smali (fixes EffectStyleManager VerifyError)")
+
     # 4g. v9.6 Sprint 3: Silence per-frame OplusCaptureResult==null warning spam for com.oplus.preview.skip.draw.frame (60fps CPU savings)
     omle = apk_dir / "classes7/om/l$e.smali"
     omletxt = omle.read_text(encoding="utf-8")
