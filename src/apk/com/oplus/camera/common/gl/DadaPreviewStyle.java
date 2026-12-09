@@ -138,6 +138,143 @@ public final class DadaPreviewStyle {
     private static volatile boolean sSoftLightPrefLoaded = false;
     private static final String PREF_SOFT_LIGHT = "dada_soft_light";
 
+    // v9.7 Sprint 4 Section 5A: ALL 8 Master Effect fine-tuning parameters (synced live from Lff/p$b;->a)
+    // Ranges verified from bytecode: intensity 0..100, softLight 0..3, contrast/sat/cw/cm -100..+100,
+    // sharpness -100..+100 (default 0), vignette 0=OFF / >0 (101)=ON.
+    private static volatile int sMasterIntensity = 100;
+    private static volatile int sMasterSoftLight = 0;
+    private static volatile int sMasterContrast = 0;
+    private static volatile int sMasterSaturation = 0;
+    private static volatile int sMasterColdWarm = 0;
+    private static volatile int sMasterCyanMagenta = 0;
+    private static volatile int sMasterSharpness = 0;
+    private static volatile int sMasterVignette = 0;
+    private static volatile boolean sMasterModeFieldInit = false;
+    private static Field sMasterModeField = null;
+    private static volatile boolean sDataKeyNameFieldInit = false;
+    private static Field sDataKeyNameField = null;
+
+    public static boolean isMasterModeActive() {
+        if (!sMasterModeFieldInit) {
+            sMasterModeFieldInit = true;
+            try {
+                Class<?> cls = Class.forName("com.oplus.camera.configure.DadaCameraConfig");
+                Field f = cls.getField("sIsMasterModeActive");
+                f.setAccessible(true);
+                sMasterModeField = f;
+            } catch (Throwable ignored) {}
+        }
+        if (sMasterModeField != null) {
+            try {
+                return sMasterModeField.getBoolean(null);
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private static int clampInt(int v, int lo, int hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    private static float mapMasterSoftLightLevel(int idx) {
+        if (idx <= 0) return 0.0f;
+        if (idx == 1) return 0.38f;
+        if (idx == 2) return 0.68f;
+        return 1.0f;
+    }
+
+    private static String extractDataKeyName(Object dataKeyObj) {
+        if (dataKeyObj == null) return null;
+        if (dataKeyObj instanceof String) return (String) dataKeyObj;
+        if (!sDataKeyNameFieldInit) {
+            sDataKeyNameFieldInit = true;
+            try {
+                Field f = dataKeyObj.getClass().getDeclaredField("f");
+                f.setAccessible(true);
+                sDataKeyNameField = f;
+            } catch (Throwable ignored) {}
+        }
+        if (sDataKeyNameField != null) {
+            try {
+                Object v = sDataKeyNameField.get(dataKeyObj);
+                if (v instanceof String) return (String) v;
+            } catch (Throwable ignored) {}
+        }
+        return String.valueOf(dataKeyObj);
+    }
+
+    /**
+     * Hooked at entry of Lff/p$b;->a(ILcom/oplus/camera/data/DataKey;)V:
+     * Wires ALL 8 Master Effect fine-tuning sliders + Vignette + Soft Light + Reset live to
+     * both the GLES viewfinder shader and DadaJpegSaver (strictly gated to MASTER mode).
+     */
+    public static void onMasterEffectParamChanged(int val, Object dataKeyObj) {
+        if (dataKeyObj == null) {
+            sMasterIntensity = 100;
+            sMasterSoftLight = 0;
+            sMasterContrast = 0;
+            sMasterSaturation = 0;
+            sMasterColdWarm = 0;
+            sMasterCyanMagenta = 0;
+            sMasterSharpness = 0;
+            sMasterVignette = 0;
+            Log.i(TAG, "onMasterEffectParamChanged: RESET all 8 params (val=" + val + ")");
+            return;
+        }
+        String k = extractDataKeyName(dataKeyObj);
+        if (k == null) return;
+        String kl = k.toLowerCase(Locale.US);
+        boolean hit = true;
+        if (kl.contains("filter_intensity")) {
+            sMasterIntensity = clampInt(val, 0, 100);
+        } else if (kl.contains("soft_light")) {
+            sMasterSoftLight = clampInt(val, 0, 3);
+        } else if (kl.contains("contrast")) {
+            sMasterContrast = clampInt(val, -100, 100);
+        } else if (kl.contains("saturation")) {
+            sMasterSaturation = clampInt(val, -100, 100);
+        } else if (kl.contains("cold_warm")) {
+            sMasterColdWarm = clampInt(val, -100, 100);
+        } else if (kl.contains("cyan_magenta")) {
+            sMasterCyanMagenta = clampInt(val, -100, 100);
+        } else if (kl.contains("sharpness")) {
+            sMasterSharpness = clampInt(val, -100, 100);
+        } else if (kl.contains("vignette")) {
+            sMasterVignette = (val > 0) ? val : 0;
+        } else {
+            hit = false;
+        }
+        if (hit) {
+            Log.i(TAG, "onMasterEffectParamChanged: key=" + k + " val=" + val
+                    + " -> [int=" + sMasterIntensity + " sl=" + sMasterSoftLight
+                    + " ct=" + sMasterContrast + " sat=" + sMasterSaturation
+                    + " cw=" + sMasterColdWarm + " cm=" + sMasterCyanMagenta
+                    + " sh=" + sMasterSharpness + " vig=" + sMasterVignette + "]");
+        }
+    }
+
+    /**
+     * Snapshot for DadaJpegSaver (returns null outside MASTER mode so Photo/Portrait/Night stay untouched).
+     * Order: [0]=intensity(0..100), [1]=softLight(0..3), [2]=contrast(-100..100), [3]=saturation(-100..100),
+     *        [4]=coldWarm(-100..100), [5]=cyanMagenta(-100..100), [6]=sharpness(-100..100), [7]=vignette(0/101).
+     */
+    public static int[] getMasterEffectParams() {
+        if (!isMasterModeActive()) return null;
+        return new int[] {
+                sMasterIntensity, sMasterSoftLight, sMasterContrast, sMasterSaturation,
+                sMasterColdWarm, sMasterCyanMagenta, sMasterSharpness, sMasterVignette
+        };
+    }
+
+    public static float getEffectiveSoftLightLevel() {
+        float lvl = isSoftLightEnabled() ? 1.0f : 0.0f;
+        if (isMasterModeActive()) {
+            float ml = mapMasterSoftLightLevel(sMasterSoftLight);
+            if (ml > lvl) lvl = ml;
+        }
+        return lvl;
+    }
+
     public static boolean isSoftLightEnabled() {
         if (!sSoftLightPrefLoaded) {
             Context ctx = getAppContext();
@@ -368,11 +505,18 @@ public final class DadaPreviewStyle {
         }
     }
 
-    // Live 96x96 ungraded camera snapshot shared safely across EGL contexts (active ONLY while Filter panel is open)
-    private static final int SNAP_SZ = 96;
+    // Live 128x128 ungraded camera snapshot shared safely across EGL contexts (active ONLY while Filter panel is open)
+    private static final int SNAP_SZ = 128;
     private static volatile long sLastThumbDrawMs = 0L;
     private static volatile long sLastSnapMs = 0L;
     private static volatile int sSnapGen = 0;
+    private static volatile int sSnapFpsCount = 0;
+    private static volatile long sSnapFpsWindowMs = 0L;
+    private static volatile int sThumbDrawFpsCount = 0;
+    private static volatile long sThumbDrawFpsWindowMs = 0L;
+    private static volatile int sLastLoggedOrient = -999;
+    private static java.lang.reflect.Field sFilterOrientField = null;
+    private static boolean sFilterOrientChecked = false;
     private static final Object sSnapLock = new Object();
     private static byte[] sSnapPixels = null;
     private static ByteBuffer sSnapReadBuf = null;
@@ -432,8 +576,8 @@ public final class DadaPreviewStyle {
 
     private static void maybeCaptureLiveThumbSnap(int callerProg) {
         long now = SystemClock.uptimeMillis();
-        boolean trayOpen = (now - sLastThumbDrawMs <= 650L);
-        long minInterval = trayOpen ? 100L : (sSnapGen == 0 ? 0L : 1500L);
+        boolean trayOpen = (now - sLastThumbDrawMs <= 800L);
+        long minInterval = trayOpen ? 20L : (sSnapGen == 0 ? 0L : 2000L);
         if (now - sLastSnapMs < minInterval) return;
         EGLContext curCtx = EGL14.eglGetCurrentContext();
         if (curCtx == null || curCtx.equals(EGL14.EGL_NO_CONTEXT)) return;
@@ -543,10 +687,22 @@ public final class DadaPreviewStyle {
                     GLES20.glDisable(GLES20.GL_DEPTH_TEST);
                     GLES20.glDisable(GLES20.GL_CULL_FACE);
                     if (useBlit) {
-                        // Hardware GLES3 blit of center-square live camera viewfinder from prevFbo -> sSnapFbo
+                        // Hardware GLES3 blit of center-square live camera viewfinder from prevFbo -> sSnapFbo.
+                        // On portrait full-window prevFbo (e.g. 1200x2670), the 4:3 viewfinder sits centered at ~60% height
+                        // above the bottom shutter/filter bar (GL_y ~720..2470), avoiding bottom-bar black leakage.
                         int sq = Math.min(prevVp[2], prevVp[3]);
                         int sx0 = prevVp[0] + (prevVp[2] - sq) / 2;
-                        int sy0 = prevVp[1] + (prevVp[3] - sq) / 2;
+                        int sy0;
+                        if (prevVp[3] > (prevVp[2] * 9) / 5) {
+                            int centerY = prevVp[1] + Math.round(prevVp[3] * 0.60f);
+                            sy0 = centerY - sq / 2;
+                            int minY = prevVp[1];
+                            int maxY = prevVp[1] + prevVp[3] - sq;
+                            if (sy0 < minY) sy0 = minY;
+                            if (sy0 > maxY) sy0 = maxY;
+                        } else {
+                            sy0 = prevVp[1] + (prevVp[3] - sq) / 2;
+                        }
                         GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, prevFbo[0]);
                         GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, sSnapFbo);
                         GLES30.glBlitFramebuffer(sx0, sy0, sx0 + sq, sy0 + sq,
@@ -590,8 +746,23 @@ public final class DadaPreviewStyle {
                         sSnapReadBuf.position(0);
                         sSnapReadBuf.get(sSnapPixels);
                         sSnapGen++;
+                        if (trayOpen) {
+                            if (sSnapFpsWindowMs == 0L) sSnapFpsWindowMs = now;
+                            sSnapFpsCount++;
+                            long dt = now - sSnapFpsWindowMs;
+                            if (dt >= 2000L) {
+                                Log.i(TAG, "maybeCaptureLiveThumbSnap: trayOpen snapFps="
+                                        + String.format(Locale.US, "%.1f", (sSnapFpsCount * 1000.0f) / dt)
+                                        + " (gen=" + sSnapGen + ")");
+                                sSnapFpsCount = 0;
+                                sSnapFpsWindowMs = now;
+                            }
+                        } else {
+                            sSnapFpsCount = 0;
+                            sSnapFpsWindowMs = 0L;
+                        }
                         if (sSnapGen == 1) {
-                            Log.i(TAG, "maybeCaptureLiveThumbSnap: captured first live 96x96 frame (mode="
+                            Log.i(TAG, "maybeCaptureLiveThumbSnap: captured first live " + SNAP_SZ + "x" + SNAP_SZ + " frame (mode="
                                     + (useBlit ? "BLIT" : "OES") + " oesTex=" + oesTex
                                     + " prevFbo=" + prevFbo[0] + " vp=" + prevVp[2] + "x" + prevVp[3] + ")");
                         }
@@ -663,13 +834,16 @@ public final class DadaPreviewStyle {
                 ? "#extension GL_OES_EGL_image_external : require\nprecision mediump float;\nuniform samplerExternalOES uInTex;\n"
                 : "precision mediump float;\n" + (mode == 1 ? "uniform sampler2D uInTex;\n" : "");
         String sampleExpr = (mode == 2)
-                ? "vec3(0.18 + 0.52 * (1.0 - vUv.y) + 0.10 * vUv.x, 0.16 + 0.48 * (1.0 - vUv.y) + 0.08 * vUv.x, 0.14 + 0.42 * (1.0 - vUv.y) + 0.06 * (1.0 - vUv.x))"
-                : "texture2D(uInTex, vUv).rgb";
+                ? "vec3(0.18 + 0.52 * (1.0 - sUv.y) + 0.10 * sUv.x, 0.16 + 0.48 * (1.0 - sUv.y) + 0.08 * sUv.x, 0.14 + 0.42 * (1.0 - sUv.y) + 0.06 * (1.0 - sUv.x))"
+                : "texture2D(uInTex, sUv).rgb";
         return header
                 + "uniform sampler2D uDadaFilterLut;\n"
                 + "uniform int uDadaDualStyle;\n"
                 + "uniform int uDadaLutDim;\n"
                 + "uniform int uDadaFilterFallback;\n"
+                + "uniform vec2 uHalfExt;\n"
+                + "uniform float uCornerRad;\n"
+                + "uniform int uRotMode;\n"
                 + "varying vec2 vUv;\n"
                 + "vec3 dadaApplyFilterThumb(vec3 c) {\n"
                 + "    if (uDadaLutDim > 1) {\n"
@@ -719,6 +893,19 @@ public final class DadaPreviewStyle {
                 + "    return c;\n"
                 + "}\n"
                 + "void main() {\n"
+                + "    // v9.7 Sprint 4 Section 3: Exact square aspect-fill inside OPPO's rounded orange frame + orientation-compensated UV\n"
+                + "    vec2 p = (vUv - vec2(0.5)) / max(uHalfExt, vec2(0.01));\n"
+                + "    vec2 boxUv = clamp(p * 0.5 + vec2(0.5), 0.0, 1.0);\n"
+                + "    vec2 sUv;\n"
+                + "    if (uRotMode == 1) {\n"
+                + "        // Portrait (0) & Landscape-Left (270): counter FilterMenuCanvas2D's 90-deg vertex UV transpose\n"
+                + "        sUv = vec2(boxUv.y, boxUv.x);\n"
+                + "    } else if (uRotMode == 2) {\n"
+                + "        // Landscape-Right (90): 180-deg opposite of 270\n"
+                + "        sUv = vec2(1.0 - boxUv.y, 1.0 - boxUv.x);\n"
+                + "    } else {\n"
+                + "        sUv = boxUv;\n"
+                + "    }\n"
                 + "    vec3 c = clamp(" + sampleExpr + ", 0.0, 1.0);\n"
                 + "    if (uDadaDualStyle == 1) {\n"
                 + "        vec3 sc = c * c * (3.0 - 2.0 * c);\n"
@@ -738,12 +925,9 @@ public final class DadaPreviewStyle {
                 + "        c = clamp(mix(vec3(luma), c, mix(0.90, 0.82, smoothstep(0.35, 0.85, sat))) * vec3(1.024, 1.002, 0.960), 0.0, 1.0);\n"
                 + "    }\n"
                 + "    vec3 graded = dadaApplyFilterThumb(c);\n"
-                + "    // v9.7 Sprint 3 Section 7: inset 0.035 (~6px on 174px rect) + 0.195 corner radius so swatch sits pixel-perfectly inside OPPO's 4px orange ring\n"
-                + "    float halfExt = 0.465;\n"
-                + "    float rad = 0.195;\n"
-                + "    vec2 q = abs(vUv - vec2(0.5)) - vec2(halfExt - rad);\n"
-                + "    float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;\n"
-                + "    float aa = 1.0 - smoothstep(-0.012, 0.012, dist);\n"
+                + "    vec2 q = abs(p) - vec2(1.0 - uCornerRad);\n"
+                + "    float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uCornerRad;\n"
+                + "    float aa = 1.0 - smoothstep(-0.024, 0.024, dist);\n"
                 + "    gl_FragColor = vec4(graded * aa, aa);\n"
                 + "}\n";
     }
@@ -791,7 +975,10 @@ public final class DadaPreviewStyle {
                 GLES20.glGetUniformLocation(p, "uDadaFilterLut"),
                 GLES20.glGetUniformLocation(p, "uDadaDualStyle"),
                 GLES20.glGetUniformLocation(p, "uDadaLutDim"),
-                GLES20.glGetUniformLocation(p, "uDadaFilterFallback")
+                GLES20.glGetUniformLocation(p, "uDadaFilterFallback"),
+                GLES20.glGetUniformLocation(p, "uHalfExt"),
+                GLES20.glGetUniformLocation(p, "uCornerRad"),
+                GLES20.glGetUniformLocation(p, "uRotMode")
         };
         sThumbLocMap.put(p, locs);
         return p;
@@ -849,6 +1036,24 @@ public final class DadaPreviewStyle {
         return out;
     }
 
+    private static int readFilterScreenOrientation() {
+        if (!sFilterOrientChecked) {
+            sFilterOrientChecked = true;
+            try {
+                Class<?> fu = Class.forName("com.oplus.camera.filter.FilterUtil");
+                java.lang.reflect.Field f = fu.getDeclaredField("sScreenOrientation");
+                f.setAccessible(true);
+                sFilterOrientField = f;
+            } catch (Throwable ignored) {}
+        }
+        if (sFilterOrientField != null) {
+            try {
+                return sFilterOrientField.getInt(null);
+            } catch (Throwable ignored) {}
+        }
+        return 0;
+    }
+
     /**
      * Hooked into IpuFilterSdk.drawFiltersFrameMap: renders live camera-preview (or static bitmap)
      * 3D-LUT-graded thumbnails straight into OplusCamera's filter atlas texture (outTexId) using
@@ -857,7 +1062,21 @@ public final class DadaPreviewStyle {
     public static void drawFilterMenuThumbs(Context ctx, List<?> items, int inTexId, int outTexId,
                                             int texTarget, float padding, float angle) {
         if (items == null || items.isEmpty() || outTexId <= 0) return;
-        sLastThumbDrawMs = SystemClock.uptimeMillis();
+        long nowMs = SystemClock.uptimeMillis();
+        sLastThumbDrawMs = nowMs;
+        if (sThumbDrawFpsWindowMs == 0L || nowMs - sThumbDrawFpsWindowMs > 5000L) {
+            sThumbDrawFpsWindowMs = nowMs;
+            sThumbDrawFpsCount = 0;
+        }
+        sThumbDrawFpsCount++;
+        long drawDt = nowMs - sThumbDrawFpsWindowMs;
+        if (drawDt >= 2000L) {
+            Log.i(TAG, "drawFilterMenuThumbs: drawFps="
+                    + String.format(Locale.US, "%.1f", (sThumbDrawFpsCount * 1000.0f) / drawDt)
+                    + " snapGen=" + sSnapGen);
+            sThumbDrawFpsCount = 0;
+            sThumbDrawFpsWindowMs = nowMs;
+        }
         EGLContext curCtx = EGL14.eglGetCurrentContext();
         if (curCtx == null || curCtx.equals(EGL14.EGL_NO_CONTEXT)) return;
 
@@ -994,11 +1213,14 @@ public final class DadaPreviewStyle {
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
 
             int styleMode = getActiveStyleMode();
+            int screenOrient = readFilterScreenOrientation();
             int boundProg = 0;
             int drawn = 0;
             int lutHits = 0;
+            int firstRw = 0, firstRh = 0, firstRotMode = 0;
+            float firstHx = 0.495f, firstHy = 0.495f;
             StringBuilder sigSb = null;
-            boolean wantLog = (sThumbLoggedSig == null);
+            boolean wantLog = (sThumbLoggedSig == null) || (screenOrient != sLastLoggedOrient);
             if (wantLog) sigSb = new StringBuilder();
 
             for (int i = 0; i < items.size(); i++) {
@@ -1111,6 +1333,42 @@ public final class DadaPreviewStyle {
                 if (locs[5] >= 0) GLES20.glUniform1i(locs[5], lutDim);
                 if (locs[6] >= 0) GLES20.glUniform1i(locs[6], fbId);
 
+                // Compute exact square half-extents inside rect so swatch fills 100% of OPPO's rounded orange frame
+                // with zero top/bottom gaps and zero overflow across both portrait and landscape.
+                float hx = 0.495f;
+                float hy = 0.495f;
+                if (padding > 0.005f && padding < 0.35f) {
+                    if (rw >= rh) {
+                        hx = Math.max(0.20f, (0.5f - padding) * 0.99f);
+                        hy = 0.495f;
+                    } else {
+                        hx = 0.495f;
+                        hy = Math.max(0.20f, (0.5f - padding) * 0.99f);
+                    }
+                } else if (rw > rh + 2) {
+                    hx = Math.max(0.20f, (0.5f * (float) rh / (float) rw) * 0.99f);
+                    hy = 0.495f;
+                } else if (rh > rw + 2) {
+                    hx = 0.495f;
+                    hy = Math.max(0.20f, (0.5f * (float) rw / (float) rh) * 0.99f);
+                }
+                int rotMode = 0;
+                if (bmp == null && inTexId <= 0 && snapTexReady > 0) {
+                    // sSnapTex is portrait physical prevFbo; FilterMenuCanvas2D transposes (u,v) via :array_8a.
+                    // Orient 0 (portrait) & 270 (landscape-left) -> rotMode 1 (boxUv.yx); orient 90 -> rotMode 2 (1-boxUv.yx).
+                    rotMode = (screenOrient == 90) ? 2 : 1;
+                }
+                if (locs[7] >= 0) GLES20.glUniform2f(locs[7], hx, hy);
+                if (locs[8] >= 0) GLES20.glUniform1f(locs[8], 0.38f);
+                if (locs[9] >= 0) GLES20.glUniform1i(locs[9], rotMode);
+                if (drawn == 0) {
+                    firstRw = rw;
+                    firstRh = rh;
+                    firstHx = hx;
+                    firstHy = hy;
+                    firstRotMode = rotMode;
+                }
+
                 GLES20.glViewport(rect.left, rect.top, rw, rh);
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
                 drawn++;
@@ -1127,9 +1385,13 @@ public final class DadaPreviewStyle {
             if (wantLog && drawn > 0) {
                 int glErr = GLES20.glGetError();
                 sThumbLoggedSig = sigSb.toString();
+                sLastLoggedOrient = screenOrient;
                 Log.i(TAG, "drawFilterMenuThumbs: drawn=" + drawn + "/" + items.size()
                         + " lutHits=" + lutHits + " inTex=" + inTexId + " outTex=" + outTexId
-                        + " target=0x" + Integer.toHexString(texTarget) + " glErr=" + glErr
+                        + " target=0x" + Integer.toHexString(texTarget) + " orient=" + screenOrient
+                        + " rect0=" + firstRw + "x" + firstRh + " pad=" + padding + " ang=" + angle
+                        + " halfExt=(" + String.format(Locale.US, "%.3f,%.3f", firstHx, firstHy)
+                        + ") rotMode=" + firstRotMode + " glErr=" + glErr
                         + " items=" + sThumbLoggedSig);
             }
         } catch (Throwable t) {
@@ -1346,11 +1608,23 @@ public final class DadaPreviewStyle {
             }
         } catch (Throwable ignored) {}
 
+        String sharpBody;
         String softLightBody;
         if (oesSampler != null && !uvVar.startsWith("vec2(")) {
+            sharpBody =
+                    "    if (abs(uDadaMasterB.y) > 0.005) {\n"
+                    + "        vec2 ds = vec2(0.0014, 0.0014);\n"
+                    + "        vec3 n1 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2( ds.x, 0.0), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 n2 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(-ds.x, 0.0), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 n3 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(0.0,  ds.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 n4 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(0.0, -ds.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 nAvg = 0.25 * (n1 + n2 + n3 + n4);\n"
+                    + "        float lDiff = dot(rawC - nAvg, vec3(0.2126, 0.7152, 0.0722));\n"
+                    + "        c = clamp(c + vec3(clamp(lDiff * uDadaMasterB.y * 1.65, -0.22, 0.22)), 0.0, 1.0);\n"
+                    + "    }\n";
             softLightBody =
-                    "    if (uDadaSoftLight == 1) {\n"
-                    + "        vec3 bloom = vec3(0.0);\n"
+                    "    if (uDadaMasterB.w > 0.01) {\n"
+                    + "        float sl = uDadaMasterB.w;\n"
                     + "        vec2 r1 = vec2(0.0085, 0.0085);\n"
                     + "        vec2 r2 = vec2(0.0190, 0.0190);\n"
                     + "        vec3 s1 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2( r1.x, 0.0), 0.0, 1.0)).rgb;\n"
@@ -1364,19 +1638,21 @@ public final class DadaPreviewStyle {
                     + "        vec3 ring = (s1 + s2 + s3 + s4) * 0.15 + (s5 + s6 + s7 + s8) * 0.10;\n"
                     + "        float rl = dot(ring, vec3(0.2126, 0.7152, 0.0722));\n"
                     + "        float hl = smoothstep(0.45, 0.96, rl);\n"
-                    + "        bloom = ring * hl * vec3(1.06, 1.02, 0.96);\n"
-                    + "        // Screen-blend luminous Pro-Mist halation + dreamy milky shadow veil\n"
-                    + "        vec3 veiled = c * 0.92 + vec3(0.036, 0.032, 0.030);\n"
-                    + "        c = 1.0 - (1.0 - clamp(veiled, 0.0, 1.0)) * (1.0 - clamp(bloom * 0.62, 0.0, 0.75));\n"
+                    + "        vec3 bloom = ring * hl * vec3(1.06, 1.02, 0.96);\n"
+                    + "        // Screen-blend luminous Pro-Mist halation + dreamy milky shadow veil scaled by sl\n"
+                    + "        vec3 veiled = c * (1.0 - 0.08 * sl) + vec3(0.036, 0.032, 0.030) * sl;\n"
+                    + "        c = 1.0 - (1.0 - clamp(veiled, 0.0, 1.0)) * (1.0 - clamp(bloom * (0.62 * sl), 0.0, 0.78));\n"
                     + "        c = clamp(c, 0.0, 1.0);\n"
                     + "    }\n";
         } else {
+            sharpBody = "";
             softLightBody =
-                    "    if (uDadaSoftLight == 1) {\n"
+                    "    if (uDadaMasterB.w > 0.01) {\n"
+                    + "        float sl = uDadaMasterB.w;\n"
                     + "        float y = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
                     + "        float hl = smoothstep(0.48, 0.96, y);\n"
-                    + "        vec3 veiled = c * 0.92 + vec3(0.036, 0.032, 0.030);\n"
-                    + "        vec3 glow = c * hl * vec3(0.42, 0.40, 0.36);\n"
+                    + "        vec3 veiled = c * (1.0 - 0.08 * sl) + vec3(0.036, 0.032, 0.030) * sl;\n"
+                    + "        vec3 glow = c * hl * vec3(0.42, 0.40, 0.36) * sl;\n"
                     + "        c = clamp(1.0 - (1.0 - veiled) * (1.0 - glow), 0.0, 1.0);\n"
                     + "    }\n";
         }
@@ -1386,6 +1662,8 @@ public final class DadaPreviewStyle {
                 + "uniform int uDadaLutDim;\n"
                 + "uniform int uDadaFilterFallback;\n"
                 + "uniform int uDadaSoftLight;\n"
+                + "uniform vec4 uDadaMasterA;\n" // (styleIntensity[0..1], contrast[-1..1], sat[-1..1], coldWarm[-1..1])
+                + "uniform vec4 uDadaMasterB;\n" // (cyanMagenta[-1..1], sharpness[-1..1], vignette[0..1], softLight[0..1])
                 + "uniform sampler2D uDadaFilterLut;\n"
                 + "vec3 dadaApplyFilter(vec3 c) {\n"
                 + "    c = clamp(c, 0.0, 1.0);\n"
@@ -1437,7 +1715,8 @@ public final class DadaPreviewStyle {
                 + "    return c;\n"
                 + "}\n"
                 + "vec3 dadaGradePreview(vec3 c, vec2 uv) {\n"
-                + "    c = clamp(c, 0.0, 1.0);\n"
+                + "    vec3 rawC = clamp(c, 0.0, 1.0);\n"
+                + "    c = rawC;\n"
                 + "    if (uDadaDualStyle == 1) {\n"
                 + "        // Vibrant (Find X9/X10 Hasselblad Pop): crisp S-curve punch, rich jewel-like chroma volume, fresh cool-neutral clarity, zero exposure drop\n"
                 + "        vec3 sc = c * c * (3.0 - 2.0 * c);\n"
@@ -1465,8 +1744,53 @@ public final class DadaPreviewStyle {
                 + "        float vig = 1.0 - smoothstep(0.48, 0.95, d) * 0.11;\n"
                 + "        c = clamp(s * vig, 0.0, 1.0);\n"
                 + "    }\n"
-                + "    c = dadaApplyFilter(c);\n"
+                + "    // 1. Style Intensity (uDadaMasterA.x): blends 3D LUT/filter or Dual Style smoothly 0..100%\n"
+                + "    if (uDadaLutDim > 1 || uDadaFilterFallback > 0) {\n"
+                + "        vec3 fltC = dadaApplyFilter(c);\n"
+                + "        c = mix(c, fltC, uDadaMasterA.x);\n"
+                + "    } else if (uDadaMasterA.x < 0.999) {\n"
+                + "        c = mix(rawC, c, uDadaMasterA.x);\n"
+                + "    }\n"
+                + "    // 2. Master Tonality / Contrast (uDadaMasterA.y, -1..+1)\n"
+                + "    if (abs(uDadaMasterA.y) > 0.005) {\n"
+                + "        float ct = uDadaMasterA.y;\n"
+                + "        if (ct > 0.0) {\n"
+                + "            vec3 sc = c * c * (3.0 - 2.0 * c);\n"
+                + "            c = mix(c, sc, ct * 0.65);\n"
+                + "            c = clamp((c - 0.5) * (1.0 + ct * 0.30) + 0.5, 0.0, 1.0);\n"
+                + "        } else {\n"
+                + "            c = clamp((c - 0.5) * (1.0 + ct * 0.45) + 0.5 - ct * 0.06 * (1.0 - c), 0.0, 1.0);\n"
+                + "        }\n"
+                + "    }\n"
+                + "    // 3. Master Saturation (uDadaMasterA.z, -1..+1)\n"
+                + "    if (abs(uDadaMasterA.z) > 0.005) {\n"
+                + "        float st = uDadaMasterA.z;\n"
+                + "        float y = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+                + "        float sg = (st >= 0.0) ? (1.0 + st * 0.85) : (1.0 + st * 0.96);\n"
+                + "        c = clamp(mix(vec3(y), c, sg), 0.0, 1.0);\n"
+                + "    }\n"
+                + "    // 4. Master Cold / Warm (uDadaMasterA.w, -1..+1)\n"
+                + "    if (abs(uDadaMasterA.w) > 0.005) {\n"
+                + "        float cw = uDadaMasterA.w;\n"
+                + "        c = clamp(c * vec3(1.0 + cw * 0.24, 1.0 + cw * 0.02, 1.0 - cw * 0.24), 0.0, 1.0);\n"
+                + "    }\n"
+                + "    // 5. Master Cyan / Magenta (uDadaMasterB.x, -1..+1)\n"
+                + "    if (abs(uDadaMasterB.x) > 0.005) {\n"
+                + "        float cm = uDadaMasterB.x;\n"
+                + "        vec3 tint = (cm >= 0.0) ? vec3(1.0 + cm * 0.16, 1.0 - cm * 0.18, 1.0 + cm * 0.12)\n"
+                + "                                : vec3(1.0 + cm * 0.20, 1.0 - cm * 0.14, 1.0 - cm * 0.08);\n"
+                + "        c = clamp(c * tint, 0.0, 1.0);\n"
+                + "    }\n"
+                + "    // 6. Master Sharpness (uDadaMasterB.y, -1..+1)\n"
+                + sharpBody
+                + "    // 7. Soft Light (uDadaMasterB.w, 0..1)\n"
                 + softLightBody
+                + "    // 8. Master Vignette (uDadaMasterB.z, 0..1)\n"
+                + "    if (uDadaMasterB.z > 0.01) {\n"
+                + "        float dv = length(uv - vec2(0.5));\n"
+                + "        float mvig = 1.0 - smoothstep(0.30, 0.88, dv) * 0.38 * uDadaMasterB.z;\n"
+                + "        c = clamp(c * mvig, 0.0, 1.0);\n"
+                + "    }\n"
                 + "    return c;\n"
                 + "}\n";
 
@@ -1495,7 +1819,9 @@ public final class DadaPreviewStyle {
                         GLES20.glGetUniformLocation(programId, "uDadaLutDim"),
                         GLES20.glGetUniformLocation(programId, "uDadaFilterFallback"),
                         GLES20.glGetUniformLocation(programId, "uDadaFilterLut"),
-                        GLES20.glGetUniformLocation(programId, "uDadaSoftLight")
+                        GLES20.glGetUniformLocation(programId, "uDadaSoftLight"),
+                        GLES20.glGetUniformLocation(programId, "uDadaMasterA"),
+                        GLES20.glGetUniformLocation(programId, "uDadaMasterB")
                 };
                 sUniformLocCache.put(programId, locs);
             }
@@ -1503,8 +1829,34 @@ public final class DadaPreviewStyle {
         if (locs[0] >= 0) {
             GLES20.glUniform1i(locs[0], getActiveStyleMode());
         }
+        float slLvl = getEffectiveSoftLightLevel();
         if (locs.length > 4 && locs[4] >= 0) {
-            GLES20.glUniform1i(locs[4], isSoftLightEnabled() ? 1 : 0);
+            GLES20.glUniform1i(locs[4], slLvl > 0.01f ? 1 : 0);
+        }
+        if (locs.length > 6) {
+            boolean masterOn = isMasterModeActive();
+            if (locs[5] >= 0) {
+                if (masterOn) {
+                    GLES20.glUniform4f(locs[5],
+                            sMasterIntensity / 100.0f,
+                            sMasterContrast / 100.0f,
+                            sMasterSaturation / 100.0f,
+                            sMasterColdWarm / 100.0f);
+                } else {
+                    GLES20.glUniform4f(locs[5], 1.0f, 0.0f, 0.0f, 0.0f);
+                }
+            }
+            if (locs[6] >= 0) {
+                if (masterOn) {
+                    GLES20.glUniform4f(locs[6],
+                            sMasterCyanMagenta / 100.0f,
+                            sMasterSharpness / 100.0f,
+                            sMasterVignette > 0 ? 1.0f : 0.0f,
+                            slLvl);
+                } else {
+                    GLES20.glUniform4f(locs[6], 0.0f, 0.0f, 0.0f, slLvl);
+                }
+            }
         }
         if (locs[1] < 0 && locs[2] < 0) return;
 
@@ -1753,7 +2105,13 @@ public final class DadaPreviewStyle {
         }
 
         float zoomScale = 1.0f;
-        if (gpuZoomActive && dispZoom >= 0.6f && resZoom >= 0.55f && dispZoom > resZoom * 1.002f) {
+        float uiZ = sUiZoomRatio;
+        float effSuperZ = (resZoom >= 9.5f && uiZ > 10.02f) ? uiZ : reqZoom;
+        if (effSuperZ > 10.02f && resZoom >= 9.5f) {
+            // Section 6C Super-Zoom (10.1x..30.0x): CamX hardware caps CONTROL_ZOOM_RATIO at 10.0x;
+            // apply clean centered GPU magnification matching Real-ESRGAN capture crop 1:1!
+            zoomScale = Math.min(3.0f, effSuperZ / 10.0f);
+        } else if (gpuZoomActive && dispZoom >= 0.6f && resZoom >= 0.55f && dispZoom > resZoom * 1.002f) {
             zoomScale = dispZoom / resZoom;
             if (zoomScale > 3.45f) zoomScale = 3.45f;
         }
@@ -2753,7 +3111,9 @@ public final class DadaPreviewStyle {
             }
             if (sv != null) {
                 sv.setMaxHeightPx(maxScrollH);
-                sv.scrollTo(0, 0);
+                if (maxScrollH <= 0) {
+                    sv.scrollTo(0, 0);
+                }
             }
             Log.i(TAG, "ensureViewfinderFpsTile: populated " + ordered.size() + " drawer tiles ("
                     + totalRows + " rows x " + cols + " cols, photoSuite=" + hasAspectRatio
@@ -2761,5 +3121,54 @@ public final class DadaPreviewStyle {
         } catch (Throwable t) {
             Log.w(TAG, "ensureViewfinderFpsTile err: " + t);
         }
+    }
+
+    /**
+     * Hooked into BaseBottomMenuExpanded (container/h.smali) right before setY():
+     * compensates for DadaDrawerScrollView vertical scroll offset so expanded submenus
+     * (Timer / Aspect ratio / Interval shooting) always anchor on the exact visible tile row.
+     */
+    public static int adjustExpandedMenuY(View grid, int rawY) {
+        if (grid != null) {
+            ViewParent vp = grid.getParent();
+            if (vp instanceof DadaDrawerScrollView) {
+                int sy = ((DadaDrawerScrollView) vp).getScrollY();
+                if (sy > 0) {
+                    return Math.max(0, rawY - sy);
+                }
+            }
+        }
+        return rawY;
+    }
+
+    private static volatile boolean sLoggedMaxZoom30 = false;
+    public static volatile float sUiZoomRatio = 1.0f;
+
+    /**
+     * Section 6C: Hooked into ZoomPresenter (jl/h0.smali) on every pill tap and slider drag.
+     * Feeds exact 0.6x..30.0x target zoom to adjustTextureMatrix() (120Hz WYSIWYG crop > 10x)
+     * and DadaJpegSaver.readLastZoomRatio() -> Real-ESRGAN 4x super-resolution crop!
+     */
+    public static void onUiZoomChanged(float z) {
+        if (Float.isNaN(z) || z < 0.5f) return;
+        if (z > 30.0f) z = 30.0f;
+        sUiZoomRatio = z;
+    }
+
+    /**
+     * Section 6C: Hooked into OplusCamera's central max-zoom resolver Lcb/j1;->r(Ldb/c;)F.
+     * Unlocks smooth 0.6x..30.0x zoom slider on rear Photo ("common") & Master ("professional")
+     * while leaving Front, Video, Portrait, Night, and 50MP strictly untouched.
+     */
+    public static float adjustApkMaxZoom(String modeName, float orig) {
+        if (orig >= 9.5f && orig < 30.0f
+                && ("common".equals(modeName) || "professional".equals(modeName))) {
+            if (!sLoggedMaxZoom30) {
+                sLoggedMaxZoom30 = true;
+                Log.i(TAG, "adjustApkMaxZoom[Section6C]: unlocked " + modeName + " maxZoom " + orig + " -> 30.0x");
+            }
+            return 30.0f;
+        }
+        return orig;
     }
 }

@@ -544,7 +544,7 @@ public final class DadaIspEngine {
                             Log.w(TAG, "VulkanAI[sid=" + sid + "] err — keeping NEON output", nt);
                         }
                     }
-                    if (zoomRatio >= 1.80f) {
+                    if (zoomRatio >= 1.80f || (zoomRatio >= 0.95f && isoVal >= 500)) {
                         try {
                             nativeRestoreTeleClarity(outBmp, isoVal, zoomRatio, macroFlag, isIszActive);
                         } catch (Throwable ct) {

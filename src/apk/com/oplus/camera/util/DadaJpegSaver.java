@@ -171,7 +171,7 @@ public final class DadaJpegSaver {
                 apertureF = 2.2f;
             } else if (z >= 2.55f) {
                 focalFrac = "900/100";
-                focal35 = "60";
+                focal35 = (z >= 5.0f) ? String.valueOf(Math.round(z * 23.0f)) : "60";
                 apertureF = 2.0f;
             } else {
                 focalFrac = "655/100";
@@ -186,11 +186,14 @@ public final class DadaJpegSaver {
                 apertureF = hwAp;
             }
 
-            // 2. Read active Hasselblad Dual Style, Soft Light, Macro & Native Watermark preferences
+            // 2. Read active Hasselblad Dual Style, Soft Light, Macro, Master Effect (8 params) & Native Watermark preferences
             String dualStyle = readCameraPref(context, "pref_dual_style_key", "0");
             boolean watermarkOn = isWatermarkEnabled(context);
-            boolean softLightOn = readSoftLightActive();
+            float softLightLvl = readEffectiveSoftLightLevel();
+            boolean softLightOn = (softLightLvl > 0.01f);
             boolean macroOn = readMacroModeActive();
+            int[] masterParams = readMasterEffectParams();
+            boolean hasMasterTuning = hasActiveMasterTuning(masterParams);
 
             byte[] finalBytes = jpeg;
             int finalExifOrient = toExifOrientation(orientation);
@@ -199,7 +202,7 @@ public final class DadaJpegSaver {
             String finalFilterApplied = "default";
             boolean isTeleOptical = (!front && z >= 2.50f && rawMax < 8000);
             boolean applyStyle = ("0".equals(dualStyle) || "1".equals(dualStyle) || "2".equals(dualStyle));
-            if (ownedBmp != null || applyStyle || watermarkOn || softLightOn || macroOn || isTeleOptical || front || nightMode) {
+            if (ownedBmp != null || applyStyle || watermarkOn || softLightOn || macroOn || hasMasterTuning || isTeleOptical || front || nightMode) {
                 Bitmap work = ownedBmp;
                 if (work == null) {
                     BitmapFactory.Options decOpts = new BitmapFactory.Options();
@@ -242,14 +245,22 @@ public final class DadaJpegSaver {
 
                     // In-place 64-row strip Hasselblad style (<5 MB peak extra RAM even at 50MP!)
                     // Skip legacy 3x3 unsharp when ispEnhanced=true (libdada_isp.so already ran Guided Filter clarity!)
+                    float masterIntensity01 = (masterParams != null) ? (Math.max(0, Math.min(100, masterParams[0])) / 100.0f) : 1.0f;
+                    boolean hasFilterOrLut = hasActiveFilterOrLut();
+                    float dualStyleBlend = (!hasFilterOrLut && masterParams != null) ? masterIntensity01 : 1.0f;
                     if (nightMode) {
                         applyNightEnhanceInPlace(work);
                     } else if (applyStyle) {
-                        applyHasselbladStyleInPlace(work, dualStyle, !ispEnhanced);
+                        applyHasselbladStyleInPlace(work, dualStyle, !ispEnhanced, dualStyleBlend);
                     }
 
                     // Composable 1:1 3D LUT / Film / Hasselblad / B&W Filter grading (matches DadaPreviewStyle live shader)
-                    finalFilterApplied = applyActiveFilterInPlace(work);
+                    finalFilterApplied = applyActiveFilterInPlace(work, masterIntensity01);
+
+                    // Section 5A: Master Mode fine-tuning parameters (Tonality, Saturation, Cold/Warm, Cyan/Magenta, Sharpness, Vignette)
+                    if (hasMasterTuning) {
+                        applyMasterEffectParamsInPlace(work, masterParams);
+                    }
 
                     // Macro shot micro-detail luminance sharpening (skipped when ispEnhanced=true: native ISP already applies macro clarity)
                     if (macroOn && !ispEnhanced) {
@@ -258,7 +269,7 @@ public final class DadaJpegSaver {
 
                     // OPPO Find X9/X10 Soft Light luminous Pro-Mist highlight diffusion (1:1 with live GPU shader)
                     if (softLightOn) {
-                        applySoftLightInPlace(work);
+                        applySoftLightInPlace(work, softLightLvl);
                     }
 
                     if (watermarkOn) {
@@ -355,7 +366,11 @@ public final class DadaJpegSaver {
             sLastSavedMime = "image/jpeg";
             Log.i(TAG, "save: committed " + total + "B uri=" + uri + " ispV97=" + ispEnhanced
                     + " style=" + dualStyle + " filter=" + finalFilterApplied
-                    + " softLight=" + softLightOn + " macro=" + macroOn
+                    + " softLight=" + String.format(Locale.US, "%.2f", softLightLvl) + " macro=" + macroOn
+                    + " master=" + (masterParams != null
+                            ? (masterParams[0] + "," + masterParams[1] + "," + masterParams[2] + "," + masterParams[3]
+                               + "," + masterParams[4] + "," + masterParams[5] + "," + masterParams[6] + "," + masterParams[7])
+                            : "off")
                     + " night=" + nightMode + " front=" + front + " exifOrient=" + finalExifOrient
                     + " wm=" + watermarkOn + " wmTemplate=" + wmStyleApplied
                     + " iso=" + iso + " exp=" + formatShutter(exposureNs));
@@ -386,10 +401,11 @@ public final class DadaJpegSaver {
      *  3. Rec.709 luma-preserving Hasselblad color science (Vibrant vs Natural/HNCS).
      *  4. Rolling 3-row luminance 3x3 micro-contrast clarity (crisp 50MP & 12.5MP detail, zero color halo).
      */
-    private static void applyHasselbladStyleInPlace(Bitmap bmp, String style, boolean applyBasicClarity) {
+    private static void applyHasselbladStyleInPlace(Bitmap bmp, String style, boolean applyBasicClarity, float styleBlend) {
         final int w = bmp.getWidth();
         final int h = bmp.getHeight();
         if (w <= 2 || h <= 2) return;
+        if (styleBlend <= 0.001f && !applyBasicClarity) return;
         final boolean natural = "2".equals(style) || "1".equals(style);
         final boolean isHiRes = Math.max(w, h) >= 6000;
 
@@ -522,6 +538,14 @@ public final class DadaJpegSaver {
                 int ir = nr < 0f ? 0 : (nr > 255f ? 255 : (int) (nr + 0.5f));
                 int ig = ng < 0f ? 0 : (ng > 255f ? 255 : (int) (ng + 0.5f));
                 int ib = nb < 0f ? 0 : (nb > 255f ? 255 : (int) (nb + 0.5f));
+                if (styleBlend < 0.999f) {
+                    int or0 = (c >> 16) & 0xff;
+                    int og0 = (c >> 8) & 0xff;
+                    int ob0 = c & 0xff;
+                    ir = (int) (or0 + (ir - or0) * styleBlend + 0.5f);
+                    ig = (int) (og0 + (ig - og0) * styleBlend + 0.5f);
+                    ib = (int) (ob0 + (ib - ob0) * styleBlend + 0.5f);
+                }
                 curRgb[x] = 0xff000000 | (ir << 16) | (ig << 8) | ib;
                 curLuma[x] = (byte) ((54 * ir + 183 * ig + 19 * ib) >> 8);
             }
@@ -792,13 +816,191 @@ public final class DadaJpegSaver {
         return "1/" + denom + "s";
     }
 
-    private static boolean readSoftLightActive() {
+    private static float readEffectiveSoftLightLevel() {
+        try {
+            Class<?> ps = Class.forName("com.oplus.camera.common.gl.DadaPreviewStyle");
+            Object v = ps.getMethod("getEffectiveSoftLightLevel").invoke(null);
+            if (v instanceof Float) return ((Float) v).floatValue();
+        } catch (Throwable ignored) {}
         try {
             Class<?> ps = Class.forName("com.oplus.camera.common.gl.DadaPreviewStyle");
             Object v = ps.getMethod("isSoftLightEnabled").invoke(null);
-            return (v instanceof Boolean) && ((Boolean) v).booleanValue();
+            return ((v instanceof Boolean) && ((Boolean) v).booleanValue()) ? 1.0f : 0.0f;
+        } catch (Throwable ignored) {}
+        return 0.0f;
+    }
+
+    private static int[] readMasterEffectParams() {
+        try {
+            Class<?> ps = Class.forName("com.oplus.camera.common.gl.DadaPreviewStyle");
+            Object v = ps.getMethod("getMasterEffectParams").invoke(null);
+            if (v instanceof int[] && ((int[]) v).length >= 8) {
+                return (int[]) v;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static boolean hasActiveMasterTuning(int[] p) {
+        if (p == null || p.length < 8) return false;
+        return p[2] != 0 || p[3] != 0 || p[4] != 0 || p[5] != 0 || p[6] != 0 || p[7] > 0;
+    }
+
+    private static boolean hasActiveFilterOrLut() {
+        try {
+            Class<?> ps = Class.forName("com.oplus.camera.common.gl.DadaPreviewStyle");
+            Object d = ps.getMethod("getActiveLutDim").invoke(null);
+            if (d instanceof Integer && ((Integer) d).intValue() > 1) return true;
+            Object f = ps.getMethod("getFallbackFilterId").invoke(null);
+            if (f instanceof Integer && ((Integer) f).intValue() > 0) return true;
         } catch (Throwable ignored) {}
         return false;
+    }
+
+    /**
+     * Section 5A: 1:1 CPU match for DadaPreviewStyle Master Mode fine-tuning GLES shader.
+     * Single streaming pass (<2 MB RAM) applying Tonality, Saturation, Cold/Warm, Cyan/Magenta,
+     * 5-tap Sharpness (rolling 3-row ring buffer), and optical medium-format Vignette.
+     */
+    private static void applyMasterEffectParamsInPlace(Bitmap bmp, int[] p) {
+        if (bmp == null || p == null || p.length < 8) return;
+        final int w = bmp.getWidth();
+        final int h = bmp.getHeight();
+        if (w < 8 || h < 8) return;
+
+        final float ct = Math.max(-1f, Math.min(1f, p[2] / 100.0f));
+        final float st = Math.max(-1f, Math.min(1f, p[3] / 100.0f));
+        final float cw = Math.max(-1f, Math.min(1f, p[4] / 100.0f));
+        final float cm = Math.max(-1f, Math.min(1f, p[5] / 100.0f));
+        final float sh = Math.max(-1f, Math.min(1f, p[6] / 100.0f));
+        final float vigAmt = (p[7] > 0) ? 1.0f : 0.0f;
+
+        final boolean doCt = Math.abs(ct) > 0.005f;
+        final boolean doSt = Math.abs(st) > 0.005f;
+        final boolean doCw = Math.abs(cw) > 0.005f;
+        final boolean doCm = Math.abs(cm) > 0.005f;
+        final boolean doSh = Math.abs(sh) > 0.005f;
+        final boolean doVig = vigAmt > 0.01f;
+        if (!doCt && !doSt && !doCw && !doCm && !doSh && !doVig) return;
+
+        final float sg = (st >= 0f) ? (1.0f + st * 0.85f) : (1.0f + st * 0.96f);
+        final float cwR = 1.0f + cw * 0.24f, cwG = 1.0f + cw * 0.02f, cwB = 1.0f - cw * 0.24f;
+        final float cmR = (cm >= 0f) ? (1.0f + cm * 0.16f) : (1.0f + cm * 0.20f);
+        final float cmG = (cm >= 0f) ? (1.0f - cm * 0.18f) : (1.0f - cm * 0.14f);
+        final float cmB = (cm >= 0f) ? (1.0f + cm * 0.12f) : (1.0f - cm * 0.08f);
+        final float invW = 1.0f / Math.max(1, w - 1);
+        final float invH = 1.0f / Math.max(1, h - 1);
+
+        int[] prev = doSh ? new int[w] : null;
+        int[] curr = new int[w];
+        int[] next = doSh ? new int[w] : null;
+        int[] out = new int[w];
+
+        if (doSh) {
+            bmp.getPixels(prev, 0, w, 0, 0, w, 1);
+            bmp.getPixels(curr, 0, w, 0, 0, w, 1);
+        }
+
+        for (int y = 0; y < h; y++) {
+            if (doSh) {
+                if (y + 1 < h) bmp.getPixels(next, 0, w, 0, y + 1, w, 1);
+                else System.arraycopy(curr, 0, next, 0, w);
+            } else {
+                bmp.getPixels(curr, 0, w, 0, y, w, 1);
+            }
+            float vy = (y * invH) - 0.5f;
+            float vy2 = vy * vy;
+
+            for (int x = 0; x < w; x++) {
+                int px = curr[x];
+                float r = ((px >> 16) & 0xff) * (1.0f / 255.0f);
+                float g = ((px >> 8) & 0xff) * (1.0f / 255.0f);
+                float b = (px & 0xff) * (1.0f / 255.0f);
+                float rawLuma = doSh ? (0.2126f * r + 0.7152f * g + 0.0722f * b) : 0f;
+
+                if (doCt) {
+                    if (ct > 0f) {
+                        float sr = r * r * (3f - 2f * r);
+                        float sg2 = g * g * (3f - 2f * g);
+                        float sb = b * b * (3f - 2f * b);
+                        float wCt = ct * 0.65f;
+                        r += (sr - r) * wCt;
+                        g += (sg2 - g) * wCt;
+                        b += (sb - b) * wCt;
+                        float lin = 1.0f + ct * 0.30f;
+                        r = clamp01((r - 0.5f) * lin + 0.5f);
+                        g = clamp01((g - 0.5f) * lin + 0.5f);
+                        b = clamp01((b - 0.5f) * lin + 0.5f);
+                    } else {
+                        float lin = 1.0f + ct * 0.45f;
+                        float lift = -ct * 0.06f;
+                        r = clamp01((r - 0.5f) * lin + 0.5f + lift * (1f - r));
+                        g = clamp01((g - 0.5f) * lin + 0.5f + lift * (1f - g));
+                        b = clamp01((b - 0.5f) * lin + 0.5f + lift * (1f - b));
+                    }
+                }
+                if (doSt) {
+                    float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    r = clamp01(lum + (r - lum) * sg);
+                    g = clamp01(lum + (g - lum) * sg);
+                    b = clamp01(lum + (b - lum) * sg);
+                }
+                if (doCw) {
+                    r = clamp01(r * cwR);
+                    g = clamp01(g * cwG);
+                    b = clamp01(b * cwB);
+                }
+                if (doCm) {
+                    r = clamp01(r * cmR);
+                    g = clamp01(g * cmG);
+                    b = clamp01(b * cmB);
+                }
+                if (doSh && x > 0 && x + 1 < w) {
+                    int n1 = prev[x], n2 = next[x], n3 = curr[x - 1], n4 = curr[x + 1];
+                    float l1 = (0.2126f * ((n1 >> 16) & 0xff) + 0.7152f * ((n1 >> 8) & 0xff) + 0.0722f * (n1 & 0xff)) * (1.0f / 255.0f);
+                    float l2 = (0.2126f * ((n2 >> 16) & 0xff) + 0.7152f * ((n2 >> 8) & 0xff) + 0.0722f * (n2 & 0xff)) * (1.0f / 255.0f);
+                    float l3 = (0.2126f * ((n3 >> 16) & 0xff) + 0.7152f * ((n3 >> 8) & 0xff) + 0.0722f * (n3 & 0xff)) * (1.0f / 255.0f);
+                    float l4 = (0.2126f * ((n4 >> 16) & 0xff) + 0.7152f * ((n4 >> 8) & 0xff) + 0.0722f * (n4 & 0xff)) * (1.0f / 255.0f);
+                    float diff = rawLuma - 0.25f * (l1 + l2 + l3 + l4);
+                    float delta = diff * sh * 1.65f;
+                    if (delta > 0.22f) delta = 0.22f;
+                    else if (delta < -0.22f) delta = -0.22f;
+                    r = clamp01(r + delta);
+                    g = clamp01(g + delta);
+                    b = clamp01(b + delta);
+                }
+                if (doVig) {
+                    float vx = (x * invW) - 0.5f;
+                    float dv = (float) Math.sqrt(vx * vx + vy2);
+                    if (dv > 0.30f) {
+                        float tv = (dv - 0.30f) / (0.88f - 0.30f);
+                        if (tv > 1f) tv = 1f;
+                        float mvig = 1.0f - (tv * tv * (3f - 2f * tv)) * 0.38f * vigAmt;
+                        r *= mvig;
+                        g *= mvig;
+                        b *= mvig;
+                    }
+                }
+                int ir = (int) (r * 255.0f + 0.5f);
+                int ig = (int) (g * 255.0f + 0.5f);
+                int ib = (int) (b * 255.0f + 0.5f);
+                out[x] = (px & 0xff000000) | (ir << 16) | (ig << 8) | ib;
+            }
+            bmp.setPixels(out, 0, w, 0, y, w, 1);
+            if (doSh) {
+                int[] t = prev;
+                prev = curr;
+                curr = next;
+                next = t;
+            }
+        }
+        Log.i(TAG, "applyMasterEffectParamsInPlace: ct=" + p[2] + " sat=" + p[3]
+                + " cw=" + p[4] + " cm=" + p[5] + " sh=" + p[6] + " vig=" + p[7]
+                + " on " + w + "x" + h);
+    }
+
+    private static float clamp01(float v) {
+        return v < 0f ? 0f : (v > 1f ? 1f : v);
     }
 
     private static boolean readMacroModeActive() {
@@ -814,8 +1016,9 @@ public final class DadaJpegSaver {
      * Memory-safe optical Soft Light (Pro-Mist highlight halation + dreamy luminous veil)
      * matching DadaPreviewStyle's live GPU viewfinder shader 1:1 (<1 MB extra RAM, ~60ms on 12.5MP).
      */
-    private static void applySoftLightInPlace(Bitmap bmp) {
-        if (bmp == null) return;
+    private static void applySoftLightInPlace(Bitmap bmp, float strength) {
+        if (bmp == null || strength <= 0.01f) return;
+        final float sl = Math.max(0f, Math.min(1f, strength));
         final int w = bmp.getWidth();
         final int h = bmp.getHeight();
         if (w < 64 || h < 64) return;
@@ -911,14 +1114,15 @@ public final class DadaJpegSaver {
                     float w10 = dx * (1f - dy);
                     float w01 = (1f - dx) * dy;
                     float w11 = dx * dy;
-                    float br = Math.min(0.75f, (hr[ro0 + x0] * w00 + hr[ro0 + x1] * w10 + hr[ro1 + x0] * w01 + hr[ro1 + x1] * w11) * 0.62f);
-                    float bg = Math.min(0.75f, (hg[ro0 + x0] * w00 + hg[ro0 + x1] * w10 + hg[ro1 + x0] * w01 + hg[ro1 + x1] * w11) * 0.62f);
-                    float bb = Math.min(0.75f, (hb[ro0 + x0] * w00 + hb[ro0 + x1] * w10 + hb[ro1 + x0] * w01 + hb[ro1 + x1] * w11) * 0.62f);
+                    float br = Math.min(0.78f, (hr[ro0 + x0] * w00 + hr[ro0 + x1] * w10 + hr[ro1 + x0] * w01 + hr[ro1 + x1] * w11) * (0.62f * sl));
+                    float bg = Math.min(0.78f, (hg[ro0 + x0] * w00 + hg[ro0 + x1] * w10 + hg[ro1 + x0] * w01 + hg[ro1 + x1] * w11) * (0.62f * sl));
+                    float bb = Math.min(0.78f, (hb[ro0 + x0] * w00 + hb[ro0 + x1] * w10 + hb[ro1 + x0] * w01 + hb[ro1 + x1] * w11) * (0.62f * sl));
 
                     int c = row[x];
-                    float vr = Math.min(1f, (((c >> 16) & 0xff) / 255.0f) * 0.92f + 0.036f);
-                    float vg = Math.min(1f, (((c >> 8) & 0xff) / 255.0f) * 0.92f + 0.032f);
-                    float vb = Math.min(1f, ((c & 0xff) / 255.0f) * 0.92f + 0.030f);
+                    float keep = 1.0f - 0.08f * sl;
+                    float vr = Math.min(1f, (((c >> 16) & 0xff) / 255.0f) * keep + 0.036f * sl);
+                    float vg = Math.min(1f, (((c >> 8) & 0xff) / 255.0f) * keep + 0.032f * sl);
+                    float vb = Math.min(1f, ((c & 0xff) / 255.0f) * keep + 0.030f * sl);
 
                     float or = 1f - (1f - vr) * (1f - br);
                     float og = 1f - (1f - vg) * (1f - bg);
@@ -1127,12 +1331,21 @@ public final class DadaJpegSaver {
     }
 
     static float readLastZoomRatio() {
+        float halZ = 1.0f;
         try {
             Class<?> c = Class.forName("com.oplus.ocs.camera.common.util.Util");
-            return c.getField("sDadaLastZoomRatio").getFloat(null);
-        } catch (Throwable t) {
-            return 1.0f;
+            halZ = c.getField("sDadaLastZoomRatio").getFloat(null);
+        } catch (Throwable ignored) {}
+        if (halZ >= 9.5f) {
+            try {
+                Class<?> ps = Class.forName("com.oplus.camera.common.gl.DadaPreviewStyle");
+                float uiZ = ps.getField("sUiZoomRatio").getFloat(null);
+                if (uiZ > halZ && uiZ <= 30.05f) {
+                    return uiZ;
+                }
+            } catch (Throwable ignored) {}
         }
+        return halZ;
     }
 
     private static int readTelemetryInt(String field, int def) {
@@ -1303,8 +1516,10 @@ public final class DadaJpegSaver {
      * In-place single-row-buffer trilinear 3D LUT (32^3 or 16^3 RGBA) + analytic fallback filter pass.
      * Matches DadaPreviewStyle GPU viewfinder shader 1:1 and composes cleanly on top of Natural / Vibrant.
      */
-    private static String applyActiveFilterInPlace(Bitmap bmp) {
+    private static String applyActiveFilterInPlace(Bitmap bmp, float intensity01) {
         if (bmp == null) return "default";
+        final float blend = Math.max(0f, Math.min(1f, intensity01));
+        if (blend <= 0.001f) return "default(int0)";
         String name = "default";
         byte[] lut = null;
         int dim = 0;
@@ -1354,6 +1569,14 @@ public final class DadaJpegSaver {
                     float or = trilerp(lut, i000, i100, i010, i110, i001, i101, i011, i111, 0, dr, dg, db);
                     float og = trilerp(lut, i000, i100, i010, i110, i001, i101, i011, i111, 1, dr, dg, db);
                     float ob = trilerp(lut, i000, i100, i010, i110, i001, i101, i011, i111, 2, dr, dg, db);
+                    if (blend < 0.999f) {
+                        int sr0 = (px >> 16) & 0xff;
+                        int sg0 = (px >> 8) & 0xff;
+                        int sb0 = px & 0xff;
+                        or = sr0 + (or - sr0) * blend;
+                        og = sg0 + (og - sg0) * blend;
+                        ob = sb0 + (ob - sb0) * blend;
+                    }
                     int ir = Math.max(0, Math.min(255, (int) (or + 0.5f)));
                     int ig = Math.max(0, Math.min(255, (int) (og + 0.5f)));
                     int ib = Math.max(0, Math.min(255, (int) (ob + 0.5f)));
@@ -1405,6 +1628,11 @@ public final class DadaJpegSaver {
                     or = (lum + (r - lum) * 0.72f) * 1.16f + 0.04f * (1.0f - lum);
                     og = (lum + (g - lum) * 0.72f) * 1.01f + 0.09f * (1.0f - lum);
                     ob = (lum + (b - lum) * 0.72f) * 0.74f + 0.12f * (1.0f - lum);
+                }
+                if (blend < 0.999f) {
+                    or = r + (or - r) * blend;
+                    og = g + (og - g) * blend;
+                    ob = b + (ob - b) * blend;
                 }
                 int ir = Math.max(0, Math.min(255, (int) (or * 255.0f + 0.5f)));
                 int ig = Math.max(0, Math.min(255, (int) (og * 255.0f + 0.5f)));

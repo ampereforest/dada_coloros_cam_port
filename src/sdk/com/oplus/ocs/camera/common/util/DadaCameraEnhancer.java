@@ -170,15 +170,41 @@ public final class DadaCameraEnhancer {
         return false;
     }
 
+    private static volatile boolean sLoggedPreviewEis = false;
+
+    /**
+     * Section 6C: Unlock 30.0x photo/master zoom on Xiaomi 15 rear SAT/main/wide while keeping
+     * Front (1.0x), Portrait (2.6x), Night, 50MP, and Video (10.0x) strictly untouched.
+     */
+    public static float adjustMaxZoomValue(String cameraType, float orig) {
+        if (cameraType == null || sIsVideoMode || sIsNightMode || sActive50MP) return orig;
+        if (cameraType.contains("front") || cameraType.contains("portrait")) return orig;
+        if (orig >= 9.5f && orig < 30.0f) {
+            return 30.0f;
+        }
+        return orig;
+    }
+
+    /**
+     * Section 6C: Clamp hardware CaptureRequest.CONTROL_ZOOM_RATIO to Xiaomi 15 Camera 0's
+     * native [0.6, 10.0] HAL limit while Util.sDadaLastZoomRatio carries the true 0.6..30.0x target.
+     */
+    public static float clampHalZoomRatio(float z) {
+        if (z < 0.6f) return 0.6f;
+        if (z > 10.0f) return 10.0f;
+        return z;
+    }
+
     public static boolean isMultiFrameBurstCandidate() {
-        return !sActive50MP && !sIsNightMode && !sIsVideoMode && !sIsProMode
+        boolean isMasterRaw = (sIsProMode || readIsMasterModeActive()) && sActiveRawMode > 0;
+        return !sActive50MP && !sIsNightMode && !sIsVideoMode && !isMasterRaw
                 && !sActionModeEnabled && !DadaTelemetry.sIsFrontActive;
     }
 
     /**
      * Hooked into Camera2Impl.takePicture() right before captureBurst() / mPictureRequests assignment.
-     * Expands single-frame rear 12MP Photo STILL_CAPTURE into a 4-frame (daylight) or 6-frame (indoor/dim)
-     * aligned YUV_420_888 burst for libdada_isp.so HDR+ DCT Wiener temporal merge + Guided Clarity.
+     * Expands single-frame rear 12MP Photo/Master-JPG STILL_CAPTURE into a 4-frame (daylight) or 8-frame (indoor/dim)
+     * aligned YUV_420_888 burst for libdada_isp.so HDR+ DCT Wiener temporal merge + Guided Clarity + AI restoration.
      */
     public static List<CaptureRequest> expandBurstRequests(List<CaptureRequest> orig, Object requestTag) {
         if (orig == null || orig.size() != 1 || !isMultiFrameBurstCandidate()) {
@@ -190,6 +216,16 @@ public final class DadaCameraEnhancer {
             Integer intent = req.get(CaptureRequest.CONTROL_CAPTURE_INTENT);
             if (intent == null || intent.intValue() != CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE) {
                 return orig;
+            }
+            // Keep single-frame on Master manual long exposures (> 1/10s) so tripod shots don't multiply shutter time x8
+            if (sIsProMode || readIsMasterModeActive()) {
+                Integer aeMode = req.get(CaptureRequest.CONTROL_AE_MODE);
+                Long manExp = req.get(CaptureRequest.SENSOR_EXPOSURE_TIME);
+                if (aeMode != null && aeMode.intValue() == CaptureRequest.CONTROL_AE_MODE_OFF
+                        && manExp != null && manExp.longValue() > 100_000_000L) {
+                    Log.i(TAG, "expandBurstRequests[V97-ISP]: Master manual long shutter (" + (manExp / 1_000_000L) + "ms) -> single-frame");
+                    return orig;
+                }
             }
             Context ctx = getAppContext();
             if (ctx == null) return orig;
@@ -1173,16 +1209,57 @@ public final class DadaCameraEnhancer {
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
                 builder.set(CaptureRequest.TONEMAP_CURVE, getCrispCurve());
             } else if (sIsProMode) {
-                // PRO/Master mode: enable native HQ tonemap + clean hardware LTM without touching user's manual exposure
-                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
-                builder.set(CaptureRequest.TONEMAP_CURVE, null);
-                safeSetInt(builder, KEY_ENABLE_MFNR, sActiveRawMode > 0 ? 0 : 1);
-                if (!sActive50MP && !DadaTelemetry.sIsFrontActive && sActiveRawMode == 0) {
-                    safeSetInt(builder, KEY_ENABLE_ISZ, 1);
+                // PRO/Master mode: keep RAW/RAW+ pure; enable full multi-frame + AI ISP cleanly on MASTER JPG (12.5MP)
+                float curZoom = DadaTelemetry.sResultZoomRatio;
+                boolean isTeleStill = (isStill && !DadaTelemetry.sIsFrontActive && !sActive50MP
+                        && sActiveRawMode == 0 && (DadaTelemetry.sIsTeleActive || curZoom >= 2.50f));
+                if (!isTeleStill) {
+                    builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+                    builder.set(CaptureRequest.TONEMAP_CURVE, null);
+                    safeSetInt(builder, KEY_ENABLE_MFNR, sActiveRawMode > 0 ? 0 : 1);
+                    if (!sActive50MP && !DadaTelemetry.sIsFrontActive && sActiveRawMode == 0) {
+                        safeSetInt(builder, KEY_ENABLE_ISZ, 1);
+                    }
+                    safeSetFloat(builder, KEY_LTM_CONTRAST, 20.0f);
+                    safeSetFloat(builder, KEY_LTM_DARK_BOOST, 35.0f);
+                    safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 25.0f);
                 }
-                safeSetFloat(builder, KEY_LTM_CONTRAST, 20.0f);
-                safeSetFloat(builder, KEY_LTM_DARK_BOOST, 35.0f);
-                safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 25.0f);
+                if (!DadaTelemetry.sIsFrontActive && !sActive50MP && !isStill) {
+                    try {
+                        float reqZoomPro = curZoom;
+                        try {
+                            Class<?> uCls = Class.forName("com.oplus.ocs.camera.common.util.Util");
+                            float uz = uCls.getField("sDadaLastZoomRatio").getFloat(null);
+                            if (uz > reqZoomPro) reqZoomPro = uz;
+                        } catch (Throwable ignored) {}
+                        boolean wantPreviewEis = (reqZoomPro >= 2.50f);
+                        builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                                Integer.valueOf(wantPreviewEis
+                                        ? CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                                        : CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF));
+                        builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                                Integer.valueOf(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON));
+                    } catch (Throwable ignored) {}
+                }
+                if (isStill && sActiveRawMode == 0 && !sActive50MP) {
+                    if (!isTeleStill) {
+                        builder.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY);
+                    }
+                    if (isTeleStill) {
+                        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
+                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL);
+                        Log.i(TAG, "onBuildRequest[Master-TeleClean]: stock tonemap/shading/hdr/mfnr + EDGE_OFF/NR_MIN zoom=" + curZoom);
+                    } else if (isMultiFrameBurstCandidate() && !isIspEngineBusy()) {
+                        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
+                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL);
+                    } else {
+                        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
+                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+                    }
+                    builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                            CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY);
+                    builder.set(CaptureRequest.JPEG_QUALITY, Byte.valueOf((byte) 97));
+                }
             } else {
                 // Unified Photo / Portrait / Hi-Res Hardware ISP Engine (Preview + Still 1:1):
                 // Native Spectra ADRC/LTM/GTM + AutoHDR + MFNR + scene-EV100-adaptive hardware AE + additive user EV slider
@@ -1269,10 +1346,11 @@ public final class DadaCameraEnhancer {
                         && (DadaTelemetry.sIsTeleActive || curZoom >= 2.50f);
                 if (!DadaTelemetry.sIsFrontActive && curZoom >= 1.85f && curZoom < 2.50f && !use60Preview) {
                     baseAe = Math.min(9, baseAe + 4);
-                } else if (isTeleStill && !use60Preview) {
+                } else if (isTeleStill && curZoom < 5.0f && !use60Preview) {
                     // 2.6x Tele (TeleClean stock tonemap/HDR): +2 AE lift matches MiuiCamera luma (~102) with pure hardware color!
                     baseAe = Math.min(7, baseAe + 2);
                 }
+                // 5x..30x High-Zoom Tele keeps neutral baseAe (+0 delta -> balanced Y~105 matching MiuiCamera)
 
                 int userEv = resolveUserEvSteps(builder);
                 int finalAe = Math.max(-24, Math.min(24, baseAe + userEv));
@@ -1309,10 +1387,25 @@ public final class DadaCameraEnhancer {
                 // Always enforce Hardware OIS on ALL rear Photo captures (steadies multi-frame burst & Macro/Action; zero EIS crop)
                 if (!DadaTelemetry.sIsFrontActive) {
                     try {
+                        // Section 6A: OIS + Preview EIS adaptation on Xiaomi 15 (availableVideoStabilizationModes=[0,1,2], EISOISMode=2)
+                        // Enable PREVIEW_STABILIZATION (2) + LENS_OIS_ON (1) on telephoto preview (zoom >= 2.50x) for steady 2.6x..30x framing!
+                        float reqZoomNow = Math.max(curZoom, 1.0f);
+                        try {
+                            Class<?> uCls = Class.forName("com.oplus.ocs.camera.common.util.Util");
+                            float uz = uCls.getField("sDadaLastZoomRatio").getFloat(null);
+                            if (uz > reqZoomNow) reqZoomNow = uz;
+                        } catch (Throwable ignored) {}
+                        boolean wantPreviewEis = (!isStill && !sActive50MP && reqZoomNow >= 2.50f);
                         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                                Integer.valueOf(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF));
+                                Integer.valueOf(wantPreviewEis
+                                        ? CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                                        : CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF));
                         builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                                 Integer.valueOf(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON));
+                        if (wantPreviewEis && !sLoggedPreviewEis) {
+                            sLoggedPreviewEis = true;
+                            Log.i(TAG, "onBuildRequest[OIS+PreviewEIS]: enabled PREVIEW_STABILIZATION(2) + LENS_OIS_ON(1) at zoom=" + reqZoomNow);
+                        }
                     } catch (Throwable ignored) {}
                 }
 

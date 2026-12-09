@@ -116,7 +116,7 @@ public final class DadaZoomAnimator {
         }
 
         float cur = sCurrentRatio;
-        if (cur < 0.6f || cur > 10.0f) {
+        if (cur < 0.6f || cur > 30.0f) {
             cur = 1.0f;
         }
         float diff = Math.abs(target - cur);
@@ -259,7 +259,7 @@ public final class DadaZoomAnimator {
 
     private static float clampZoom(float v) {
         if (v < 0.6f) return 0.6f;
-        if (v > 10.0f) return 10.0f;
+        if (v > 30.0f) return 30.0f;
         return v;
     }
 

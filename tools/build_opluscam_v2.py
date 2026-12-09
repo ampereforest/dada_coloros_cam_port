@@ -1286,6 +1286,71 @@ def patch_opluscamera_apk():
 
     # 4c. Slow Motion 6-mode unlock (720p/1080p/4K @ 120fps/240fps) + real 4x/8x PTS stretch
     # (a) Bypass protobuf conflict table for pref_slow_video_size_key <-> pref_slow_video_rear_fps_v2_key in classes2/hb/j.smali
+    # First hook Section 6C: Unlock 30.0x zoom slider in OplusCamera APK central max-zoom resolver classes2/cb/j1.smali:r(Ldb/c;)F
+    cbj1 = apk_dir / "classes2/cb/j1.smali"
+    cbj1_txt = cbj1.read_text(encoding="utf-8")
+    if "DadaPreviewStyle;->adjustApkMaxZoom" not in cbj1_txt:
+        old_j1r = ".method public final r(Ldb/c;)F\n    .registers 10\n"
+        new_j1r = """.method public final r(Ldb/c;)F
+    .registers 4
+
+    invoke-direct {p0, p1}, Lcb/j1;->r_orig(Ldb/c;)F
+
+    move-result v0
+
+    if-eqz p1, :cond_dada_mz
+
+    invoke-virtual {p1}, Ldb/c;->b()Ljava/lang/String;
+
+    move-result-object v1
+
+    invoke-static {v1, v0}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->adjustApkMaxZoom(Ljava/lang/String;F)F
+
+    move-result v0
+
+    :cond_dada_mz
+    return v0
+.end method
+
+.method private final r_orig(Ldb/c;)F
+    .registers 10
+"""
+        assert cbj1_txt.count(old_j1r) == 1, f"cb/j1.r(Ldb/c;)F anchor count={cbj1_txt.count(old_j1r)}"
+        cbj1_txt = cbj1_txt.replace(old_j1r, new_j1r, 1)
+        cbj1.write_text(cbj1_txt, encoding="utf-8")
+        print("  [OK] Hooked classes2/cb/j1.r(Ldb/c;)F -> 30.0x zoom unlock on Photo & Master modes (Section 6C)")
+
+    # Also hook ZoomPresenter (classes7/jl/h0.smali) to report live 0.6x..30.0x UI zoom to DadaPreviewStyle.onUiZoomChanged(F)
+    jlh0 = apk_dir / "classes7/jl/h0.smali"
+    jlh0_txt = jlh0.read_text(encoding="utf-8")
+    if "DadaPreviewStyle;->onUiZoomChanged" not in jlh0_txt:
+        old_zp = """    const-string v2, "CameraTest change zoom: "
+
+    .line 14
+    .line 15
+    invoke-direct {v0, v2}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+
+    .line 16
+    .line 17
+    .line 18
+    invoke-virtual {v0, p2}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;"""
+        new_zp = """    invoke-static {p2}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onUiZoomChanged(F)V
+
+    const-string v2, "CameraTest change zoom: "
+
+    .line 14
+    .line 15
+    invoke-direct {v0, v2}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+
+    .line 16
+    .line 17
+    .line 18
+    invoke-virtual {v0, p2}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;"""
+        assert jlh0_txt.count(old_zp) == 1, f"jl/h0 CameraTest change zoom anchor count={jlh0_txt.count(old_zp)}"
+        jlh0_txt = jlh0_txt.replace(old_zp, new_zp, 1)
+        jlh0.write_text(jlh0_txt, encoding="utf-8")
+        print("  [OK] Hooked classes7/jl/h0.smali -> DadaPreviewStyle.onUiZoomChanged(F) for 10.1x..30.0x WYSIWYG + SR")
+
     hbj = apk_dir / "classes2/hb/j.smali"
     hbjtxt = hbj.read_text(encoding="utf-8")
     old_hbj = ".method public final c(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z\n    .registers 7\n"
@@ -1467,6 +1532,47 @@ def patch_opluscamera_apk():
     assert old_bgv in bgvtxt, "classes4/bg/v.smali updateFilterParam :cond_94 anchor not found!"
     bgv.write_text(bgvtxt.replace(old_bgv, new_bgv, 1), encoding="utf-8")
     print("  [OK] Hooked DadaPreviewStyle.setActiveFilter into classes4/bg/v.smali updateFilterParam()")
+
+    # 4f1b. v9.7 Sprint 4 Section 5A: Hook CaptureParamPresenter$b (classes4/ff/p$b.smali) ->
+    # DadaPreviewStyle.onMasterEffectParamChanged(int val, Object dataKey) for ALL 8 Master fine-tuning controls + Reset
+    ffpb = apk_dir / "classes4/ff/p$b.smali"
+    ffpb_txt = ffpb.read_text(encoding="utf-8")
+    old_ffpb = """.method public final a(ILcom/oplus/camera/data/DataKey;)V
+    .registers 14
+
+    .line 1
+    iget-object p0, p0, Lff/p$b;->a:Lff/p;"""
+    new_ffpb = """.method public final a(ILcom/oplus/camera/data/DataKey;)V
+    .registers 14
+
+    invoke-static {p1, p2}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onMasterEffectParamChanged(ILjava/lang/Object;)V
+
+    .line 1
+    iget-object p0, p0, Lff/p$b;->a:Lff/p;"""
+    assert old_ffpb in ffpb_txt, "classes4/ff/p$b.smali a(ILDataKey;) anchor not found!"
+    ffpb.write_text(ffpb_txt.replace(old_ffpb, new_ffpb, 1), encoding="utf-8")
+    print("  [OK] Hooked DadaPreviewStyle.onMasterEffectParamChanged into classes4/ff/p$b.smali (ALL 8 Master sliders + Reset)")
+
+    # 4f1c. Also sync all 8 Master parameters unconditionally on MasterEffectMenuV2 style load / cold open (if/e1.smali:cond_f9)
+    ife1 = apk_dir / "classes4/if/e1.smali"
+    ife1_txt = ife1.read_text(encoding="utf-8")
+    old_ife1 = """    :cond_f9
+    iput v2, v0, Lif/r0;->e:I
+
+    .line 251
+    .line 252
+    invoke-virtual {p0, v4}, Lif/e1;->M1(I)V"""
+    new_ife1 = """    :cond_f9
+    iput v2, v0, Lif/r0;->e:I
+
+    invoke-static {v2, v7}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onMasterEffectParamChanged(ILjava/lang/Object;)V
+
+    .line 251
+    .line 252
+    invoke-virtual {p0, v4}, Lif/e1;->M1(I)V"""
+    assert old_ife1 in ife1_txt, "classes4/if/e1.smali :cond_f9 anchor not found!"
+    ife1.write_text(ife1_txt.replace(old_ife1, new_ife1, 1), encoding="utf-8")
+    print("  [OK] Hooked DadaPreviewStyle.onMasterEffectParamChanged into classes4/if/e1.smali (style load/cold-open sync)")
 
     # 4f2. v9.7 Sprint 3: Fix smali 3.0.x invoke-custom outsSize=0 VerifyError in Java record FilterMaskView$b$a (y0$b$a)
     y0ba = apk_dir / "classes4/com/oplus/camera/feature/filter/view/y0$b$a.smali"
@@ -2013,6 +2119,80 @@ def patch_opluscamera_apk():
     cmcb.write_text(cmcbtxt.replace(old_cmcb, new_cmcb, 1), encoding="utf-8")
     print("  [OK] Hooked DadaPreviewStyle.ensureViewfinderFpsTile into CameraMenuContainerBottom.L0()")
 
+    # 4j-2. v9.7 Sprint 4 Section 4: Fix Timer/submenu vanishing Row 0 & jumping highlight bug.
+    # n1.smali captured pre-reorder row index `this.a` (0 for Timer before ensureViewfinderFpsTile moved it to Row 1),
+    # causing f0(0) to hide Row 0 & expand submenu onto Row 0 while collapse Q() read live ID_TAG_ROW=1 leaving Row 0 invisible.
+    n1_f = apk_dir / "classes7/com/oplus/camera/ui/newsetting/container/n1.smali"
+    n1_txt = n1_f.read_text(encoding="utf-8")
+    old_n1 = """    :cond_50
+    iget v1, p0, Lcom/oplus/camera/ui/newsetting/container/n1;->a:I
+
+    .line 82
+    .line 83
+    invoke-virtual {p1, v1, v0}, Lcom/oplus/camera/ui/newsetting/container/CameraMenuContainerBottom;->f0(IZ)V
+
+    .line 84
+    .line 85
+    .line 86
+    iget-object p0, p0, Lcom/oplus/camera/ui/newsetting/container/n1;->b:Lcq/a;"""
+    new_n1 = """    :cond_50
+    iget-object v1, p0, Lcom/oplus/camera/ui/newsetting/container/n1;->b:Lcq/a;
+
+    iget-object v1, v1, Lcq/a;->C:Landroid/widget/LinearLayout;
+
+    invoke-static {v1}, Lcom/oplus/camera/ui/newsetting/container/CameraMenuContainerBottom;->Y(Landroid/view/View;)I
+
+    move-result v1
+
+    if-gez v1, :cond_dada_row
+
+    iget v1, p0, Lcom/oplus/camera/ui/newsetting/container/n1;->a:I
+
+    :cond_dada_row
+    .line 82
+    .line 83
+    invoke-virtual {p1, v1, v0}, Lcom/oplus/camera/ui/newsetting/container/CameraMenuContainerBottom;->f0(IZ)V
+
+    .line 84
+    .line 85
+    .line 86
+    iget-object p0, p0, Lcom/oplus/camera/ui/newsetting/container/n1;->b:Lcq/a;"""
+    assert n1_txt.count(old_n1) == 1, f"n1.smali :cond_50 anchor count={n1_txt.count(old_n1)}"
+    n1_f.write_text(n1_txt.replace(old_n1, new_n1, 1), encoding="utf-8")
+
+    # Compensate expanded submenu Y for DadaDrawerScrollView scroll offset in scrolled Master mode
+    h_f = apk_dir / "classes7/com/oplus/camera/ui/newsetting/container/h.smali"
+    h_txt = h_f.read_text(encoding="utf-8")
+    old_h = """    add-int v7, v3, v8
+
+    int-to-float v2, v6
+
+    .line 27
+    invoke-virtual {p0, v2}, Landroid/view/View;->setTranslationX(F)V
+
+    int-to-float v2, v7
+
+    .line 28
+    invoke-virtual {p0, v2}, Landroid/view/View;->setY(F)V"""
+    new_h = """    add-int v7, v3, v8
+
+    invoke-static {v1, v7}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->adjustExpandedMenuY(Landroid/view/View;I)I
+
+    move-result v7
+
+    int-to-float v2, v6
+
+    .line 27
+    invoke-virtual {p0, v2}, Landroid/view/View;->setTranslationX(F)V
+
+    int-to-float v2, v7
+
+    .line 28
+    invoke-virtual {p0, v2}, Landroid/view/View;->setY(F)V"""
+    assert h_txt.count(old_h) == 1, f"h.smali setY anchor count={h_txt.count(old_h)}"
+    h_f.write_text(h_txt.replace(old_h, new_h, 1), encoding="utf-8")
+    print("  [OK] Fixed n1.smali dynamic post-reorder row index & h.smali scrolled submenu Y (Sprint 4 Section 4)")
+
     # 4k. v9.6 Sprint 5 Pass 2: Hook HardwareBuffer + SurfaceTexture frame timestamp (Lmn/f1;->R:J)
     # for exact nanosecond SENSOR_TIMESTAMP-synced zoom across Photo (30/60fps) & Video!
     mnf1 = apk_dir / "classes7/mn/f1.smali"
@@ -2532,8 +2712,170 @@ def patch_sdk_rebase():
     if-eqz v4, :cond_6bb"""
         assert cam2_txt.count(old_cb) == 1, f"Camera2Impl captureBurst :cond_6b1 anchor count={cam2_txt.count(old_cb)}"
         cam2_txt = cam2_txt.replace(old_cb, new_cb, 1)
+
+    # v9.7 Sprint 4 Section 6C: Unlock 30.0x Photo/Master zoom while keeping CamX HAL CONTROL_ZOOM_RATIO clamped <= 10.0f
+    old_c2_z10 = """    const/high16 v0, 0x41200000    # 10.0f
+
+    cmpl-float v1, p2, v0
+
+    if-lez v1, :cond_3b
+
+    move p2, v0
+
+    :cond_3b
+    sget v0, Lcom/oplus/ocs/camera/common/util/Util;->sDadaLastZoomRatio:F"""
+    new_c2_z30 = """    const/high16 v0, 0x41f00000    # 30.0f
+
+    cmpl-float v1, p2, v0
+
+    if-lez v1, :cond_3b
+
+    move p2, v0
+
+    :cond_3b
+    sget v0, Lcom/oplus/ocs/camera/common/util/Util;->sDadaLastZoomRatio:F"""
+    if old_c2_z10 in cam2_txt:
+        cam2_txt = cam2_txt.replace(old_c2_z10, new_c2_z30, 1)
+    old_c2_halz = """    sget-object v0, Landroid/hardware/camera2/CaptureRequest;->CONTROL_ZOOM_RATIO:Landroid/hardware/camera2/CaptureRequest$Key;
+
+    invoke-static {p2}, Ljava/lang/Float;->valueOf(F)Ljava/lang/Float;
+
+    move-result-object v1"""
+    new_c2_halz = """    sget-object v0, Landroid/hardware/camera2/CaptureRequest;->CONTROL_ZOOM_RATIO:Landroid/hardware/camera2/CaptureRequest$Key;
+
+    invoke-static {p2}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->clampHalZoomRatio(F)F
+
+    move-result v1
+
+    invoke-static {v1}, Ljava/lang/Float;->valueOf(F)Ljava/lang/Float;
+
+    move-result-object v1"""
+    if "DadaCameraEnhancer;->clampHalZoomRatio" not in cam2_txt:
+        assert cam2_txt.count(old_c2_halz) == 1, f"Camera2Impl CONTROL_ZOOM_RATIO anchor count={cam2_txt.count(old_c2_halz)}"
+        cam2_txt = cam2_txt.replace(old_c2_halz, new_c2_halz, 1)
     cam2_f.write_text(cam2_txt, encoding="utf-8")
-    print("  [OK] Hooked Camera2Impl.requestRepeating + dadaRefreshPreview + expandBurstRequests (v9.7 multi-frame ISP)")
+    print("  [OK] Hooked Camera2Impl.requestRepeating + dadaRefreshPreview + expandBurstRequests + 30x Super-Zoom HAL clamp")
+
+    # Section 6C: Lift ZoomHelper max zoom 10.0x -> 30.0x on rear SAT/main photo & master modes
+    zh_f = sdk_dir / "smali/com/oplus/ocs/camera/producer/mode/ZoomHelper.smali"
+    zh_txt = zh_f.read_text(encoding="utf-8")
+    if "DadaCameraEnhancer;->adjustMaxZoomValue" not in zh_txt:
+        old_zh = """    invoke-virtual {p0}, Ljava/lang/Float;->floatValue()F
+
+    move-result p0
+
+    return p0
+.end method
+
+.method private getConfigFeatureZoomRange"""
+        new_zh = """    invoke-virtual {p0}, Ljava/lang/Float;->floatValue()F
+
+    move-result v0
+
+    return v0
+.end method
+
+.method private getConfigFeatureZoomRange"""
+        # Hook cleanly inside getAvailableMaxDigitalZoom() preserving p0 = this!
+        old_zh_full = """.method private getAvailableMaxDigitalZoom()F
+    .registers 2
+
+    .line 154
+    iget-object p0, p0, Lcom/oplus/ocs/camera/producer/mode/ZoomHelper;->mCameraType:Ljava/lang/String;
+
+    invoke-static {p0}, Lcom/oplus/ocs/camera/producer/info/CameraCharacteristicsHelper;->getCameraCharacteristicsWrapper(Ljava/lang/String;)Lcom/oplus/ocs/camera/producer/info/CameraCharacteristicsWrapper;
+
+    move-result-object p0
+
+    sget-object v0, Landroid/hardware/camera2/CameraCharacteristics;->SCALER_AVAILABLE_MAX_DIGITAL_ZOOM:Landroid/hardware/camera2/CameraCharacteristics$Key;
+
+    .line 155
+    invoke-virtual {p0, v0}, Lcom/oplus/ocs/camera/producer/info/CameraCharacteristicsWrapper;->get(Landroid/hardware/camera2/CameraCharacteristics$Key;)Ljava/lang/Object;
+
+    move-result-object p0
+
+    check-cast p0, Ljava/lang/Float;
+
+    invoke-virtual {p0}, Ljava/lang/Float;->floatValue()F
+
+    move-result p0
+
+    return p0
+.end method"""
+        new_zh_full = """.method private getAvailableMaxDigitalZoom()F
+    .registers 3
+
+    .line 154
+    iget-object v1, p0, Lcom/oplus/ocs/camera/producer/mode/ZoomHelper;->mCameraType:Ljava/lang/String;
+
+    invoke-static {v1}, Lcom/oplus/ocs/camera/producer/info/CameraCharacteristicsHelper;->getCameraCharacteristicsWrapper(Ljava/lang/String;)Lcom/oplus/ocs/camera/producer/info/CameraCharacteristicsWrapper;
+
+    move-result-object p0
+
+    sget-object v0, Landroid/hardware/camera2/CameraCharacteristics;->SCALER_AVAILABLE_MAX_DIGITAL_ZOOM:Landroid/hardware/camera2/CameraCharacteristics$Key;
+
+    .line 155
+    invoke-virtual {p0, v0}, Lcom/oplus/ocs/camera/producer/info/CameraCharacteristicsWrapper;->get(Landroid/hardware/camera2/CameraCharacteristics$Key;)Ljava/lang/Object;
+
+    move-result-object p0
+
+    check-cast p0, Ljava/lang/Float;
+
+    invoke-virtual {p0}, Ljava/lang/Float;->floatValue()F
+
+    move-result v0
+
+    invoke-static {v1, v0}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->adjustMaxZoomValue(Ljava/lang/String;F)F
+
+    move-result v0
+
+    return v0
+.end method"""
+        assert zh_txt.count(old_zh_full) == 1, f"ZoomHelper.getAvailableMaxDigitalZoom anchor count={zh_txt.count(old_zh_full)}"
+        zh_txt = zh_txt.replace(old_zh_full, new_zh_full, 1)
+        # Also hook getMaxZoomValue() & getExpertMaxZoomValue() return values if getSupportedZoomRange() returned non-null!
+        old_zmax = """    const/4 p0, 0x1
+
+    .line 113
+    aget p0, v0, p0
+
+    return p0"""
+        new_zmax = """    const/4 v1, 0x1
+
+    .line 113
+    aget v0, v0, v1
+
+    iget-object p0, p0, Lcom/oplus/ocs/camera/producer/mode/ZoomHelper;->mCameraType:Ljava/lang/String;
+
+    invoke-static {p0, v0}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->adjustMaxZoomValue(Ljava/lang/String;F)F
+
+    move-result p0
+
+    return p0"""
+        if zh_txt.count(old_zmax) == 1:
+            zh_txt = zh_txt.replace(old_zmax, new_zmax, 1)
+        old_zexp = """    const/4 p0, 0x1
+
+    .line 133
+    aget p0, v0, p0
+
+    return p0"""
+        new_zexp = """    const/4 v1, 0x1
+
+    .line 133
+    aget v0, v0, v1
+
+    iget-object p0, p0, Lcom/oplus/ocs/camera/producer/mode/ZoomHelper;->mCameraType:Ljava/lang/String;
+
+    invoke-static {p0, v0}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->adjustMaxZoomValue(Ljava/lang/String;F)F
+
+    move-result p0
+
+    return p0"""
+        if zh_txt.count(old_zexp) == 1:
+            zh_txt = zh_txt.replace(old_zexp, new_zexp, 1)
+        zh_f.write_text(zh_txt, encoding="utf-8")
+        print("  [OK] Hooked ZoomHelper max zoom -> 30.0x via DadaCameraEnhancer.adjustMaxZoomValue()")
 
     za_java = WORK / "src/DadaZoomAnimator.java"
     if za_java.is_file():

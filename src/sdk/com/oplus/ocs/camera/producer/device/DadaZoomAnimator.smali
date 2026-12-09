@@ -309,7 +309,7 @@
 
     .line 262
     :cond_8
-    const/high16 v0, 0x41200000    # 10.0f
+    const/high16 v0, 0x41f00000    # 30.0f
 
     cmpl-float v1, p0, v0
 
@@ -509,7 +509,7 @@
 
     if-ltz v5, :cond_43
 
-    const/high16 v5, 0x41200000    # 10.0f
+    const/high16 v5, 0x41f00000    # 30.0f
 
     cmpl-float v5, v4, v5
 
