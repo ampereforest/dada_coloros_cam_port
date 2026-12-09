@@ -1,6 +1,7 @@
 package com.oplus.ocs.camera.common.util;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
 import android.graphics.YuvImage;
@@ -9,6 +10,7 @@ import android.hardware.camera2.params.TonemapCurve;
 import android.media.ExifInterface;
 import android.media.Image;
 import android.media.ImageReader;
+import android.os.Handler;
 import android.util.Log;
 import android.util.Pair;
 import android.util.Range;
@@ -16,6 +18,7 @@ import android.util.Size;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -55,13 +58,97 @@ public final class DadaCameraEnhancer {
     private static volatile TonemapCurve sStillToneCurve = null;
     private static final double STILL_LIFT_GAMMA = 0.95;
     private static volatile boolean sLogged60fps = false;
-    private static volatile int sCurrentAeTier = 1; // 0=daylight(+3), 1=indoor(+5), 2=dim(<0.5 EV100, +8)
-    private static volatile int sLastAppliedAe = 5;
+    private static volatile int sCurrentAeTier = 0; // 0=bright/desk-lamp(0), 1=indoor(+3), 2=dim(+4), 3=very-dim(+5)
+    private static volatile int sLastAppliedAe = 0;
+    private static volatile double sLastSceneEv100 = 6.0;
     private static volatile int sActiveUserEv = 0; // live user EV offset steps from global EV slider / touch EV (-12..+12)
     private static final WeakHashMap<CaptureRequest.Builder, Integer> sBuilderUserEv = new WeakHashMap<>();
     private static volatile String sLastPhotoSig = "";
-    private static final Range<Integer> ADAPTIVE_PHOTO_FPS = new Range<Integer>(Integer.valueOf(14), Integer.valueOf(60));
+    private static final String PREF_FILE = "dada_cam_prefs";
+    private static final String PREF_VF_FPS = "viewfinder_fps";
+    private static volatile int sViewfinderFpsMode = 30; // 30 or 60 (Camera2 preview stream ONLY; UI stays 120 Hz!)
+    private static volatile boolean sFpsPrefLoaded = false;
+    private static final Range<Integer> PHOTO_FPS_30 = new Range<Integer>(Integer.valueOf(14), Integer.valueOf(30));
+    private static final Range<Integer> PHOTO_FPS_60 = new Range<Integer>(Integer.valueOf(60), Integer.valueOf(60));
+    private static volatile WeakReference<Object> sActiveCamRef = null;
+    private static volatile WeakReference<Handler> sActiveHandlerRef = null;
     private static final ExecutorService sSaveExec = Executors.newSingleThreadExecutor();
+
+    private static Context getAppContext() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) return (Context) app;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static void ensureFpsPrefLoaded() {
+        if (sFpsPrefLoaded) return;
+        Context ctx = getAppContext();
+        if (ctx == null) return;
+        sFpsPrefLoaded = true;
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE);
+            int saved = sp.getInt(PREF_VF_FPS, 30);
+            sViewfinderFpsMode = (saved == 60) ? 60 : 30;
+            Log.i(TAG, "ensureFpsPrefLoaded: viewfinder_fps=" + sViewfinderFpsMode);
+        } catch (Throwable ignored) {}
+    }
+
+    public static int getViewfinderFpsMode() {
+        ensureFpsPrefLoaded();
+        return sViewfinderFpsMode;
+    }
+
+    public static void setViewfinderFpsMode(int fps) {
+        int clamped = (fps >= 60) ? 60 : 30;
+        sViewfinderFpsMode = clamped;
+        sFpsPrefLoaded = true;
+        sLastPhotoSig = "";
+        Context ctx = getAppContext();
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                        .edit().putInt(PREF_VF_FPS, clamped).apply();
+            } catch (Throwable ignored) {}
+        }
+        Log.i(TAG, "setViewfinderFpsMode: switched Camera2 preview target -> " + clamped + "fps (UI stays 120Hz)");
+        refreshActivePreview();
+    }
+
+    public static void recordActiveCamera(Object cam2Impl, Handler cbHandler) {
+        if (cam2Impl != null) {
+            sActiveCamRef = new WeakReference<Object>(cam2Impl);
+        }
+        if (cbHandler != null) {
+            sActiveHandlerRef = new WeakReference<Handler>(cbHandler);
+        }
+    }
+
+    public static void refreshActivePreview() {
+        WeakReference<Object> cr = sActiveCamRef;
+        final Object cam = (cr != null) ? cr.get() : null;
+        if (cam == null) return;
+        WeakReference<Handler> hr = sActiveHandlerRef;
+        final Handler h = (hr != null) ? hr.get() : null;
+        Runnable r = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Method m = cam.getClass().getMethod("dadaRefreshPreview", Handler.class);
+                    m.invoke(cam, h);
+                } catch (Throwable t) {
+                    Log.w(TAG, "refreshActivePreview err: " + t);
+                }
+            }
+        };
+        if (h != null) {
+            h.post(r);
+        } else {
+            r.run();
+        }
+    }
 
     /**
      * Hooked into CaptureRequestBuilderProxy.setParameter(Key, Object):
@@ -92,11 +179,9 @@ public final class DadaCameraEnhancer {
                     return rec.intValue();
                 }
             }
-            Integer cur = builder.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
-            if (cur != null && cur.intValue() != 0) {
-                return cur.intValue();
-            }
         }
+        // Never read back builder.get(CONTROL_AE_EXPOSURE_COMPENSATION) on unrecorded/cloned builders:
+        // cloned builders already hold our prior finalAe (baseAe + userEv) and would double-count baseAe!
         return sActiveUserEv;
     }
 
@@ -121,38 +206,48 @@ public final class DadaCameraEnhancer {
     }
 
     /**
-     * Computes post-RAW-boost-corrected, scene-EV100-invariant AE tier with wide hysteresis:
-     *   - Daylight   (sceneEv >= 7.5):      tier 0 -> +3 (+0.50 EV), LTM dark=42 / bright=52 (zero blown sky)
-     *   - Indoor     (0.5 <= ev < 7.5):     tier 1 -> +5 (+0.83 EV), LTM dark=58 / bright=48 (1:1 MiuiCamera parity)
-     *   - Very Dim   (sceneEv < 0.5):       tier 2 -> +8 (+1.33 EV), LTM dark=70 / bright=42 (clean low-light shadows)
-     * Front camera stays at tier 0 (+3 / +0.50 EV) to preserve natural facial highlight roll-off.
+     * Computes post-RAW-boost-corrected, scene-EV100-invariant AE tier with wide hysteresis
+     * calibrated 1:1 against MiuiCamera (matched indoor brightness + strong bright desk-lamp highlight guard):
+     *   - Bright / Desk-Lamp (sceneEv >= 5.2): tier 0 ->  0 ( 0.00 EV), LTM dark=12 / bright=82
+     *   - Normal Indoor      (2.6 <= ev < 5.2): tier 1 -> +3 (+0.50 EV), LTM dark=38 / bright=72
+     *   - Dim Indoor         (0.8 <= ev < 2.6): tier 2 -> +4 (+0.67 EV), LTM dark=44 / bright=64
+     *   - Very Dim           (sceneEv < 0.8):   tier 3 -> +5 (+0.83 EV), LTM dark=52 / bright=56
+     * Front camera stays at tier 0 (0 EV, dark=18, bright=72) to protect facial highlights.
      */
     private static int resolvePhotoAeTier() {
         if (DadaTelemetry.sIsFrontActive) {
             return 0;
         }
         if (!DadaTelemetry.sHasLiveResult) {
-            return 1; // safe indoor starting tier until first hardware TotalCaptureResult arrives
+            return 0; // start neutral (0 EV) to prevent bright white flash on open under desk lamps
         }
         double expSec = (double) Math.max(10000L, DadaTelemetry.sLastExposureNs) / 1_000_000_000.0;
         double prb = (double) Math.max(100, DadaTelemetry.sLastPostRawBoost) / 100.0;
         double effIso = (double) Math.max(50, DadaTelemetry.sLastIso) * prb;
         double ap = (double) Math.max(1.2f, DadaTelemetry.sLastAperture);
-        // Cancel our own applied AE bias & hardware postRawSensitivityBoost so sceneEv100 tracks true ambient light
+        // Cancel our own applied AE bias (1/6 EV step on dada) & postRawSensitivityBoost so sceneEv100 is invariant
         double measuredEv100 = (Math.log((ap * ap) / expSec) / Math.log(2.0))
                 - (Math.log(effIso / 100.0) / Math.log(2.0));
         double sceneEv100 = measuredEv100 + (sLastAppliedAe / 6.0);
+        sLastSceneEv100 = sceneEv100;
 
         int tier = sCurrentAeTier;
         if (tier == 0) {
-            if (sceneEv100 < 0.2) tier = 2;
-            else if (sceneEv100 < 6.8) tier = 1;
+            if (sceneEv100 < 0.6) tier = 3;
+            else if (sceneEv100 < 2.4) tier = 2;
+            else if (sceneEv100 < 4.6) tier = 1;
         } else if (tier == 1) {
-            if (sceneEv100 >= 8.0) tier = 0;
-            else if (sceneEv100 < 0.3) tier = 2;
+            if (sceneEv100 >= 5.4) tier = 0;
+            else if (sceneEv100 < 0.6) tier = 3;
+            else if (sceneEv100 < 2.4) tier = 2;
+        } else if (tier == 2) {
+            if (sceneEv100 >= 5.4) tier = 0;
+            else if (sceneEv100 >= 3.0) tier = 1;
+            else if (sceneEv100 < 0.6) tier = 3;
         } else {
-            if (sceneEv100 >= 8.0) tier = 0;
-            else if (sceneEv100 >= 1.3) tier = 1;
+            if (sceneEv100 >= 5.4) tier = 0;
+            else if (sceneEv100 >= 3.0) tier = 1;
+            else if (sceneEv100 >= 1.2) tier = 2;
         }
         sCurrentAeTier = tier;
         return tier;
@@ -206,13 +301,14 @@ public final class DadaCameraEnhancer {
 
         sIsNightMode = "night_mode".equals(modeName);
         sIsProMode = "professional_mode".equals(modeName) || "master_mode".equals(modeName);
-        sCurrentAeTier = 1;
-        sLastAppliedAe = 5;
+        sCurrentAeTier = 0;
+        sLastAppliedAe = 0;
         sActiveUserEv = 0;
         synchronized (sBuilderUserEv) {
             sBuilderUserEv.clear();
         }
         sLastPhotoSig = "";
+        ensureFpsPrefLoaded();
 
         boolean has4kSurface = false;
         boolean has8000Surface = false;
@@ -535,10 +631,8 @@ public final class DadaCameraEnhancer {
             boolean isVideo = (intent == CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD
                     || intent == CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT);
             boolean isStill = (intent == CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
-            boolean isFixedHighFps = (targetSlowFps >= 60)
-                    || (fpsRange != null && fpsRange.getLower() != null && fpsRange.getLower().intValue() >= 60);
-            // Strictly video- or fixed-high-FPS-gated so adaptive [14, 60] Photo preview keeps calibrated V96-ISP HQ + AutoHDR + MFNR + AE!
-            boolean is60fps = isFixedHighFps
+            // Strictly video- or slow-mo-gated so Photo 60fps viewfinder toggle keeps calibrated V96-ISP HQ + AutoHDR + MFNR + AE!
+            boolean is60fps = (targetSlowFps >= 60)
                     || (isVideo && fpsRange != null && fpsRange.getUpper() != null && fpsRange.getUpper().intValue() >= 60);
 
             if (sIsNightMode) {
@@ -574,10 +668,48 @@ public final class DadaCameraEnhancer {
                 // Unified Photo / Portrait / Hi-Res Hardware ISP Engine (Preview + Still 1:1):
                 // Native Spectra ADRC/LTM/GTM + AutoHDR + MFNR + scene-EV100-adaptive hardware AE + additive user EV slider
                 int tier = resolvePhotoAeTier();
-                int baseAe = (tier == 0) ? 3 : (tier == 1 ? 5 : 8);
-                float darkBoost = (tier == 0) ? 42.0f : (tier == 1 ? 58.0f : 70.0f);
-                float contrast = 22.0f;
-                float brightSuppress = (tier == 0) ? 52.0f : (tier == 1 ? 48.0f : 42.0f);
+                int baseAe;
+                float darkBoost;
+                float contrast;
+                float brightSuppress;
+                if (DadaTelemetry.sIsFrontActive) {
+                    baseAe = 0;
+                    darkBoost = 18.0f;
+                    contrast = 18.0f;
+                    brightSuppress = 72.0f;
+                } else if (tier == 0) {
+                    baseAe = 0;
+                    darkBoost = 12.0f;
+                    contrast = 18.0f;
+                    brightSuppress = 82.0f;
+                } else if (tier == 1) {
+                    baseAe = 3;
+                    darkBoost = 38.0f;
+                    contrast = 19.0f;
+                    brightSuppress = 72.0f;
+                } else if (tier == 2) {
+                    baseAe = 4;
+                    darkBoost = 44.0f;
+                    contrast = 20.0f;
+                    brightSuppress = 64.0f;
+                } else {
+                    baseAe = 5;
+                    darkBoost = 52.0f;
+                    contrast = 20.0f;
+                    brightSuppress = 56.0f;
+                }
+
+                // Persisted Viewfinder FPS toggle (30fps / 60fps) on rear Photo preview stream ONLY (UI stays 120 Hz!).
+                ensureFpsPrefLoaded();
+                int vfMode = sViewfinderFpsMode;
+                if (vfMode >= 60 && !sActive50MP && !DadaTelemetry.sIsFrontActive) {
+                    // Xiaomi 15 OVX9000 [60,60] mode runs ~+1.2 EV hotter in CamX AEC (spiking postRawBoost ~340).
+                    // Apply negative baseAe offset (-2 bright, -5 indoor/dim, 1/6 EV steps) so 60fps preview &
+                    // still captures match 30fps / MiuiCamera EV 0.0 brightness 1:1 without highlight clipping.
+                    baseAe = (tier == 0) ? -2 : -5;
+                    darkBoost = (tier == 0) ? 10.0f : 14.0f;
+                    brightSuppress = 84.0f;
+                }
 
                 int userEv = resolveUserEvSteps(builder);
                 int finalAe = Math.max(-24, Math.min(24, baseAe + userEv));
@@ -589,12 +721,18 @@ public final class DadaCameraEnhancer {
 
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
                 builder.set(CaptureRequest.TONEMAP_CURVE, null);
-                // Adaptive [14, 60] FPS on rear Photo preview: glides up to 60fps in bright scenes while
-                // keeping full 14fps exposure headroom in dim/indoor scenes (preserves MiuiCamera parity).
                 String fpsTag = (fpsRange != null) ? fpsRange.toString() : "def";
                 if (!isStill && !sActive50MP && !DadaTelemetry.sIsFrontActive) {
-                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, ADAPTIVE_PHOTO_FPS);
-                    fpsTag = "[14,60]";
+                    Range<Integer> targetRange;
+                    if (vfMode >= 60) {
+                        // [60, 60] is native in Camera 0 aeAvailableTargetFpsRanges ([30, 60] is not!)
+                        targetRange = PHOTO_FPS_60;
+                        fpsTag = "[60,60]";
+                    } else {
+                        targetRange = PHOTO_FPS_30;
+                        fpsTag = "[14,30]";
+                    }
+                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetRange);
                 }
                 safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 1);
                 safeSetInt(builder, KEY_ENABLE_MFNR, 1);
@@ -611,10 +749,13 @@ public final class DadaCameraEnhancer {
                 }
 
                 String sig = "tier=" + tier + " baseAe=" + baseAe + " userEv=" + userEv + " finalAe=" + finalAe
-                        + " dark=" + (int) darkBoost + " intent=" + intent + " fps=" + fpsTag;
+                        + " dark=" + (int) darkBoost + " bSup=" + (int) brightSuppress
+                        + " intent=" + intent + " vf=" + vfMode + " fps=" + fpsTag;
                 if (!sig.equals(sLastPhotoSig)) {
                     sLastPhotoSig = sig;
-                    Log.i(TAG, "onBuildRequest[V96-ISP]: " + sig + " tm=HQ AutoHDR=1 MFNR=1 iso=" + DadaTelemetry.sLastIso
+                    Log.i(TAG, "onBuildRequest[V96-ISP]: " + sig + " ev100="
+                            + (Math.round(sLastSceneEv100 * 10.0) / 10.0)
+                            + " tm=HQ AutoHDR=1 MFNR=1 iso=" + DadaTelemetry.sLastIso
                             + " prb=" + DadaTelemetry.sLastPostRawBoost);
                 }
             }

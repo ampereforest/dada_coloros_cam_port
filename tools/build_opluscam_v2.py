@@ -741,6 +741,9 @@ def patch_opluscamera_apk():
     print("  [OK] Unlocked front 720p60 in ke/g.smali & id/g.smali (all 6 front video modes enabled)")
 
     # 3b. Compile DadaPreviewStyle into classes/ and hook live OES viewfinder grading (y0.h, y0.s, dd/e.G2)
+    gl_dir = apk_dir / "classes/com/oplus/camera/common/gl"
+    for old_ps in gl_dir.glob("DadaPreviewStyle*.smali"):
+        old_ps.unlink()
     compile_java_to_smali(WORK / "src/DadaPreviewStyle.java", apk_dir / "classes", "previewstyle")
 
     y0 = apk_dir / "classes/com/oplus/camera/common/gl/y0.smali"
@@ -1461,6 +1464,39 @@ def patch_opluscamera_apk():
     cgb.write_text(cgbtxt.replace(old_cgb, new_cgb, 1), encoding="utf-8")
     print("  [OK] Short-circuited APS FilterTexturePreview.process() (cg/b.smali) & IpuFilterSdk.init(1) (0 NPE)")
 
+    # 4j. v9.6 Sprint 4: Inject always-ON "Viewfinder FPS" (30fps/60fps) Liquid Glass tile into swipe-up/6-dot drawer
+    cmcb = apk_dir / "classes7/com/oplus/camera/ui/newsetting/container/CameraMenuContainerBottom.smali"
+    cmcbtxt = cmcb.read_text(encoding="utf-8")
+    old_cmcb = """    goto/16 :goto_15
+
+    .line 730
+    .line 731
+    :cond_2da
+    invoke-virtual/range {p0 .. p0}, Landroid/view/View;->requestLayout()V
+
+    .line 732
+    .line 733
+    .line 734
+    return-void"""
+    new_cmcb = """    goto/16 :goto_15
+
+    .line 730
+    .line 731
+    :cond_2da
+    iget-object v0, v9, Lcom/oplus/camera/ui/newsetting/container/CameraMenuContainerBottom;->j:Landroid/widget/GridLayout;
+
+    invoke-static {v9, v0}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->ensureViewfinderFpsTile(Landroid/view/View;Landroid/widget/GridLayout;)V
+
+    invoke-virtual/range {p0 .. p0}, Landroid/view/View;->requestLayout()V
+
+    .line 732
+    .line 733
+    .line 734
+    return-void"""
+    assert cmcbtxt.count(old_cmcb) == 1, f"CameraMenuContainerBottom.L0 :cond_2da anchor count={cmcbtxt.count(old_cmcb)}"
+    cmcb.write_text(cmcbtxt.replace(old_cmcb, new_cmcb, 1), encoding="utf-8")
+    print("  [OK] Hooked DadaPreviewStyle.ensureViewfinderFpsTile into CameraMenuContainerBottom.L0()")
+
     # 5. Reassemble classes.dex, classes2.dex, classes3.dex, classes4.dex, classes7.dex and repack OplusCamera.apk
     for dex in ("classes", "classes2", "classes3", "classes4", "classes7"):
         run([SMALI, "a", "--api", "35", apk_dir / dex, "-o", apk_dir / f"{dex}.dex"])
@@ -1639,6 +1675,85 @@ def patch_sdk_rebase():
         p.unlink()
     compile_java_to_smali(WORK / "src/DadaTelemetry.java", sdk_dir / "smali", "telemetry")
     compile_java_to_smali(WORK / "src/DadaCameraEnhancer.java", sdk_dir / "smali", "enhancer", extra_cp=WORK / "jbuild_telemetry/obj")
+
+    # v9.6 Sprint 4: Hook Camera2Impl.requestRepeating() -> recordActiveCamera() + add dadaRefreshPreview()
+    # and refresh DadaZoomAnimator (zero-lag 120Hz GPU-synced displayZoom + zoom-out early HAL lead).
+    cam2_f = sdk_dir / "smali/com/oplus/ocs/camera/producer/device/Camera2Impl.smali"
+    cam2_txt = cam2_f.read_text(encoding="utf-8")
+    if "DadaCameraEnhancer;->recordActiveCamera" not in cam2_txt:
+        old_rr = """.method private requestRepeating(Landroid/os/Handler;)V
+    .registers 6
+
+    const-string v0, "Camera2Impl" """.rstrip()
+        new_rr = """.method private requestRepeating(Landroid/os/Handler;)V
+    .registers 6
+
+    invoke-static {p0, p1}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->recordActiveCamera(Ljava/lang/Object;Landroid/os/Handler;)V
+
+    const-string v0, "Camera2Impl" """.rstrip()
+        assert cam2_txt.count(old_rr) == 1, f"Camera2Impl.requestRepeating anchor count={cam2_txt.count(old_rr)}"
+        cam2_txt = cam2_txt.replace(old_rr, new_rr, 1)
+    old_sp = """    move-object/from16 v10, p3
+
+    const-string v11, "CameraUnit.CameraStartupPerformance.setRepeatingRequest" """.rstrip()
+    new_sp = """    move-object/from16 v10, p3
+
+    invoke-static {v8, v10}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->recordActiveCamera(Ljava/lang/Object;Landroid/os/Handler;)V
+
+    const-string v11, "CameraUnit.CameraStartupPerformance.setRepeatingRequest" """.rstrip()
+    if "invoke-static {v8, v10}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->recordActiveCamera" not in cam2_txt:
+        assert cam2_txt.count(old_sp) == 1, f"Camera2Impl.startPreview anchor count={cam2_txt.count(old_sp)}"
+        cam2_txt = cam2_txt.replace(old_sp, new_sp, 1)
+    if ".method public dadaRefreshPreview(" not in cam2_txt:
+        old_daz = ".method public dadaCanAnimateZoom()Z"
+        add_drp = """.method public dadaRefreshPreview(Landroid/os/Handler;)V
+    .registers 3
+
+    iget-object v0, p0, Lcom/oplus/ocs/camera/producer/device/Camera2Impl;->mbIsPreviewing:Ljava/util/concurrent/atomic/AtomicBoolean;
+
+    if-eqz v0, :cond_10
+
+    invoke-virtual {v0}, Ljava/util/concurrent/atomic/AtomicBoolean;->get()Z
+
+    move-result v0
+
+    if-eqz v0, :cond_10
+
+    invoke-direct {p0, p1}, Lcom/oplus/ocs/camera/producer/device/Camera2Impl;->requestRepeating(Landroid/os/Handler;)V
+
+    :cond_10
+    return-void
+.end method
+
+.method public dadaCanAnimateZoom()Z"""
+        assert cam2_txt.count(old_daz) == 1, f"Camera2Impl.dadaCanAnimateZoom anchor count={cam2_txt.count(old_daz)}"
+        cam2_txt = cam2_txt.replace(old_daz, add_drp, 1)
+    cam2_f.write_text(cam2_txt, encoding="utf-8")
+    print("  [OK] Hooked Camera2Impl.requestRepeating + dadaRefreshPreview for instant Viewfinder FPS switching")
+
+    za_java = WORK / "src/DadaZoomAnimator.java"
+    if za_java.is_file():
+        stub_dir = PROJECT / "tmp/v96/jstub_cam2"
+        if stub_dir.exists():
+            shutil.rmtree(stub_dir)
+        pkg_dir = stub_dir / "src/com/oplus/ocs/camera/producer/device"
+        pkg_dir.mkdir(parents=True)
+        (stub_dir / "obj").mkdir(parents=True)
+        (pkg_dir / "Camera2Impl.java").write_text(
+            "package com.oplus.ocs.camera.producer.device;\n"
+            "import android.os.Handler;\n"
+            "public class Camera2Impl {\n"
+            "    public boolean dadaCanAnimateZoom() { return false; }\n"
+            "    public boolean dadaApplyAnimatedZoom(float r, Handler h) { return false; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        run(["javac", "--release", "17", "-cp", str(SDK_JAR), "-d", stub_dir / "obj", pkg_dir / "Camera2Impl.java"])
+        dev_dir = sdk_dir / "smali/com/oplus/ocs/camera/producer/device"
+        for old_za in dev_dir.glob("DadaZoomAnimator*.smali"):
+            old_za.unlink()
+        compile_java_to_smali(za_java, sdk_dir / "smali", "zoomanim", extra_cp=stub_dir / "obj")
+        print("  [OK] Compiled upgraded DadaZoomAnimator (120Hz GPU-synced continuous zoom) into unit.sdk.jar")
 
     run([SMALI, "a", "--api", "35", sdk_dir / "smali", "-o", sdk_dir / "classes.dex"])
     out_jar = OUT / "com.oplus.camera.unit.sdk.jar"

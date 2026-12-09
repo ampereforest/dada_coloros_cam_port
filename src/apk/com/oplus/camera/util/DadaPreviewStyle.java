@@ -1,8 +1,14 @@
 package com.oplus.camera.common.gl;
 
+import android.app.Activity;
 import android.content.Context;
+import android.content.ContextWrapper;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.Rect;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.TonemapCurve;
 import android.opengl.EGL14;
@@ -11,8 +17,22 @@ import android.opengl.GLES20;
 import android.opengl.GLUtils;
 import android.opengl.Matrix;
 import android.os.SystemClock;
+import android.text.TextUtils;
 import android.util.Log;
 import android.util.SparseArray;
+import android.util.TypedValue;
+import android.view.Display;
+import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.GridLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -1372,6 +1392,8 @@ public final class DadaPreviewStyle {
     private static Field sFrontField = null;
     private static Field sResZoomField = null;
     private static Field sReqZoomField = null;
+    private static Method sGpuZoomActiveMethod = null;
+    private static Method sDisplayZoomMethod = null;
     private static volatile boolean sLoggedMatrix = false;
     private static volatile boolean sLastTeleState = false;
     private static final float[] sParallaxMat = new float[16];
@@ -1390,6 +1412,11 @@ public final class DadaPreviewStyle {
             Class<?> util = Class.forName("com.oplus.ocs.camera.common.util.Util");
             sReqZoomField = util.getField("sDadaLastZoomRatio");
         } catch (Throwable ignored) {}
+        try {
+            Class<?> za = Class.forName("com.oplus.ocs.camera.producer.device.DadaZoomAnimator");
+            sGpuZoomActiveMethod = za.getMethod("isGpuZoomActive");
+            sDisplayZoomMethod = za.getMethod("getDisplayZoomRatioForRes", float.class);
+        } catch (Throwable ignored) {}
     }
 
     private static float smoothstep(float edge0, float edge1, float x) {
@@ -1401,8 +1428,9 @@ public final class DadaPreviewStyle {
 
     /**
      * Hooked into y0.n(String, float[]) right before GLES20.glUniformMatrix4fv().
-     * Applies hardware-frame-synced optical parallax alignment (zero jump on 1x <-> 2.6x Tele handoff)
-     * with smooth cubic ease-in-out pre-scale ramp and strict zero-black-border UV clamping.
+     * 1. Zero-lag 120Hz GPU zoom interpolation (displayZoom / resZoom >= 1.0) during lens/zoom transitions.
+     * 2. Hardware-frame-synced optical parallax alignment (zero jump on 1x <-> 2.6x Tele handoff).
+     * Strict zero-black-border UV clamping in all states.
      */
     public static float[] adjustTextureMatrix(String name, float[] mat) {
         if (mat == null || mat.length < 16 || !"uTextureMatrix".equals(name)) {
@@ -1425,11 +1453,23 @@ public final class DadaPreviewStyle {
         boolean teleActive = false;
         float resZoom = 1.0f;
         float reqZoom = 1.0f;
+        boolean gpuZoomActive = false;
+        float dispZoom = 1.0f;
         try {
             if (sFrontField != null) front = sFrontField.getBoolean(null);
             if (sTeleField != null) teleActive = sTeleField.getBoolean(null);
             if (sResZoomField != null) resZoom = sResZoomField.getFloat(null);
             if (sReqZoomField != null) reqZoom = sReqZoomField.getFloat(null);
+            if (sGpuZoomActiveMethod != null && sDisplayZoomMethod != null) {
+                Object act = sGpuZoomActiveMethod.invoke(null);
+                if (act instanceof Boolean && ((Boolean) act).booleanValue()) {
+                    Object dz = sDisplayZoomMethod.invoke(null, Float.valueOf(resZoom));
+                    if (dz instanceof Float) {
+                        gpuZoomActive = true;
+                        dispZoom = ((Float) dz).floatValue();
+                    }
+                }
+            }
         } catch (Throwable ignored) {}
 
         if (front) {
@@ -1439,27 +1479,32 @@ public final class DadaPreviewStyle {
         if (teleActive != sLastTeleState) {
             sLastTeleState = teleActive;
             Log.i(TAG, "adjustTextureMatrix: teleActive=" + teleActive
-                    + " resZoom=" + resZoom + " reqZoom=" + reqZoom);
+                    + " resZoom=" + resZoom + " reqZoom=" + reqZoom + " dispZoom=" + dispZoom);
         }
 
-        float z = (resZoom > 0.5f) ? resZoom : reqZoom;
-        float scale = 1.0f;
+        float z = gpuZoomActive ? dispZoom : ((resZoom > 0.5f) ? resZoom : reqZoom);
+        float parallaxScale = 1.0f;
         float offU = 0.0f;
         float offV = 0.0f;
 
         if (teleActive) {
             // Hardware Tele ("4") frame is live: engage full calibrated optical parallax alignment
-            scale = TELE_PARALLAX_SCALE;
+            parallaxScale = TELE_PARALLAX_SCALE;
             offU = TELE_OFF_U;
             offV = TELE_OFF_V;
         } else if (z > 2.05f && z < 2.60f) {
             // Smooth cubic ease-in-out pre-scale ramp during 1x -> 2.6x glide so magnification stays continuous
             float k = smoothstep(2.05f, 2.52f, z);
-            scale = 1.0f + (TELE_PARALLAX_SCALE - 1.0f) * k;
-        } else {
-            return mat;
+            parallaxScale = 1.0f + (TELE_PARALLAX_SCALE - 1.0f) * k;
         }
 
+        float zoomScale = 1.0f;
+        if (gpuZoomActive && dispZoom >= 0.6f && resZoom >= 0.55f && dispZoom > resZoom * 1.002f) {
+            zoomScale = dispZoom / resZoom;
+            if (zoomScale > 3.45f) zoomScale = 3.45f;
+        }
+
+        float scale = parallaxScale * zoomScale;
         if (scale <= 1.0005f) {
             return mat;
         }
@@ -1480,5 +1525,393 @@ public final class DadaPreviewStyle {
 
         Matrix.multiplyMM(sOutMat, 0, mat, 0, sParallaxMat, 0);
         return sOutMat;
+    }
+
+    // ---- Native Frosted COUI Liquid Glass "Viewfinder FPS" (30fps / 60fps) Drawer Toggle ----
+    private static final String TAG_VF_FPS_TILE = "dada_viewfinder_fps_tile";
+    private static final String PREF_FILE = "dada_cam_prefs";
+    private static final String PREF_VF_FPS = "viewfinder_fps";
+    private static final int ID_MENU_ITEM_ICON = 0x7f0900ea;
+    private static final int ID_TAG_ROW = 0x7f0900eb;
+    private static final int ID_TAG_COL = 0x7f0900e9;
+
+    private static int readViewfinderFps(Context ctx) {
+        try {
+            Class<?> enh = Class.forName("com.oplus.ocs.camera.common.util.DadaCameraEnhancer");
+            Object v = enh.getMethod("getViewfinderFpsMode").invoke(null);
+            if (v instanceof Integer) return (((Integer) v).intValue() >= 60) ? 60 : 30;
+        } catch (Throwable ignored) {}
+        if (ctx != null) {
+            try {
+                SharedPreferences sp = ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE);
+                return (sp.getInt(PREF_VF_FPS, 30) >= 60) ? 60 : 30;
+            } catch (Throwable ignored) {}
+        }
+        return 30;
+    }
+
+    private static void writeViewfinderFps(Context ctx, int fps) {
+        int val = (fps >= 60) ? 60 : 30;
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                        .edit().putInt(PREF_VF_FPS, val).apply();
+            } catch (Throwable ignored) {}
+        }
+        try {
+            Class<?> enh = Class.forName("com.oplus.ocs.camera.common.util.DadaCameraEnhancer");
+            enh.getMethod("setViewfinderFpsMode", int.class).invoke(null, Integer.valueOf(val));
+        } catch (Throwable t) {
+            Log.w(TAG, "writeViewfinderFps reflection err: " + t);
+        }
+    }
+
+    private static TextView findFirstTextView(View v) {
+        if (v instanceof TextView) return (TextView) v;
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                TextView found = findFirstTextView(vg.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static void styleFpsCircle(FrameLayout circle, TextView numTv, TextView unitTv,
+                                       View tileRoot, float density, int fps) {
+        boolean hi = (fps >= 60);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        if (hi) {
+            // Active 60fps: warm luminous Hasselblad/COUI Liquid Glass ring
+            bg.setColor(0x45FF9E2C);
+            bg.setStroke(Math.max(2, Math.round(1.4f * density)), 0xDDFFB85C);
+            numTv.setText("60");
+            numTv.setTextColor(0xFFFFD8A3);
+            unitTv.setText("FPS");
+            unitTv.setTextColor(0xE6FFD8A3);
+        } else {
+            // Balanced 30fps: native neutral frosted COUI Liquid Glass circle matching sibling tiles
+            bg.setColor(0x28FFFFFF);
+            bg.setStroke(Math.max(1, Math.round(1.0f * density)), 0x5EFFFFFF);
+            numTv.setText("30");
+            numTv.setTextColor(Color.WHITE);
+            unitTv.setText("FPS");
+            unitTv.setTextColor(0xCCFFFFFF);
+        }
+        circle.setBackground(bg);
+        String desc = "Viewfinder FPS " + (hi ? "60fps" : "30fps");
+        tileRoot.setContentDescription(desc);
+        circle.setContentDescription(desc);
+    }
+
+    private static Activity unwrapActivity(Context ctx) {
+        Context c = ctx;
+        for (int i = 0; i < 8 && c != null; i++) {
+            if (c instanceof Activity) return (Activity) c;
+            if (c instanceof ContextWrapper) {
+                c = ((ContextWrapper) c).getBaseContext();
+            } else {
+                break;
+            }
+        }
+        return null;
+    }
+
+    private static volatile boolean sLogged120Hz = false;
+
+    /**
+     * One-shot foreground window refresh-rate request (120 Hz) for OplusCamera's UI layer.
+     * Viewfinder FPS (30/60fps) controls Camera2 stream ONLY; camera UI/animations stay 120 Hz.
+     * Zero loops, zero idle impact once OplusCamera leaves foreground.
+     */
+    private static void apply120HzWindow(View anchor) {
+        if (anchor == null) return;
+        try {
+            Activity act = unwrapActivity(anchor.getContext());
+            if (act == null || act.isFinishing()) return;
+            Window win = act.getWindow();
+            if (win == null) return;
+            Display disp = act.getDisplay();
+            if (disp == null) return;
+            Display.Mode cur = disp.getMode();
+            Display.Mode[] modes = disp.getSupportedModes();
+            int bestId = (cur != null) ? cur.getModeId() : 1;
+            float bestRate = (cur != null) ? cur.getRefreshRate() : 60f;
+            int cw = (cur != null) ? cur.getPhysicalWidth() : 0;
+            int ch = (cur != null) ? cur.getPhysicalHeight() : 0;
+            if (modes != null) {
+                for (Display.Mode m : modes) {
+                    if (m == null) continue;
+                    if (cw > 0 && ch > 0 && (m.getPhysicalWidth() != cw || m.getPhysicalHeight() != ch)) continue;
+                    float r = m.getRefreshRate();
+                    if (r > bestRate + 0.5f) {
+                        bestRate = r;
+                        bestId = m.getModeId();
+                    }
+                }
+            }
+            WindowManager.LayoutParams lp = win.getAttributes();
+            if (lp.preferredDisplayModeId != bestId || Math.abs(lp.preferredRefreshRate - bestRate) > 0.5f) {
+                lp.preferredDisplayModeId = bestId;
+                lp.preferredRefreshRate = bestRate;
+                win.setAttributes(lp);
+                if (!sLogged120Hz) {
+                    sLogged120Hz = true;
+                    Log.i(TAG, "apply120HzWindow: requested modeId=" + bestId + " rate=" + bestRate + "Hz");
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "apply120HzWindow err: " + t);
+        }
+    }
+
+    /**
+     * Hooked at end of CameraMenuContainerBottom.L0(List) right before requestLayout().
+     * Appends 1 always-ON frosted COUI Liquid Glass tile ("Viewfinder FPS" with 30fps/60fps circle badge)
+     * strictly matching sibling GridLayout geometry, typography, tags (row/col) and icon id (0x7f0900ea).
+     * Uses onInterceptTouchEvent + onTouchEvent so runtime setClickable(true) walks inside
+     * CameraMenuContainerBottom can never swallow taps on inner TextViews.
+     * Toggles Camera2 preview stream FPS ONLY — UI display stays 120 Hz.
+     */
+    public static void ensureViewfinderFpsTile(View container, final GridLayout grid) {
+        if (grid == null) return;
+        try {
+            // Keep OplusCamera UI window at 120 Hz (one-shot post after setGallerySceneFrameRateInternal)
+            grid.post(new Runnable() {
+                @Override
+                public void run() {
+                    apply120HzWindow(grid);
+                }
+            });
+            grid.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    apply120HzWindow(grid);
+                }
+            }, 450L);
+
+            // Remove any prior injected copy so repeated L0() rebuilds never duplicate or mis-index
+            for (int i = grid.getChildCount() - 1; i >= 0; i--) {
+                View ch = grid.getChildAt(i);
+                if (ch != null && TAG_VF_FPS_TILE.equals(ch.getTag())) {
+                    grid.removeViewAt(i);
+                }
+            }
+            int baseCount = grid.getChildCount();
+            if (baseCount <= 0) return;
+
+            Context ctx = grid.getContext();
+            final float d = ctx.getResources().getDisplayMetrics().density;
+            int cols = Math.max(1, grid.getColumnCount());
+            int row = baseCount / cols;
+            int col = baseCount % cols;
+
+            View sample = grid.getChildAt(0);
+            int tileW = Math.round(76f * d);
+            int tileH = Math.round(92f * d);
+            int mL = 0, mT = 0, mR = 0, mB = 0;
+            if (sample != null && sample.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) sample.getLayoutParams();
+                if (mlp.width > 0) tileW = mlp.width;
+                if (mlp.height > 0) tileH = mlp.height;
+                mL = mlp.leftMargin;
+                mT = mlp.topMargin;
+                mR = mlp.rightMargin;
+                mB = mlp.bottomMargin;
+            }
+
+            int circleSz = Math.round(52f * d);
+            int circleTopM = 0;
+            if (sample != null) {
+                View sampleIcon = sample.findViewById(ID_MENU_ITEM_ICON);
+                if (sampleIcon != null && sampleIcon.getLayoutParams() != null) {
+                    int sw = sampleIcon.getLayoutParams().width;
+                    int sh = sampleIcon.getLayoutParams().height;
+                    if (sw > 0 && sh > 0) circleSz = Math.min(sw, sh);
+                    if (sampleIcon.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                        circleTopM = ((ViewGroup.MarginLayoutParams) sampleIcon.getLayoutParams()).topMargin;
+                    }
+                }
+            }
+
+            TextView sampleTv = (sample != null) ? findFirstTextView(sample) : null;
+
+            final FrameLayout circle = new FrameLayout(ctx);
+            final TextView numTv = new TextView(ctx);
+            final TextView unitTv = new TextView(ctx);
+            final Context appCtx = ctx.getApplicationContext();
+            final float slopPx = 24f * d;
+
+            final Runnable[] toggleRef = new Runnable[1];
+            final LinearLayout tile = new LinearLayout(ctx) {
+                private boolean mDownInside = false;
+
+                @Override
+                public boolean onInterceptTouchEvent(MotionEvent ev) {
+                    // Always intercept so child TextViews marked clickable=true by OplusCamera never swallow taps
+                    return true;
+                }
+
+                @Override
+                public boolean onTouchEvent(MotionEvent ev) {
+                    if (ev == null) return false;
+                    int act = ev.getActionMasked();
+                    float x = ev.getX();
+                    float y = ev.getY();
+                    boolean inside = (x >= -slopPx && x <= getWidth() + slopPx
+                            && y >= -slopPx && y <= getHeight() + slopPx);
+                    if (act == MotionEvent.ACTION_DOWN) {
+                        mDownInside = true;
+                        circle.animate().cancel();
+                        circle.animate().scaleX(0.90f).scaleY(0.90f).setDuration(70L).start();
+                        return true;
+                    } else if (act == MotionEvent.ACTION_MOVE) {
+                        if (!inside && mDownInside) {
+                            mDownInside = false;
+                            circle.animate().cancel();
+                            circle.animate().scaleX(1.0f).scaleY(1.0f).setDuration(110L).start();
+                        }
+                        return true;
+                    } else if (act == MotionEvent.ACTION_UP) {
+                        boolean fire = mDownInside && inside;
+                        mDownInside = false;
+                        circle.animate().cancel();
+                        circle.animate().scaleX(1.0f).scaleY(1.0f).setDuration(140L).start();
+                        if (fire && toggleRef[0] != null) {
+                            toggleRef[0].run();
+                        }
+                        return true;
+                    } else if (act == MotionEvent.ACTION_CANCEL) {
+                        mDownInside = false;
+                        circle.animate().cancel();
+                        circle.animate().scaleX(1.0f).scaleY(1.0f).setDuration(110L).start();
+                        return true;
+                    }
+                    return true;
+                }
+
+                @Override
+                public boolean performClick() {
+                    super.performClick();
+                    if (toggleRef[0] != null) {
+                        toggleRef[0].run();
+                    }
+                    return true;
+                }
+            };
+            tile.setTag(TAG_VF_FPS_TILE);
+            tile.setTag(ID_TAG_ROW, Integer.valueOf(row));
+            tile.setTag(ID_TAG_COL, Integer.valueOf(col));
+            tile.setOrientation(LinearLayout.VERTICAL);
+            tile.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.TOP);
+            if (sample != null) {
+                tile.setPadding(sample.getPaddingLeft(), sample.getPaddingTop(),
+                        sample.getPaddingRight(), sample.getPaddingBottom());
+            }
+            tile.setClickable(true);
+            tile.setFocusable(true);
+            tile.setClipChildren(false);
+            tile.setClipToPadding(false);
+
+            circle.setId(ID_MENU_ITEM_ICON);
+            circle.setClickable(false);
+            circle.setFocusable(false);
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(circleSz, circleSz);
+            cLp.gravity = Gravity.CENTER_HORIZONTAL;
+            cLp.topMargin = circleTopM;
+
+            LinearLayout badgeCol = new LinearLayout(ctx);
+            badgeCol.setOrientation(LinearLayout.VERTICAL);
+            badgeCol.setGravity(Gravity.CENTER);
+            badgeCol.setClickable(false);
+            FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+
+            numTv.setGravity(Gravity.CENTER);
+            numTv.setIncludeFontPadding(false);
+            numTv.setClickable(false);
+            numTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+            numTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+
+            unitTv.setGravity(Gravity.CENTER);
+            unitTv.setIncludeFontPadding(false);
+            unitTv.setClickable(false);
+            unitTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f);
+            unitTv.setLetterSpacing(0.08f);
+            unitTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            uLp.topMargin = -Math.round(1.5f * d);
+
+            badgeCol.addView(numTv);
+            badgeCol.addView(unitTv, uLp);
+            circle.addView(badgeCol, bLp);
+            tile.addView(circle, cLp);
+
+            final TextView labelTv = new TextView(ctx);
+            labelTv.setText("Viewfinder FPS");
+            labelTv.setGravity(Gravity.CENTER_HORIZONTAL);
+            labelTv.setMaxLines(1);
+            labelTv.setSingleLine(true);
+            // Match native sibling marquee behavior ("Aspect ratio", "Interval shooting") instead of "Viewfind..."
+            labelTv.setEllipsize(TextUtils.TruncateAt.MARQUEE);
+            labelTv.setMarqueeRepeatLimit(-1);
+            labelTv.setHorizontallyScrolling(true);
+            labelTv.setSelected(true);
+            labelTv.setClickable(false);
+            labelTv.setTextColor(0xF2FFFFFF);
+            if (sampleTv != null) {
+                labelTv.setTextSize(TypedValue.COMPLEX_UNIT_PX, sampleTv.getTextSize());
+                if (sampleTv.getTypeface() != null) {
+                    labelTv.setTypeface(sampleTv.getTypeface());
+                }
+            } else {
+                labelTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.0f);
+            }
+            LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lLp.topMargin = Math.round(6f * d);
+            if (sampleTv != null && sampleTv.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                int st = ((ViewGroup.MarginLayoutParams) sampleTv.getLayoutParams()).topMargin;
+                if (st > 0) lLp.topMargin = st;
+            }
+            tile.addView(labelTv, lLp);
+
+            int curFps = readViewfinderFps(ctx);
+            styleFpsCircle(circle, numTv, unitTv, tile, d, curFps);
+
+            final long[] lastTapMs = new long[] { 0L };
+            toggleRef[0] = new Runnable() {
+                @Override
+                public void run() {
+                    long now = SystemClock.uptimeMillis();
+                    if (now - lastTapMs[0] < 160L) return;
+                    lastTapMs[0] = now;
+                    int nowFps = readViewfinderFps(appCtx);
+                    int nextFps = (nowFps >= 60) ? 30 : 60;
+                    writeViewfinderFps(appCtx, nextFps);
+                    styleFpsCircle(circle, numTv, unitTv, tile, d, nextFps);
+                    labelTv.setSelected(true);
+                    tile.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                    apply120HzWindow(grid);
+                    Log.i(TAG, "Viewfinder FPS drawer toggle tapped -> " + nextFps + "fps");
+                }
+            };
+
+            GridLayout.LayoutParams gLp = new GridLayout.LayoutParams(
+                    GridLayout.spec(row), GridLayout.spec(col));
+            gLp.width = tileW;
+            gLp.height = tileH;
+            gLp.setMargins(mL, mT, mR, mB);
+            tile.setVisibility(View.VISIBLE);
+            tile.setAlpha(1.0f);
+            grid.addView(tile, gLp);
+            Log.i(TAG, "ensureViewfinderFpsTile: added at row=" + row + " col=" + col
+                    + " (" + tileW + "x" + tileH + ", circle=" + circleSz + ") mode=" + curFps + "fps");
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureViewfinderFpsTile err: " + t);
+        }
     }
 }
