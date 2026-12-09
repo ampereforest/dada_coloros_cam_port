@@ -91,6 +91,11 @@ public final class DadaJpegSaver {
             Log.w(TAG, "save: skipped, len=" + (jpeg == null ? -1 : jpeg.length));
             return;
         }
+        if (DadaIspEngine.claimSingleFrameSkip(timestamp, orientation)) {
+            Log.i(TAG, "save: deferred single-frame APS JPEG to DadaIspEngine multi-frame merge (ts="
+                    + timestamp + ", orient=" + orientation + ")");
+            return;
+        }
         synchronized (DadaJpegSaver.class) {
             if (timestamp == sLastTimestamp) {
                 Log.w(TAG, "save: duplicate timestamp " + timestamp);
@@ -100,17 +105,49 @@ public final class DadaJpegSaver {
         }
 
         prewarmGalleryOnce(context);
+        commitInternal(context, jpeg, null, orientation, timestamp, false);
+    }
 
+    /**
+     * v9.7 Zero-Double-JPEG entry point called by DadaIspEngine after native ARM64 NEON
+     * multi-frame HDR+ DCT Wiener merge + He et al. Guided Filter clarity.
+     * Takes ownership of srcBmp and recycles it cleanly before returning.
+     */
+    public static void saveProcessedBitmap(Context context, Bitmap srcBmp, int orientation,
+                                           long timestamp, boolean ispEnhanced) {
+        if (context == null || srcBmp == null || srcBmp.isRecycled()) {
+            return;
+        }
+        synchronized (DadaJpegSaver.class) {
+            if (timestamp == sLastTimestamp) {
+                Log.w(TAG, "saveProcessedBitmap: duplicate timestamp " + timestamp);
+                srcBmp.recycle();
+                return;
+            }
+            sLastTimestamp = timestamp;
+        }
+        prewarmGalleryOnce(context);
+        commitInternal(context, null, srcBmp, orientation, timestamp, ispEnhanced);
+    }
+
+    private static void commitInternal(Context context, byte[] jpeg, Bitmap preDecodedBmp,
+                                       int orientation, long timestamp, boolean ispEnhanced) {
         File tmp = null;
         Uri uri = null;
+        Bitmap ownedBmp = preDecodedBmp;
         try {
             long now = System.currentTimeMillis();
 
             // 1. Read live hardware EXIF telemetry & lens optics
-            BitmapFactory.Options bo = new BitmapFactory.Options();
-            bo.inJustDecodeBounds = true;
-            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, bo);
-            int rawMax = Math.max(bo.outWidth, bo.outHeight);
+            int rawMax;
+            if (ownedBmp != null) {
+                rawMax = Math.max(ownedBmp.getWidth(), ownedBmp.getHeight());
+            } else {
+                BitmapFactory.Options bo = new BitmapFactory.Options();
+                bo.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, bo);
+                rawMax = Math.max(bo.outWidth, bo.outHeight);
+            }
             boolean front = (rawMax == 3264);
             if (front) {
                 // Xiaomi 15 Front Camera 1 has SENSOR_ORIENTATION=270 (vs Rear 90):
@@ -161,13 +198,21 @@ public final class DadaJpegSaver {
             String finalFilterApplied = "default";
             boolean isTeleOptical = (!front && z >= 2.50f && rawMax < 8000);
             boolean applyStyle = ("0".equals(dualStyle) || "1".equals(dualStyle) || "2".equals(dualStyle));
-            if (applyStyle || watermarkOn || softLightOn || macroOn || isTeleOptical || front || nightMode) {
-                BitmapFactory.Options decOpts = new BitmapFactory.Options();
-                decOpts.inMutable = true;
-                decOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-                Bitmap decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, decOpts);
-                if (decoded != null) {
-                    Bitmap work = decoded;
+            if (ownedBmp != null || applyStyle || watermarkOn || softLightOn || macroOn || isTeleOptical || front || nightMode) {
+                Bitmap work = ownedBmp;
+                if (work == null) {
+                    BitmapFactory.Options decOpts = new BitmapFactory.Options();
+                    decOpts.inMutable = true;
+                    decOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                    work = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, decOpts);
+                }
+                ownedBmp = null;
+                if (work != null) {
+                    if (!work.isMutable()) {
+                        Bitmap mut = work.copy(Bitmap.Config.ARGB_8888, true);
+                        work.recycle();
+                        work = mut;
+                    }
                     if ((watermarkOn || isTeleOptical || front) && orientation != 0) {
                         Matrix m = new Matrix();
                         m.postRotate(orientation);
@@ -194,18 +239,19 @@ public final class DadaJpegSaver {
                         }
                     }
 
-                    // In-place 64-row strip Hasselblad style + crisp dehaze/clarity (<5 MB peak extra RAM even at 50MP!)
+                    // In-place 64-row strip Hasselblad style (<5 MB peak extra RAM even at 50MP!)
+                    // Skip legacy 3x3 unsharp when ispEnhanced=true (libdada_isp.so already ran Guided Filter clarity!)
                     if (nightMode) {
                         applyNightEnhanceInPlace(work);
-                    } else {
-                        applyHasselbladStyleInPlace(work, dualStyle);
+                    } else if (applyStyle) {
+                        applyHasselbladStyleInPlace(work, dualStyle, !ispEnhanced);
                     }
 
                     // Composable 1:1 3D LUT / Film / Hasselblad / B&W Filter grading (matches DadaPreviewStyle live shader)
                     finalFilterApplied = applyActiveFilterInPlace(work);
 
-                    // Macro shot micro-detail luminance sharpening (Phase A stabilized 60mm floating telephoto macro)
-                    if (macroOn) {
+                    // Macro shot micro-detail luminance sharpening (skipped when ispEnhanced=true: native ISP already applies macro clarity)
+                    if (macroOn && !ispEnhanced) {
                         applyMacroDetailInPlace(work);
                     }
 
@@ -230,11 +276,17 @@ public final class DadaJpegSaver {
                         }
                     }
 
-                    ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(jpeg.length, 262144));
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream(
+                            jpeg != null ? Math.max(jpeg.length, 262144) : 2097152);
                     work.compress(Bitmap.CompressFormat.JPEG, 97, baos);
                     work.recycle();
                     finalBytes = baos.toByteArray();
                 }
+            }
+
+            if (finalBytes == null || finalBytes.length < MIN_BYTES) {
+                Log.w(TAG, "commitInternal: finalBytes empty/too small, skipping");
+                return;
             }
 
             tmp = new File(context.getCacheDir(), "dada_" + now + ".jpg");
@@ -295,8 +347,8 @@ public final class DadaJpegSaver {
             cr.update(uri, done, null, null);
             sLastSavedUri = uri;
             sLastSavedMime = "image/jpeg";
-            Log.i(TAG, "save: committed " + total + "B uri=" + uri + " style=" + dualStyle
-                    + " filter=" + finalFilterApplied
+            Log.i(TAG, "save: committed " + total + "B uri=" + uri + " ispV97=" + ispEnhanced
+                    + " style=" + dualStyle + " filter=" + finalFilterApplied
                     + " softLight=" + softLightOn + " macro=" + macroOn
                     + " night=" + nightMode + " front=" + front + " exifOrient=" + finalExifOrient
                     + " wm=" + watermarkOn + " wmTemplate=" + wmStyleApplied
@@ -311,6 +363,9 @@ public final class DadaJpegSaver {
                 } catch (Throwable ignored) {}
             }
         } finally {
+            if (ownedBmp != null && !ownedBmp.isRecycled()) {
+                ownedBmp.recycle();
+            }
             if (tmp != null) {
                 tmp.delete();
             }
@@ -325,7 +380,7 @@ public final class DadaJpegSaver {
      *  3. Rec.709 luma-preserving Hasselblad color science (Vibrant vs Natural/HNCS).
      *  4. Rolling 3-row luminance 3x3 micro-contrast clarity (crisp 50MP & 12.5MP detail, zero color halo).
      */
-    private static void applyHasselbladStyleInPlace(Bitmap bmp, String style) {
+    private static void applyHasselbladStyleInPlace(Bitmap bmp, String style, boolean applyBasicClarity) {
         final int w = bmp.getWidth();
         final int h = bmp.getHeight();
         if (w <= 2 || h <= 2) return;
@@ -403,8 +458,10 @@ public final class DadaJpegSaver {
         int[][] rgbRing = new int[3][w];
         byte[][] lumaRing = new byte[3][w];
 
-        // Clarity gain: crisper punch in Vibrant, silky organic micro-contrast in Natural
-        final int clarityGain = isHiRes ? (natural ? 38 : 64) : (natural ? 22 : 42);
+        // Clarity gain: skipped (0) when libdada_isp.so already ran He et al. Guided Filter clarity!
+        final int clarityGain = applyBasicClarity
+                ? (isHiRes ? (natural ? 38 : 64) : (natural ? 22 : 42))
+                : 0;
         final int clarityClamp = isHiRes ? 24 : 20;
 
         int inStartY = -1;
@@ -536,21 +593,7 @@ public final class DadaJpegSaver {
         try {
             Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
 
-            // 0. Check direct inline quick-watermark style ("hasselblad" / "master" / "film") first
-            String quickWm = readQuickWatermarkStyle(appCtx);
-            if ("hasselblad".equalsIgnoreCase(quickWm)
-                    || "master".equalsIgnoreCase(quickWm)
-                    || "film".equalsIgnoreCase(quickWm)) {
-                Bitmap quickBmp = renderQuickHasselbladWatermark(src, quickWm, focal35, aperture, exposureNs, iso);
-                if (quickBmp != null) {
-                    if (outStyleName != null && outStyleName.length > 0) {
-                        outStyleName[0] = "quick_" + quickWm.toLowerCase(Locale.US);
-                    }
-                    return quickBmp;
-                }
-            }
-
-            // 1. Resolve active styleId & load active JSON from /data/data/com.oplus.camera/files/photo_watermark/
+            // 1. Resolve active native OPPO styleId & load JSON from /data/data/com.oplus.camera/files/photo_watermark/
             String styleId = readDataManagerField("p9.d", "t1", "");
             String styleGroup = readDataManagerField("p9.d", "p1", "Frame");
             boolean rFlag = "true".equalsIgnoreCase(readDataManagerField("p9.d", "y1", Boolean.FALSE));
@@ -601,11 +644,8 @@ public final class DadaJpegSaver {
             }
 
             if (json == null) {
-                Log.w(TAG, "applyNativeMasterWatermark: no photo_watermark JSON found (styleId=" + styleId + "), using crisp Hasselblad frame");
-                if (outStyleName != null && outStyleName.length > 0) {
-                    outStyleName[0] = "quick_hasselblad";
-                }
-                return renderQuickHasselbladWatermark(src, "hasselblad", focal35, aperture, exposureNs, iso);
+                Log.w(TAG, "applyNativeMasterWatermark: no native photo_watermark JSON found (styleId=" + styleId + ")");
+                return src;
             }
             if (outStyleName != null && outStyleName.length > 0) {
                 outStyleName[0] = styleId;
@@ -744,119 +784,6 @@ public final class DadaJpegSaver {
         }
         long denom = Math.max(1L, Math.round(1.0 / sec));
         return "1/" + denom + "s";
-    }
-
-    private static String readQuickWatermarkStyle(Context ctx) {
-        if (ctx != null) {
-            try {
-                String s = ctx.getSharedPreferences("dada_cam_prefs", Context.MODE_PRIVATE)
-                        .getString("dada_wm_style", "off");
-                if (s != null && !s.isEmpty()) return s;
-            } catch (Throwable ignored) {}
-        }
-        return "off";
-    }
-
-    private static Bitmap renderQuickHasselbladWatermark(
-            Bitmap src, String style, String focal35, float aperture, long exposureNs, int iso) {
-        if (src == null) return null;
-        try {
-            int w = src.getWidth();
-            int h = src.getHeight();
-            int minDim = Math.min(w, h);
-            String exifText = focal35 + "mm  f/" + String.format(Locale.US, "%.2f", aperture)
-                    + "  " + formatShutter(exposureNs) + "  ISO" + iso;
-            String dateText = new SimpleDateFormat("yyyy.MM.dd  HH:mm", Locale.US).format(new Date());
-
-            if ("film".equalsIgnoreCase(style)) {
-                // In-frame floating translucent bottom badge (zero aspect change)
-                Canvas c = new Canvas(src);
-                float padX = Math.max(32f, minDim * 0.036f);
-                float padB = Math.max(30f, minDim * 0.034f);
-                Paint pBrand = new Paint(Paint.ANTI_ALIAS_FLAG);
-                pBrand.setColor(0xF5FFFFFF);
-                pBrand.setTextSize(Math.max(24f, minDim * 0.025f));
-                pBrand.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-                pBrand.setShadowLayer(6f, 0f, 2f, 0xCC000000);
-
-                Paint pMeta = new Paint(Paint.ANTI_ALIAS_FLAG);
-                pMeta.setColor(0xE0FFFFFF);
-                pMeta.setTextSize(Math.max(20f, minDim * 0.019f));
-                pMeta.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
-                pMeta.setShadowLayer(5f, 0f, 2f, 0xCC000000);
-
-                Paint pAccent = new Paint(Paint.ANTI_ALIAS_FLAG);
-                pAccent.setColor(0xFFFF7A00);
-                pAccent.setShadowLayer(4f, 0f, 1f, 0xAA000000);
-                float sq = pBrand.getTextSize() * 0.42f;
-                c.drawRect(padX, h - padB - sq * 1.45f, padX + sq, h - padB - sq * 0.45f, pAccent);
-                c.drawText("Xiaomi 15  |  HASSELBLAD", padX + sq * 1.6f, h - padB - sq * 0.35f, pBrand);
-
-                pMeta.setTextAlign(Paint.Align.RIGHT);
-                c.drawText(exifText, w - padX, h - padB - sq * 0.35f, pMeta);
-                Log.i(TAG, "renderQuickHasselbladWatermark(film): overlaid on " + w + "x" + h);
-                return src;
-            }
-
-            boolean dark = "master".equalsIgnoreCase(style);
-            int barH = Math.max(120, Math.round(minDim * (dark ? 0.115f : 0.105f)));
-            int outH = h + barH;
-            Bitmap out = Bitmap.createBitmap(w, outH, Bitmap.Config.ARGB_8888);
-            Canvas c = new Canvas(out);
-            c.drawColor(dark ? 0xFF141518 : 0xFFFAFAFA);
-            c.drawBitmap(src, 0f, 0f, null);
-
-            float padX = Math.max(40f, w * 0.042f);
-            float centerY = h + barH * 0.50f;
-
-            Paint pTitle = new Paint(Paint.ANTI_ALIAS_FLAG);
-            pTitle.setColor(dark ? 0xFFF5F6F8 : 0xFF161618);
-            pTitle.setTextSize(barH * 0.25f);
-            pTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-
-            Paint pSub = new Paint(Paint.ANTI_ALIAS_FLAG);
-            pSub.setColor(dark ? 0xFFAAB0BC : 0xFF6B6F78);
-            pSub.setTextSize(barH * 0.17f);
-            pSub.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
-
-            Paint pBrand = new Paint(Paint.ANTI_ALIAS_FLAG);
-            pBrand.setColor(0xFFFF6D00);
-            pBrand.setTextSize(barH * 0.175f);
-            pBrand.setLetterSpacing(0.16f);
-            pBrand.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-
-            if (dark) {
-                // Master Signature dark studio bar (centered elegant typography)
-                pTitle.setTextAlign(Paint.Align.CENTER);
-                pSub.setTextAlign(Paint.Align.CENTER);
-                c.drawText("Xiaomi 15   ·   HASSELBLAD", w * 0.5f, centerY - barH * 0.06f, pTitle);
-                c.drawText(exifText + "   |   " + dateText, w * 0.5f, centerY + barH * 0.22f, pSub);
-            } else {
-                // Classic Hasselblad white gallery frame: left device + Hasselblad orange accent, right EXIF + date
-                float sq = barH * 0.16f;
-                Paint pSq = new Paint(Paint.ANTI_ALIAS_FLAG);
-                pSq.setColor(0xFFFF6D00);
-                c.drawRoundRect(new RectF(padX, centerY - sq * 0.5f, padX + sq, centerY + sq * 0.5f), sq * 0.18f, sq * 0.18f, pSq);
-
-                float leftTextX = padX + sq * 1.65f;
-                c.drawText("Xiaomi 15", leftTextX, centerY - barH * 0.04f, pTitle);
-                c.drawText("HASSELBLAD", leftTextX, centerY + barH * 0.21f, pBrand);
-
-                Paint pExif = new Paint(Paint.ANTI_ALIAS_FLAG);
-                pExif.setColor(0xFF1F2126);
-                pExif.setTextSize(barH * 0.21f);
-                pExif.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-                pExif.setTextAlign(Paint.Align.RIGHT);
-                pSub.setTextAlign(Paint.Align.RIGHT);
-                c.drawText(exifText, w - padX, centerY - barH * 0.03f, pExif);
-                c.drawText(dateText, w - padX, centerY + barH * 0.21f, pSub);
-            }
-            Log.i(TAG, "renderQuickHasselbladWatermark(" + style + "): rendered " + w + "x" + outH);
-            return out;
-        } catch (Throwable t) {
-            Log.w(TAG, "renderQuickHasselbladWatermark err: " + t);
-            return src;
-        }
     }
 
     private static boolean readSoftLightActive() {
@@ -1054,11 +981,13 @@ public final class DadaJpegSaver {
         }
     }
 
+    public static boolean isNaturalStyleActive(Context ctx) {
+        if (ctx == null) return false;
+        String dualStyle = readCameraPref(ctx, "pref_dual_style_key", "0");
+        return "1".equals(dualStyle) || "2".equals(dualStyle);
+    }
+
     private static boolean isWatermarkEnabled(Context ctx) {
-        String q = readQuickWatermarkStyle(ctx);
-        if (q != null && !"off".equalsIgnoreCase(q)) {
-            return true;
-        }
         String[] keys = {
                 "pref_watermark_capture_switch_key",
                 "pref_ai_master_watermark_photo_open_state",

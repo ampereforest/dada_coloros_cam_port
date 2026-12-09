@@ -26,6 +26,7 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -87,6 +88,9 @@ public final class DadaCameraEnhancer {
     private static volatile WeakReference<Object> sActiveCamRef = null;
     private static volatile WeakReference<Handler> sActiveHandlerRef = null;
     private static final ExecutorService sSaveExec = Executors.newSingleThreadExecutor();
+    private static volatile Method sIspBeginBurst = null;
+    private static volatile Method sIspOnBurstImage = null;
+    private static volatile boolean sIspLoadAttempted = false;
 
     // Phase A Macro Hand-Tremor Anti-Shake: zero-idle-cost Gyroscope-gated sharp-frame shutter trigger.
     // Registered ONLY while Macro shot is ON in foreground; unregistered immediately on OFF / mode exit!
@@ -105,6 +109,77 @@ public final class DadaCameraEnhancer {
             if (app instanceof Context) return (Context) app;
         } catch (Throwable ignored) {}
         return null;
+    }
+
+    private static void ensureIspEngineLoaded(Context ctx) {
+        if (sIspLoadAttempted || ctx == null) return;
+        synchronized (DadaCameraEnhancer.class) {
+            if (sIspLoadAttempted) return;
+            sIspLoadAttempted = true;
+            try {
+                Class<?> cls = Class.forName("com.oplus.camera.util.DadaIspEngine", true, ctx.getClassLoader());
+                sIspBeginBurst = cls.getMethod("beginBurst",
+                        Context.class, int.class, int.class, float.class, int.class, boolean.class);
+                sIspOnBurstImage = cls.getMethod("onBurstImage", Context.class, Image.class);
+                Log.i(TAG, "ensureIspEngineLoaded: linked DadaIspEngine multi-frame computational ISP");
+            } catch (Throwable t) {
+                Log.w(TAG, "ensureIspEngineLoaded: unavailable, falling back to single-frame", t);
+            }
+        }
+    }
+
+    public static boolean isMultiFrameBurstCandidate() {
+        return !sActive50MP && !sIsNightMode && !sIsVideoMode && !sIsProMode
+                && !sActionModeEnabled && !DadaTelemetry.sIsFrontActive;
+    }
+
+    /**
+     * Hooked into Camera2Impl.takePicture() right before captureBurst() / mPictureRequests assignment.
+     * Expands single-frame rear 12MP Photo STILL_CAPTURE into a 4-frame (daylight) or 6-frame (indoor/dim)
+     * aligned YUV_420_888 burst for libdada_isp.so HDR+ DCT Wiener temporal merge + Guided Clarity.
+     */
+    public static List<CaptureRequest> expandBurstRequests(List<CaptureRequest> orig, Object requestTag) {
+        if (orig == null || orig.size() != 1 || !isMultiFrameBurstCandidate()) {
+            return orig;
+        }
+        try {
+            CaptureRequest req = orig.get(0);
+            if (req == null) return orig;
+            Integer intent = req.get(CaptureRequest.CONTROL_CAPTURE_INTENT);
+            if (intent == null || intent.intValue() != CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE) {
+                return orig;
+            }
+            Context ctx = getAppContext();
+            if (ctx == null) return orig;
+            ensureIspEngineLoaded(ctx);
+            Method beginM = sIspBeginBurst;
+            if (beginM == null) return orig;
+
+            int iso = Math.max(50, DadaTelemetry.sLastIso);
+            float ev100 = (float) sLastSceneEv100;
+            // Daylight (EV>=7.5 & ISO<=200): crisp 4-frame burst; indoor/medium/dim: full 8-frame burst (~73ms photon integration!)
+            int n = (ev100 >= 7.5f && iso <= 200) ? 4 : 8;
+            Integer jOrient = req.get(CaptureRequest.JPEG_ORIENTATION);
+            // YUV_420_888 requests often carry JPEG_ORIENTATION=0 while ThumbnailHelper carries real portrait=90;
+            // pass -1 unless explicitly non-zero so DadaIspEngine takes exact ThumbnailHelper orientation (fallback 90).
+            int orient = (jOrient != null && jOrient.intValue() > 0) ? jOrient.intValue() : -1;
+            Object armedObj = beginM.invoke(null, ctx, Integer.valueOf(n), Integer.valueOf(iso),
+                    Float.valueOf(ev100), Integer.valueOf(orient), Boolean.valueOf(sMacroModeEnabled));
+            if (!(armedObj instanceof Boolean) || !((Boolean) armedObj).booleanValue()) {
+                return orig;
+            }
+            ArrayList<CaptureRequest> burst = new ArrayList<CaptureRequest>(n);
+            for (int i = 0; i < n; i++) {
+                burst.add(req);
+            }
+            Log.i(TAG, "expandBurstRequests[V97-ISP]: expanded 1 -> " + n
+                    + " frames (iso=" + iso + " ev100=" + String.format(java.util.Locale.US, "%.1f", ev100)
+                    + " orient=" + orient + " macro=" + sMacroModeEnabled + ")");
+            return burst;
+        } catch (Throwable t) {
+            Log.w(TAG, "expandBurstRequests err: " + t);
+            return orig;
+        }
     }
 
     private static void ensureFpsPrefLoaded() {
@@ -985,8 +1060,8 @@ public final class DadaCameraEnhancer {
                     builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetRange);
                 }
 
-                // Always enforce Hardware OIS for Macro shot & Action mode (zero video-EIS crop)
-                if (macroOn || actionOn) {
+                // Always enforce Hardware OIS on ALL rear Photo captures (steadies multi-frame burst & Macro/Action; zero EIS crop)
+                if (!DadaTelemetry.sIsFrontActive) {
                     try {
                         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                                 Integer.valueOf(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF));
@@ -1010,10 +1085,17 @@ public final class DadaCameraEnhancer {
                 safeSetInt(builder, KEY_ENABLE_MFNR, 1);
 
                 if (isStill) {
+                    builder.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY);
                     if (actionOn) {
                         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
                         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
                         try { builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, Boolean.TRUE); } catch (Throwable ignored) {}
+                    } else if (isMultiFrameBurstCandidate()) {
+                        // NOISE_REDUCTION_MODE_MINIMAL preserves 100% of fine optical wood grain & paper fibers
+                        // (FAST/HQ single-frame NR smears fine textures before our 8-frame merge!),
+                        // while EDGE_MODE_OFF eliminates single-frame ringing before 8-frame HDR+ DCT Wiener merge!
+                        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
+                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL);
                     } else {
                         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
                         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
@@ -1125,6 +1207,25 @@ public final class DadaCameraEnhancer {
             final int fmt = image.getFormat();
             final int w = image.getWidth();
             final int h = image.getHeight();
+
+            // v9.7 On-Demand Multi-Frame Computational ISP burst intercept for rear 12MP YUV_420_888 still frames
+            if (fmt == ImageFormat.YUV_420_888 && w >= 2500 && w < HI_RES_MIN_WIDTH && isMultiFrameBurstCandidate()) {
+                Context ctx = getAppContext();
+                if (ctx != null) {
+                    ensureIspEngineLoaded(ctx);
+                    Method onImgM = sIspOnBurstImage;
+                    if (onImgM != null) {
+                        Object rcObj = onImgM.invoke(null, ctx, image);
+                        int rc = (rcObj instanceof Integer) ? ((Integer) rcObj).intValue() : 0;
+                        if (rc == 2) {
+                            return true; // frames 1..N-1 copied & closed immediately; bypass APS
+                        } else if (rc == 1) {
+                            return false; // frame 0 copied untouched; let OplusCamera update thumbnail & shutter!
+                        }
+                    }
+                }
+            }
+
             final boolean isNight = sIsNightMode;
             if (isNight) {
                 Log.i(TAG, "interceptJpeg50MP(NIGHT): fmt=" + fmt + " " + w + "x" + h);
