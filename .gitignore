@@ -15,3 +15,5 @@ out/
 build*/
 jbuild*/
 live/
+*.so
+dada_luts/

@@ -37,14 +37,15 @@ def run(cmd, **kw):
     subprocess.run([str(x) for x in cmd], check=True, **kw)
 
 
-def compile_java_to_smali(java_file: Path, out_smali_dir: Path, name: str, extra_cp=None):
+def compile_java_to_smali(java_files, out_smali_dir: Path, name: str, extra_cp=None):
     tmp = WORK / f"jbuild_{name}"
     if tmp.exists():
         shutil.rmtree(tmp)
     (tmp / "obj").mkdir(parents=True)
     (tmp / "dex").mkdir(parents=True)
     cp = str(SDK_JAR) if not extra_cp else f"{SDK_JAR}:{extra_cp}"
-    run(["javac", "--release", "17", "-cp", cp, "-d", tmp / "obj", java_file])
+    srcs = list(java_files) if isinstance(java_files, (list, tuple)) else [java_files]
+    run(["javac", "--release", "17", "-cp", cp, "-d", tmp / "obj", *srcs])
     classes = sorted((tmp / "obj").rglob("*.class"))
     run([D8, "--min-api", "34", "--lib", SDK_JAR, "--output", tmp / "dex", *classes])
     run([BAKSMALI, "d", tmp / "dex/classes.dex", "-o", out_smali_dir])
@@ -980,11 +981,16 @@ def patch_opluscamera_apk():
     bm.write_text(bmtxt, encoding="utf-8")
     print("  [OK] Hooked DadaPreviewStyle Hardware ISP TONEMAP_CURVE into BaseMode (startup + live toggle) + GL y0.h/y0.s & dd/e.G2")
 
-    # 4. Replace DadaJpegSaver in classes7 with v18 (Night low-light enhance + Front 180° fix + Watermark + Telemetry)
-    for old_f in (apk_dir / "classes7/com/oplus/camera/util").glob("DadaJpegSaver*.smali"):
-        old_f.unlink()
-    compile_java_to_smali(WORK / "src/DadaJpegSaver.java", apk_dir / "classes7", "jpegsaver")
-    print("  [OK] Compiled upgraded DadaJpegSaver v18 into classes7")
+    # 4. Replace DadaJpegSaver + DadaIspEngine in classes7 (v9.7 HDR+ DCT Wiener + Guided Clarity + 100% Native Watermark)
+    for pat in ("DadaJpegSaver*.smali", "DadaIspEngine*.smali"):
+        for old_f in (apk_dir / "classes7/com/oplus/camera/util").glob(pat):
+            old_f.unlink()
+    compile_java_to_smali(
+        [WORK / "src/DadaIspEngine.java", WORK / "src/DadaJpegSaver.java"],
+        apk_dir / "classes7",
+        "jpegsaver",
+    )
+    print("  [OK] Compiled DadaIspEngine + DadaJpegSaver v9.7 into classes7")
 
     # 4b. Clamp CaptureProcessor.l() Night burstCapture picture count (CameraRequestTag.A == 0 -> 1)
     cpf = apk_dir / "classes7/com/oplus/camera/module/processor/captureprocessor/CaptureProcessor.smali"
@@ -1657,6 +1663,8 @@ def patch_opluscamera_apk():
                 continue
             if fn.startswith("assets/dada_luts/"):
                 continue
+            if fn == "lib/arm64-v8a/libdada_isp.so":
+                continue
             if fn in replace_dex:
                 zi = zipfile.ZipInfo(fn, date_time=(2009, 1, 1, 0, 0, 0))
                 zi.compress_type = zipfile.ZIP_STORED
@@ -1666,6 +1674,12 @@ def patch_opluscamera_apk():
                 zi.compress_type = info.compress_type
                 zi.external_attr = info.external_attr
                 zout.writestr(zi, zin.read(fn))
+        native_isp_so = WORK / "native/libdada_isp.so"
+        assert native_isp_so.is_file(), f"Missing compiled native ISP library: {native_isp_so}"
+        zi_so = zipfile.ZipInfo("lib/arm64-v8a/libdada_isp.so", date_time=(2009, 1, 1, 0, 0, 0))
+        zi_so.compress_type = zipfile.ZIP_STORED
+        zout.writestr(zi_so, native_isp_so.read_bytes())
+        print(f"  [OK] Bundled uncompressed lib/arm64-v8a/libdada_isp.so ({native_isp_so.stat().st_size:,} B)")
         lut_added = 0
         if lut_src.is_dir():
             for lp in sorted(lut_src.iterdir()):
@@ -1678,9 +1692,11 @@ def patch_opluscamera_apk():
 
     aligned = apk_dir / "OplusCamera_aligned.apk"
     out_apk = OUT / "OplusCamera.apk"
+    tmp_v97 = PROJECT / "tmp/v97"
+    tmp_v97.mkdir(parents=True, exist_ok=True)
     run([ZIPALIGN, "-f", "-P", "16", "4", repack, aligned])
     run([
-        "java", "-Xmx1024M", f"-Djava.io.tmpdir={PROJECT / 'tmp/v96'}",
+        "java", "-Xmx1024M", f"-Djava.io.tmpdir={tmp_v97}",
         "-jar", APKSIGNER_JAR, "sign",
         "--ks", KEY_P12,
         "--ks-type", "PKCS12",
@@ -1695,7 +1711,7 @@ def patch_opluscamera_apk():
     ])
     run([ZIPALIGN, "-c", "-P", "16", "4", out_apk])
     v = subprocess.run([
-        "java", "-Xmx1024M", f"-Djava.io.tmpdir={PROJECT / 'tmp/v96'}",
+        "java", "-Xmx1024M", f"-Djava.io.tmpdir={tmp_v97}",
         "-jar", str(APKSIGNER_JAR), "verify", "--min-sdk-version", "21", "--verbose", str(out_apk)
     ], capture_output=True, text=True, check=True)
     assert "Verified using v1 scheme (JAR signing): true" in v.stdout
@@ -1869,12 +1885,23 @@ def patch_sdk_rebase():
 .method public dadaCanAnimateZoom()Z"""
         assert cam2_txt.count(old_daz) == 1, f"Camera2Impl.dadaCanAnimateZoom anchor count={cam2_txt.count(old_daz)}"
         cam2_txt = cam2_txt.replace(old_daz, add_drp, 1)
+    if "DadaCameraEnhancer;->expandBurstRequests" not in cam2_txt:
+        old_cb = """    :cond_6b1
+    if-eqz v4, :cond_6bb"""
+        new_cb = """    :cond_6b1
+    invoke-static {v2, v9}, Lcom/oplus/ocs/camera/common/util/DadaCameraEnhancer;->expandBurstRequests(Ljava/util/List;Ljava/lang/Object;)Ljava/util/List;
+
+    move-result-object v2
+
+    if-eqz v4, :cond_6bb"""
+        assert cam2_txt.count(old_cb) == 1, f"Camera2Impl captureBurst :cond_6b1 anchor count={cam2_txt.count(old_cb)}"
+        cam2_txt = cam2_txt.replace(old_cb, new_cb, 1)
     cam2_f.write_text(cam2_txt, encoding="utf-8")
-    print("  [OK] Hooked Camera2Impl.requestRepeating + dadaRefreshPreview for instant Viewfinder FPS switching")
+    print("  [OK] Hooked Camera2Impl.requestRepeating + dadaRefreshPreview + expandBurstRequests (v9.7 multi-frame ISP)")
 
     za_java = WORK / "src/DadaZoomAnimator.java"
     if za_java.is_file():
-        stub_dir = PROJECT / "tmp/v96/jstub_cam2"
+        stub_dir = PROJECT / "tmp/v97/jstub_cam2"
         if stub_dir.exists():
             shutil.rmtree(stub_dir)
         pkg_dir = stub_dir / "src/com/oplus/ocs/camera/producer/device"
@@ -1906,7 +1933,7 @@ def patch_sdk_rebase():
 
     with zipfile.ZipFile(out_jar) as z:
         dex = z.read("classes.dex")
-    for needle, want in ((b"onBuildRequest", 4), (b"maybeCreate50MPImageReader", 2)):
+    for needle, want in ((b"onBuildRequest", 4), (b"maybeCreate50MPImageReader", 2), (b"expandBurstRequests", 1)):
         got = dex.count(needle)
         assert got >= want, f"rebase dex: {needle.decode()} count {got} < {want}"
     out_md5 = hashlib.md5(out_jar.read_bytes()).hexdigest()
