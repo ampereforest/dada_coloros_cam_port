@@ -4,10 +4,14 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.SharedPreferences;
+import android.content.res.TypedArray;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.PorterDuff;
 import android.graphics.Rect;
+import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.TonemapCurve;
@@ -31,6 +35,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -123,6 +128,51 @@ public final class DadaPreviewStyle {
     public static byte[] getActiveLutRaw() { return sActiveLutRaw; }
     public static int getActiveLutDim() { return sActiveLutDim; }
     public static int getFallbackFilterId() { return sFallbackFilterId; }
+
+    // Real-time OPPO Find X9/X10 Soft Light luminous highlight diffusion state (shared 1:1 with DadaJpegSaver)
+    private static volatile boolean sSoftLightEnabled = false;
+    private static volatile boolean sSoftLightPrefLoaded = false;
+    private static final String PREF_SOFT_LIGHT = "dada_soft_light";
+    private static final String PREF_WM_STYLE = "dada_wm_style";
+
+    public static boolean isSoftLightEnabled() {
+        if (!sSoftLightPrefLoaded) {
+            Context ctx = getAppContext();
+            if (ctx != null) {
+                sSoftLightPrefLoaded = true;
+                try {
+                    sSoftLightEnabled = ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                            .getBoolean(PREF_SOFT_LIGHT, false);
+                } catch (Throwable ignored) {}
+            }
+        }
+        return sSoftLightEnabled;
+    }
+
+    public static void setSoftLightEnabled(boolean enabled) {
+        sSoftLightEnabled = enabled;
+        sSoftLightPrefLoaded = true;
+        Context ctx = getAppContext();
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                        .edit().putBoolean(PREF_SOFT_LIGHT, enabled).apply();
+            } catch (Throwable ignored) {}
+        }
+        Log.i(TAG, "setSoftLightEnabled: SoftLight(Pro-Mist glow) -> " + (enabled ? "ON" : "OFF"));
+    }
+
+    public static String getQuickWatermarkStyle(Context ctx) {
+        Context use = (ctx != null) ? ctx : getAppContext();
+        if (use != null) {
+            try {
+                String s = use.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                        .getString(PREF_WM_STYLE, "off");
+                if (s != null && !s.isEmpty()) return s;
+            } catch (Throwable ignored) {}
+        }
+        return "off";
+    }
 
     private static Context getAppContext() {
         try {
@@ -1212,10 +1262,63 @@ public final class DadaPreviewStyle {
         boolean isEs3 = src.contains("#version 300 es") || !"gl_FragColor".equals(outVar);
         String texFn = isEs3 ? "texture" : "texture2D";
 
+        // Auto-detect samplerExternalOES uniform name for real 8-tap optical Soft Light highlight bloom
+        String oesSampler = null;
+        try {
+            int idxOes = src.indexOf("samplerExternalOES");
+            if (idxOes >= 0) {
+                int semi = src.indexOf(';', idxOes);
+                if (semi > idxOes) {
+                    String decl = src.substring(idxOes + "samplerExternalOES".length(), semi).trim();
+                    int sp = decl.lastIndexOf(' ');
+                    String cand = (sp >= 0) ? decl.substring(sp + 1).trim() : decl;
+                    if (!cand.isEmpty() && cand.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+                        oesSampler = cand;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        String softLightBody;
+        if (oesSampler != null && !uvVar.startsWith("vec2(")) {
+            softLightBody =
+                    "    if (uDadaSoftLight == 1) {\n"
+                    + "        vec3 bloom = vec3(0.0);\n"
+                    + "        vec2 r1 = vec2(0.0085, 0.0085);\n"
+                    + "        vec2 r2 = vec2(0.0190, 0.0190);\n"
+                    + "        vec3 s1 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2( r1.x, 0.0), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 s2 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(-r1.x, 0.0), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 s3 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(0.0,  r1.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 s4 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(0.0, -r1.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 s5 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2( r2.x,  r2.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 s6 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(-r2.x,  r2.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 s7 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2( r2.x, -r2.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 s8 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(-r2.x, -r2.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 ring = (s1 + s2 + s3 + s4) * 0.15 + (s5 + s6 + s7 + s8) * 0.10;\n"
+                    + "        float rl = dot(ring, vec3(0.2126, 0.7152, 0.0722));\n"
+                    + "        float hl = smoothstep(0.45, 0.96, rl);\n"
+                    + "        bloom = ring * hl * vec3(1.06, 1.02, 0.96);\n"
+                    + "        // Screen-blend luminous Pro-Mist halation + dreamy milky shadow veil\n"
+                    + "        vec3 veiled = c * 0.92 + vec3(0.036, 0.032, 0.030);\n"
+                    + "        c = 1.0 - (1.0 - clamp(veiled, 0.0, 1.0)) * (1.0 - clamp(bloom * 0.62, 0.0, 0.75));\n"
+                    + "        c = clamp(c, 0.0, 1.0);\n"
+                    + "    }\n";
+        } else {
+            softLightBody =
+                    "    if (uDadaSoftLight == 1) {\n"
+                    + "        float y = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+                    + "        float hl = smoothstep(0.48, 0.96, y);\n"
+                    + "        vec3 veiled = c * 0.92 + vec3(0.036, 0.032, 0.030);\n"
+                    + "        vec3 glow = c * hl * vec3(0.42, 0.40, 0.36);\n"
+                    + "        c = clamp(1.0 - (1.0 - veiled) * (1.0 - glow), 0.0, 1.0);\n"
+                    + "    }\n";
+        }
+
         String helper =
                 "\nuniform int uDadaDualStyle;\n"
                 + "uniform int uDadaLutDim;\n"
                 + "uniform int uDadaFilterFallback;\n"
+                + "uniform int uDadaSoftLight;\n"
                 + "uniform sampler2D uDadaFilterLut;\n"
                 + "vec3 dadaApplyFilter(vec3 c) {\n"
                 + "    c = clamp(c, 0.0, 1.0);\n"
@@ -1295,7 +1398,9 @@ public final class DadaPreviewStyle {
                 + "        float vig = 1.0 - smoothstep(0.48, 0.95, d) * 0.11;\n"
                 + "        c = clamp(s * vig, 0.0, 1.0);\n"
                 + "    }\n"
-                + "    return dadaApplyFilter(c);\n"
+                + "    c = dadaApplyFilter(c);\n"
+                + softLightBody
+                + "    return c;\n"
                 + "}\n";
 
         String gradeStmt = "\n    " + outVar + ".rgb = dadaGradePreview(" + outVar + ".rgb, " + uvVar + ");\n";
@@ -1322,7 +1427,8 @@ public final class DadaPreviewStyle {
                         GLES20.glGetUniformLocation(programId, "uDadaDualStyle"),
                         GLES20.glGetUniformLocation(programId, "uDadaLutDim"),
                         GLES20.glGetUniformLocation(programId, "uDadaFilterFallback"),
-                        GLES20.glGetUniformLocation(programId, "uDadaFilterLut")
+                        GLES20.glGetUniformLocation(programId, "uDadaFilterLut"),
+                        GLES20.glGetUniformLocation(programId, "uDadaSoftLight")
                 };
                 sUniformLocCache.put(programId, locs);
             }
@@ -1330,6 +1436,9 @@ public final class DadaPreviewStyle {
         if (locs[0] >= 0) {
             maybeCaptureLiveThumbSnap(programId);
             GLES20.glUniform1i(locs[0], getActiveStyleMode());
+        }
+        if (locs.length > 4 && locs[4] >= 0) {
+            GLES20.glUniform1i(locs[4], isSoftLightEnabled() ? 1 : 0);
         }
         if (locs[1] < 0 && locs[2] < 0) return;
 
@@ -1391,13 +1500,61 @@ public final class DadaPreviewStyle {
     private static Field sTeleField = null;
     private static Field sFrontField = null;
     private static Field sResZoomField = null;
+    private static Field sLastSensorTsField = null;
     private static Field sReqZoomField = null;
+    private static Method sLookupTsMethod = null;
     private static Method sGpuZoomActiveMethod = null;
     private static Method sDisplayZoomMethod = null;
+    private static volatile long sBoundGlFrameTs = 0L;
     private static volatile boolean sLoggedMatrix = false;
+    private static volatile boolean sLoggedTsSync = false;
+    private static volatile boolean sLoggedTsMiss = false;
     private static volatile boolean sLastTeleState = false;
+    private static final float[] sTsLookupOut = new float[4];
     private static final float[] sParallaxMat = new float[16];
     private static final float[] sOutMat = new float[16];
+
+    /**
+     * Hooked into mn/f1.smali (Lmn/f1;->R:J in drawNormalPreview, prepareNextTexture, getTransformMatrix):
+     * Captures the exact nanosecond CLOCK_BOOTTIME SENSOR_TIMESTAMP of the rendered HardwareBuffer
+     * or SurfaceTexture frame so adjustTextureMatrix() looks up THAT frame's exact resZoom & lens.
+     */
+    public static void onFrameTimestamp(long tsNs) {
+        if (tsNs > 0L) {
+            sBoundGlFrameTs = tsNs;
+        }
+    }
+
+    public static void onSurfaceTextureBound(SurfaceTexture st) {
+        if (st == null) return;
+        try {
+            long ts = st.getTimestamp();
+            if (ts > 0L) {
+                sBoundGlFrameTs = ts;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Hooked into ZoomStreetFocalLengthUnit (ll/h.b(F)F) so the zoom pill NEVER renders "0 mm"
+     * or blank when focal-length display mode is toggled. Maps Xiaomi 15's exact Leica optics:
+     * 0.6x = 14 mm (UW), 1.0x = 23 mm (Main), 1.2x = 28 mm, 1.5x = 35 mm, 2.0x = 46 mm, 2.6x = 60 mm (Tele).
+     */
+    public static float mapZoomToFocalMm(float zoom) {
+        if (Float.isNaN(zoom) || Float.isInfinite(zoom) || zoom <= 0.605f) {
+            return 14.0f;
+        }
+        float mm;
+        if (zoom < 1.0f) {
+            mm = 14.0f + (zoom - 0.6f) * ((23.0f - 14.0f) / 0.4f);
+        } else if (zoom <= 2.6f) {
+            mm = 23.0f + (zoom - 1.0f) * ((60.0f - 23.0f) / 1.6f);
+        } else {
+            mm = zoom * (60.0f / 2.6f);
+        }
+        float rounded = (float) Math.round(mm);
+        return (rounded < 14.0f) ? 14.0f : rounded;
+    }
 
     private static void ensureParallaxReflect() {
         if (sReflectInit) return;
@@ -1407,6 +1564,8 @@ public final class DadaPreviewStyle {
             sTeleField = tel.getField("sIsTeleActive");
             sFrontField = tel.getField("sIsFrontActive");
             sResZoomField = tel.getField("sResultZoomRatio");
+            sLastSensorTsField = tel.getField("sLastSensorTimestampNs");
+            sLookupTsMethod = tel.getMethod("lookupForTimestamp", long.class, float[].class);
         } catch (Throwable ignored) {}
         try {
             Class<?> util = Class.forName("com.oplus.ocs.camera.common.util.Util");
@@ -1456,9 +1615,38 @@ public final class DadaPreviewStyle {
         boolean gpuZoomActive = false;
         float dispZoom = 1.0f;
         try {
-            if (sFrontField != null) front = sFrontField.getBoolean(null);
-            if (sTeleField != null) teleActive = sTeleField.getBoolean(null);
-            if (sResZoomField != null) resZoom = sResZoomField.getFloat(null);
+            long glTs = sBoundGlFrameTs;
+            boolean usedTs = false;
+            if (sLookupTsMethod != null && glTs > 0L) {
+                Object mk = sLookupTsMethod.invoke(null, Long.valueOf(glTs), sTsLookupOut);
+                if (mk instanceof Integer) {
+                    int kind = ((Integer) mk).intValue();
+                    resZoom = sTsLookupOut[0];
+                    teleActive = sTsLookupOut[1] > 0.5f;
+                    front = sTsLookupOut[2] > 0.5f;
+                    usedTs = true;
+                    if (!sLoggedTsSync && kind > 0) {
+                        sLoggedTsSync = true;
+                        long camTs = (sLastSensorTsField != null) ? sLastSensorTsField.getLong(null) : 0L;
+                        Log.i(TAG, "adjustTextureMatrix: SENSOR_TIMESTAMP sync active (kind=" + kind
+                                + " glTs=" + glTs + " camTs=" + camTs
+                                + " pipeLagMs=" + ((camTs - glTs) / 1000000L)
+                                + " resZoom=" + resZoom + ")");
+                    } else if (!sLoggedTsMiss && kind == 0 && sLastSensorTsField != null) {
+                        long camTs = sLastSensorTsField.getLong(null);
+                        if (camTs > 0L) {
+                            sLoggedTsMiss = true;
+                            Log.w(TAG, "adjustTextureMatrix: SENSOR_TIMESTAMP miss (glTs=" + glTs
+                                    + " camTs=" + camTs + " deltaMs=" + ((camTs - glTs) / 1000000L) + ")");
+                        }
+                    }
+                }
+            }
+            if (!usedTs) {
+                if (sFrontField != null) front = sFrontField.getBoolean(null);
+                if (sTeleField != null) teleActive = sTeleField.getBoolean(null);
+                if (sResZoomField != null) resZoom = sResZoomField.getFloat(null);
+            }
             if (sReqZoomField != null) reqZoom = sReqZoomField.getFloat(null);
             if (sGpuZoomActiveMethod != null && sDisplayZoomMethod != null) {
                 Object act = sGpuZoomActiveMethod.invoke(null);
@@ -1527,13 +1715,477 @@ public final class DadaPreviewStyle {
         return sOutMat;
     }
 
-    // ---- Native Frosted COUI Liquid Glass "Viewfinder FPS" (30fps / 60fps) Drawer Toggle ----
+    // ---- Native Frosted COUI Liquid Glass Swipe-Up Drawer Suite (Find X9/X10 10-Tile Parity) ----
+    // Row 0: Aspect ratio | Soft light | Action mode | Macro shot
+    // Row 1: Auto HDR     | Timer      | Interval shooting | Watermark (direct inline Liquid Glass menu!)
+    // Row 2: Settings     | Viewfinder FPS (30fps / 60fps — UI stays 120 Hz!)
     private static final String TAG_VF_FPS_TILE = "dada_viewfinder_fps_tile";
+    private static final String TAG_DADA_TILE_PREFIX = "dada_drawer_tile_";
+    private static final String TAG_WM_OVERLAY = "dada_inline_wm_overlay";
     private static final String PREF_FILE = "dada_cam_prefs";
     private static final String PREF_VF_FPS = "viewfinder_fps";
     private static final int ID_MENU_ITEM_ICON = 0x7f0900ea;
     private static final int ID_TAG_ROW = 0x7f0900eb;
     private static final int ID_TAG_COL = 0x7f0900e9;
+
+    // Native OplusCamera.apk resource IDs (verified in q0.smali)
+    private static final int ARR_SOFT_LIGHT_ICONS = 0x7f030160;
+    private static final int DRW_SOFT_LIGHT_FALLBACK = 0x7f0808e1;
+    private static final int ARR_ACTION_MODE_ICONS = 0x7f0300ff;
+    private static final int DRW_ACTION_MODE_FALLBACK = 0x7f0802ce;
+    private static final int ARR_MACRO_ICONS = 0x7f0300de;
+    private static final int DRW_MACRO_FALLBACK = 0x7f0802cd;
+    private static final int ARR_AUTO_HDR_ICONS = 0x7f0300a6;
+    private static final int ARR_WATERMARK_ICONS = 0x7f0301d4;
+
+    private static boolean readEnhancerBool(String methodName, boolean defVal) {
+        try {
+            Class<?> enh = Class.forName("com.oplus.ocs.camera.common.util.DadaCameraEnhancer");
+            Object v = enh.getMethod(methodName).invoke(null);
+            if (v instanceof Boolean) return ((Boolean) v).booleanValue();
+        } catch (Throwable ignored) {}
+        return defVal;
+    }
+
+    private static void writeEnhancerBool(String methodName, boolean val) {
+        try {
+            Class<?> enh = Class.forName("com.oplus.ocs.camera.common.util.DadaCameraEnhancer");
+            enh.getMethod(methodName, boolean.class).invoke(null, Boolean.valueOf(val));
+        } catch (Throwable t) {
+            Log.w(TAG, "writeEnhancerBool(" + methodName + ") err: " + t);
+        }
+    }
+
+    private static void syncWatermarkDataManager(Context ctx, String style) {
+        boolean on = (style != null && !"off".equalsIgnoreCase(style));
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                        .edit().putString(PREF_WM_STYLE, on ? style : "off").apply();
+            } catch (Throwable ignored) {}
+        }
+        try {
+            Class<?> dmCls = Class.forName("com.oplus.camera.data.DataManager");
+            Object dm = dmCls.getMethod("getInstance").invoke(null);
+            if (dm != null) {
+                Class<?> p9d = Class.forName("p9.d");
+                Class<?> dkCls = Class.forName("com.oplus.camera.data.DataKey");
+                Method putM = null;
+                for (Method m : dmCls.getMethods()) {
+                    if ("g".equals(m.getName()) && m.getParameterTypes().length == 2
+                            && dkCls.isAssignableFrom(m.getParameterTypes()[0])) {
+                        putM = m;
+                        break;
+                    }
+                }
+                if (putM != null) {
+                    putM.invoke(dm, p9d.getField("z1").get(null), on ? "on" : "off");
+                    putM.invoke(dm, p9d.getField("m1").get(null), Boolean.valueOf(on));
+                    putM.invoke(dm, p9d.getField("f2").get(null), on ? "on" : "off");
+                    putM.invoke(dm, p9d.getField("k2").get(null), on ? "on" : "off");
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "syncWatermarkDataManager err: " + t);
+        }
+        Log.i(TAG, "Watermark quick-switch -> " + (on ? style : "off"));
+    }
+
+    private static boolean isAnyWatermarkActive(Context ctx) {
+        String s = getQuickWatermarkStyle(ctx);
+        if (s != null && !"off".equalsIgnoreCase(s)) return true;
+        try {
+            Class<?> dmCls = Class.forName("com.oplus.camera.data.DataManager");
+            Object dm = dmCls.getMethod("getInstance").invoke(null);
+            if (dm != null) {
+                Class<?> p9d = Class.forName("p9.d");
+                Class<?> dkCls = Class.forName("com.oplus.camera.data.DataKey");
+                Method getM = dmCls.getMethod("b", dkCls, Object.class);
+                Object v1 = getM.invoke(dm, p9d.getField("z1").get(null), "off");
+                Object v2 = getM.invoke(dm, p9d.getField("m1").get(null), Boolean.FALSE);
+                if ("on".equalsIgnoreCase(String.valueOf(v1)) || "true".equalsIgnoreCase(String.valueOf(v2))) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static Drawable loadNativeDrawerIcon(Context ctx, int arrayId, int fallbackDrawableId, boolean active) {
+        if (ctx == null) return null;
+        if (arrayId != 0) {
+            TypedArray ta = null;
+            try {
+                ta = ctx.getResources().obtainTypedArray(arrayId);
+                int len = ta.length();
+                if (len > 0) {
+                    int idx = (active && len > 1) ? 1 : 0;
+                    Drawable d = ta.getDrawable(idx);
+                    if (d == null && len > 0) d = ta.getDrawable(0);
+                    if (d != null) return d.mutate();
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (ta != null) ta.recycle();
+            }
+        }
+        if (fallbackDrawableId != 0) {
+            try {
+                Drawable d = ctx.getDrawable(fallbackDrawableId);
+                if (d != null) return d.mutate();
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static void styleFeatureCircle(FrameLayout circle, ImageView iconIv, TextView badgeTv,
+                                           View tileRoot, Context ctx, float density,
+                                           String label, int arrayId, int fallbackId,
+                                           String fallbackGlyph, boolean active) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        int fgColor;
+        if (active) {
+            bg.setColor(0x45FF9E2C);
+            bg.setStroke(Math.max(2, Math.round(1.4f * density)), 0xDDFFB85C);
+            fgColor = 0xFFFFD8A3;
+        } else {
+            bg.setColor(0x28FFFFFF);
+            bg.setStroke(Math.max(1, Math.round(1.0f * density)), 0x5EFFFFFF);
+            fgColor = Color.WHITE;
+        }
+        circle.setBackground(bg);
+
+        Drawable dr = loadNativeDrawerIcon(ctx, arrayId, fallbackId, active);
+        if (dr != null) {
+            dr.setColorFilter(fgColor, PorterDuff.Mode.SRC_IN);
+            iconIv.setImageDrawable(dr);
+            iconIv.setVisibility(View.VISIBLE);
+            badgeTv.setVisibility(View.GONE);
+        } else {
+            iconIv.setVisibility(View.GONE);
+            badgeTv.setText(fallbackGlyph);
+            badgeTv.setTextColor(fgColor);
+            badgeTv.setVisibility(View.VISIBLE);
+        }
+        String desc = label + " " + (active ? "on" : "off");
+        tileRoot.setContentDescription(desc);
+        circle.setContentDescription(desc);
+    }
+
+    private static View buildDrawerFeatureTile(
+            final Context ctx, final float d, final int circleSz, final int circleTopM,
+            final View sample, final TextView sampleTv,
+            final String tagSuffix, final String label,
+            final int arrayId, final int fallbackId, final String fallbackGlyph,
+            final boolean initialActive, final Runnable onTap,
+            final ImageView[] outIconRef, final TextView[] outBadgeRef, final FrameLayout[] outCircleRef) {
+        final FrameLayout circle = new FrameLayout(ctx);
+        final ImageView iconIv = new ImageView(ctx);
+        final TextView badgeTv = new TextView(ctx);
+        final float slopPx = 24f * d;
+
+        final LinearLayout tile = new LinearLayout(ctx) {
+            private boolean mDownInside = false;
+
+            @Override
+            public boolean onInterceptTouchEvent(MotionEvent ev) {
+                return true;
+            }
+
+            @Override
+            public boolean onTouchEvent(MotionEvent ev) {
+                if (ev == null) return false;
+                int act = ev.getActionMasked();
+                float x = ev.getX();
+                float y = ev.getY();
+                boolean inside = (x >= -slopPx && x <= getWidth() + slopPx
+                        && y >= -slopPx && y <= getHeight() + slopPx);
+                if (act == MotionEvent.ACTION_DOWN) {
+                    mDownInside = true;
+                    circle.animate().cancel();
+                    circle.animate().scaleX(0.90f).scaleY(0.90f).setDuration(70L).start();
+                    return true;
+                } else if (act == MotionEvent.ACTION_MOVE) {
+                    if (!inside && mDownInside) {
+                        mDownInside = false;
+                        circle.animate().cancel();
+                        circle.animate().scaleX(1.0f).scaleY(1.0f).setDuration(110L).start();
+                    }
+                    return true;
+                } else if (act == MotionEvent.ACTION_UP) {
+                    boolean fire = mDownInside && inside;
+                    mDownInside = false;
+                    circle.animate().cancel();
+                    circle.animate().scaleX(1.0f).scaleY(1.0f).setDuration(140L).start();
+                    if (fire && onTap != null) {
+                        onTap.run();
+                    }
+                    return true;
+                } else if (act == MotionEvent.ACTION_CANCEL) {
+                    mDownInside = false;
+                    circle.animate().cancel();
+                    circle.animate().scaleX(1.0f).scaleY(1.0f).setDuration(110L).start();
+                    return true;
+                }
+                return true;
+            }
+
+            @Override
+            public boolean performClick() {
+                super.performClick();
+                if (onTap != null) onTap.run();
+                return true;
+            }
+        };
+        tile.setTag(TAG_DADA_TILE_PREFIX + tagSuffix);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.TOP);
+        if (sample != null) {
+            tile.setPadding(sample.getPaddingLeft(), sample.getPaddingTop(),
+                    sample.getPaddingRight(), sample.getPaddingBottom());
+        }
+        tile.setClickable(true);
+        tile.setFocusable(true);
+        tile.setClipChildren(false);
+        tile.setClipToPadding(false);
+
+        circle.setId(ID_MENU_ITEM_ICON);
+        circle.setClickable(false);
+        circle.setFocusable(false);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(circleSz, circleSz);
+        cLp.gravity = Gravity.CENTER_HORIZONTAL;
+        cLp.topMargin = circleTopM;
+
+        int iconPad = Math.round(circleSz * 0.24f);
+        iconIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iconIv.setPadding(iconPad, iconPad, iconPad, iconPad);
+        iconIv.setClickable(false);
+        circle.addView(iconIv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+
+        badgeTv.setGravity(Gravity.CENTER);
+        badgeTv.setIncludeFontPadding(false);
+        badgeTv.setClickable(false);
+        badgeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        badgeTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        circle.addView(badgeTv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+
+        tile.addView(circle, cLp);
+
+        TextView labelTv = new TextView(ctx);
+        labelTv.setText(label);
+        labelTv.setGravity(Gravity.CENTER_HORIZONTAL);
+        labelTv.setMaxLines(1);
+        labelTv.setSingleLine(true);
+        labelTv.setEllipsize(TextUtils.TruncateAt.MARQUEE);
+        labelTv.setMarqueeRepeatLimit(-1);
+        labelTv.setHorizontallyScrolling(true);
+        labelTv.setSelected(true);
+        labelTv.setClickable(false);
+        labelTv.setTextColor(0xF2FFFFFF);
+        if (sampleTv != null) {
+            labelTv.setTextSize(TypedValue.COMPLEX_UNIT_PX, sampleTv.getTextSize());
+            if (sampleTv.getTypeface() != null) {
+                labelTv.setTypeface(sampleTv.getTypeface());
+            }
+        } else {
+            labelTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.0f);
+        }
+        LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lLp.topMargin = Math.round(6f * d);
+        if (sampleTv != null && sampleTv.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            int st = ((ViewGroup.MarginLayoutParams) sampleTv.getLayoutParams()).topMargin;
+            if (st > 0) lLp.topMargin = st;
+        }
+        tile.addView(labelTv, lLp);
+
+        styleFeatureCircle(circle, iconIv, badgeTv, tile, ctx, d, label, arrayId, fallbackId, fallbackGlyph, initialActive);
+        if (outIconRef != null && outIconRef.length > 0) outIconRef[0] = iconIv;
+        if (outBadgeRef != null && outBadgeRef.length > 0) outBadgeRef[0] = badgeTv;
+        if (outCircleRef != null && outCircleRef.length > 0) outCircleRef[0] = circle;
+        return tile;
+    }
+
+    /**
+     * Direct inline COUI Liquid Glass Watermark quick-switcher overlay (Section 4, ref miuicam-watermark-menu).
+     * Tapping Watermark in the swipe-up drawer opens this inline bar directly inside OplusCamera
+     * (Off | Hasselblad | Master | Film | Settings ->) without leaving camera preview!
+     */
+    public static void showInlineWatermarkMenu(final View anchor, final Runnable onStyleChanged) {
+        if (anchor == null) return;
+        try {
+            final Activity act = unwrapActivity(anchor.getContext());
+            if (act == null || act.isFinishing()) return;
+            Window win = act.getWindow();
+            if (win == null) return;
+            final ViewGroup decor = (ViewGroup) win.getDecorView();
+            if (decor == null) return;
+
+            View existing = decor.findViewWithTag(TAG_WM_OVERLAY);
+            if (existing != null) {
+                decor.removeView(existing);
+                return;
+            }
+
+            final Context ctx = anchor.getContext();
+            final Context appCtx = ctx.getApplicationContext();
+            final float d = ctx.getResources().getDisplayMetrics().density;
+
+            final FrameLayout scrim = new FrameLayout(ctx);
+            scrim.setTag(TAG_WM_OVERLAY);
+            scrim.setBackgroundColor(0x55000000);
+            scrim.setClickable(true);
+            scrim.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    decor.removeView(scrim);
+                }
+            });
+
+            LinearLayout sheet = new LinearLayout(ctx);
+            sheet.setOrientation(LinearLayout.VERTICAL);
+            int padH = Math.round(16f * d);
+            int padV = Math.round(14f * d);
+            sheet.setPadding(padH, padV, padH, padV);
+            sheet.setClickable(true);
+
+            GradientDrawable sheetBg = new GradientDrawable();
+            sheetBg.setShape(GradientDrawable.RECTANGLE);
+            sheetBg.setCornerRadius(24f * d);
+            sheetBg.setColor(0xE81C1E24);
+            sheetBg.setStroke(Math.max(1, Math.round(1.0f * d)), 0x48FFFFFF);
+            sheet.setBackground(sheetBg);
+
+            // Header row: "Watermark" title + "Settings >" shortcut
+            LinearLayout hdr = new LinearLayout(ctx);
+            hdr.setOrientation(LinearLayout.HORIZONTAL);
+            hdr.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView titleTv = new TextView(ctx);
+            titleTv.setText("Watermark");
+            titleTv.setTextColor(Color.WHITE);
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.0f);
+            titleTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            hdr.addView(titleTv, tLp);
+
+            TextView moreTv = new TextView(ctx);
+            moreTv.setText("More settings ›");
+            moreTv.setTextColor(0xCCFFD8A3);
+            moreTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            moreTv.setPadding(Math.round(10f * d), Math.round(4f * d), Math.round(6f * d), Math.round(4f * d));
+            moreTv.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    decor.removeView(scrim);
+                    try {
+                        Class<?> utilCls = Class.forName("com.oplus.camera.util.Util");
+                        Method vm = utilCls.getMethod("V0", Activity.class, String.class, boolean.class, boolean.class, String.class);
+                        vm.invoke(null, act, "common", Boolean.FALSE, Boolean.TRUE, null);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "open watermark settings err: " + t);
+                    }
+                }
+            });
+            hdr.addView(moreTv);
+            sheet.addView(hdr, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            // Horizontal row of 4 direct COUI Watermark cards: Off | Hasselblad | Master | Film
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rLp.topMargin = Math.round(12f * d);
+
+            final String curStyle = isAnyWatermarkActive(appCtx)
+                    ? ("off".equalsIgnoreCase(getQuickWatermarkStyle(appCtx)) ? "hasselblad" : getQuickWatermarkStyle(appCtx))
+                    : "off";
+            final String[][] items = new String[][] {
+                    {"off", "Off", "No frame"},
+                    {"hasselblad", "Hasselblad", "White border"},
+                    {"master", "Master", "Dark frame"},
+                    {"film", "Film", "Corner tag"}
+            };
+
+            for (int i = 0; i < items.length; i++) {
+                final String code = items[i][0];
+                final String name = items[i][1];
+                final String sub = items[i][2];
+                boolean sel = code.equalsIgnoreCase(curStyle);
+
+                LinearLayout card = new LinearLayout(ctx);
+                card.setOrientation(LinearLayout.VERTICAL);
+                card.setGravity(Gravity.CENTER);
+                card.setPadding(Math.round(6f * d), Math.round(12f * d), Math.round(6f * d), Math.round(12f * d));
+                card.setContentDescription("Watermark " + name);
+
+                GradientDrawable cBg = new GradientDrawable();
+                cBg.setShape(GradientDrawable.RECTANGLE);
+                cBg.setCornerRadius(16f * d);
+                if (sel) {
+                    cBg.setColor(0x45FF9E2C);
+                    cBg.setStroke(Math.max(2, Math.round(1.5f * d)), 0xEEFFB85C);
+                } else {
+                    cBg.setColor(0x22FFFFFF);
+                    cBg.setStroke(Math.max(1, Math.round(0.8f * d)), 0x44FFFFFF);
+                }
+                card.setBackground(cBg);
+
+                TextView nTv = new TextView(ctx);
+                nTv.setText(name);
+                nTv.setGravity(Gravity.CENTER);
+                nTv.setSingleLine(true);
+                nTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                nTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                nTv.setTextColor(sel ? 0xFFFFD8A3 : Color.WHITE);
+                card.addView(nTv);
+
+                TextView sTv = new TextView(ctx);
+                sTv.setText(sub);
+                sTv.setGravity(Gravity.CENTER);
+                sTv.setSingleLine(true);
+                sTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+                sTv.setTextColor(sel ? 0xE0FFD8A3 : 0xAAFFFFFF);
+                LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                sLp.topMargin = Math.round(3f * d);
+                card.addView(sTv, sLp);
+
+                card.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        syncWatermarkDataManager(appCtx, code);
+                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                        if (onStyleChanged != null) onStyleChanged.run();
+                        decor.removeView(scrim);
+                    }
+                });
+
+                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                int gap = Math.round(4f * d);
+                cLp.setMargins(gap, 0, gap, 0);
+                row.addView(card, cLp);
+            }
+            sheet.addView(row, rLp);
+
+            FrameLayout.LayoutParams fLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            int sideM = Math.round(14f * d);
+            fLp.setMargins(sideM, 0, sideM, Math.round(170f * d));
+            scrim.addView(sheet, fLp);
+            decor.addView(scrim, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            Log.i(TAG, "showInlineWatermarkMenu: displayed inline COUI Watermark switcher (cur=" + curStyle + ")");
+        } catch (Throwable t) {
+            Log.w(TAG, "showInlineWatermarkMenu err: " + t);
+        }
+    }
 
     private static int readViewfinderFps(Context ctx) {
         try {
@@ -1692,10 +2344,11 @@ public final class DadaPreviewStyle {
                 }
             }, 450L);
 
-            // Remove any prior injected copy so repeated L0() rebuilds never duplicate or mis-index
+            // Remove any prior injected copies so repeated L0() rebuilds never duplicate or mis-index
             for (int i = grid.getChildCount() - 1; i >= 0; i--) {
                 View ch = grid.getChildAt(i);
-                if (ch != null && TAG_VF_FPS_TILE.equals(ch.getTag())) {
+                Object tag = (ch != null) ? ch.getTag() : null;
+                if (TAG_VF_FPS_TILE.equals(tag) || (tag instanceof String && ((String) tag).startsWith(TAG_DADA_TILE_PREFIX))) {
                     grid.removeViewAt(i);
                 }
             }
@@ -1705,8 +2358,23 @@ public final class DadaPreviewStyle {
             Context ctx = grid.getContext();
             final float d = ctx.getResources().getDisplayMetrics().density;
             int cols = Math.max(1, grid.getColumnCount());
-            int row = baseCount / cols;
-            int col = baseCount % cols;
+
+            // Snapshot native tiles & check if this is Photo mode (has "Aspect ratio" or >=3 native items)
+            java.util.ArrayList<View> nativeViews = new java.util.ArrayList<View>(baseCount);
+            boolean hasAspectRatio = false;
+            boolean hasSoftLight = false, hasAction = false, hasMacro = false, hasAutoHdr = false, hasWatermark = false;
+            for (int i = 0; i < baseCount; i++) {
+                View ch = grid.getChildAt(i);
+                nativeViews.add(ch);
+                TextView tv = findFirstTextView(ch);
+                String t = (tv != null && tv.getText() != null) ? tv.getText().toString().toLowerCase(Locale.US) : "";
+                if (t.contains("aspect") || t.contains("ratio")) hasAspectRatio = true;
+                if (t.contains("soft light")) hasSoftLight = true;
+                if (t.contains("action mode")) hasAction = true;
+                if (t.contains("macro")) hasMacro = true;
+                if (t.contains("hdr")) hasAutoHdr = true;
+                if (t.contains("watermark")) hasWatermark = true;
+            }
 
             View sample = grid.getChildAt(0);
             int tileW = Math.round(76f * d);
@@ -1737,11 +2405,135 @@ public final class DadaPreviewStyle {
             }
 
             TextView sampleTv = (sample != null) ? findFirstTextView(sample) : null;
+            final Context appCtx = ctx.getApplicationContext();
+
+            // Build the 5 missing Find X9/X10 Photo swipe-up drawer tiles using OplusCamera's own icons
+            View softLightTile = null, actionTile = null, macroTile = null, autoHdrTile = null, watermarkTile = null;
+            if (hasAspectRatio) {
+                if (!hasSoftLight) {
+                    final ImageView[] iRef = new ImageView[1];
+                    final TextView[] bRef = new TextView[1];
+                    final FrameLayout[] cRef = new FrameLayout[1];
+                    final View[] tRef = new View[1];
+                    final long[] lastMs = new long[] { 0L };
+                    softLightTile = buildDrawerFeatureTile(ctx, d, circleSz, circleTopM, sample, sampleTv,
+                            "soft_light", "Soft light", ARR_SOFT_LIGHT_ICONS, DRW_SOFT_LIGHT_FALLBACK, "SL",
+                            isSoftLightEnabled(), new Runnable() {
+                                @Override
+                                public void run() {
+                                    long now = SystemClock.uptimeMillis();
+                                    if (now - lastMs[0] < 160L) return;
+                                    lastMs[0] = now;
+                                    boolean next = !isSoftLightEnabled();
+                                    setSoftLightEnabled(next);
+                                    styleFeatureCircle(cRef[0], iRef[0], bRef[0], tRef[0], ctx, d,
+                                            "Soft light", ARR_SOFT_LIGHT_ICONS, DRW_SOFT_LIGHT_FALLBACK, "SL", next);
+                                    tRef[0].performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                                }
+                            }, iRef, bRef, cRef);
+                    tRef[0] = softLightTile;
+                }
+                if (!hasAction) {
+                    final ImageView[] iRef = new ImageView[1];
+                    final TextView[] bRef = new TextView[1];
+                    final FrameLayout[] cRef = new FrameLayout[1];
+                    final View[] tRef = new View[1];
+                    final long[] lastMs = new long[] { 0L };
+                    actionTile = buildDrawerFeatureTile(ctx, d, circleSz, circleTopM, sample, sampleTv,
+                            "action_mode", "Action mode", ARR_ACTION_MODE_ICONS, DRW_ACTION_MODE_FALLBACK, "ACT",
+                            readEnhancerBool("getActionModeEnabled", false), new Runnable() {
+                                @Override
+                                public void run() {
+                                    long now = SystemClock.uptimeMillis();
+                                    if (now - lastMs[0] < 160L) return;
+                                    lastMs[0] = now;
+                                    boolean next = !readEnhancerBool("getActionModeEnabled", false);
+                                    writeEnhancerBool("setActionModeEnabled", next);
+                                    styleFeatureCircle(cRef[0], iRef[0], bRef[0], tRef[0], ctx, d,
+                                            "Action mode", ARR_ACTION_MODE_ICONS, DRW_ACTION_MODE_FALLBACK, "ACT", next);
+                                    tRef[0].performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                                }
+                            }, iRef, bRef, cRef);
+                    tRef[0] = actionTile;
+                }
+                if (!hasMacro) {
+                    final ImageView[] iRef = new ImageView[1];
+                    final TextView[] bRef = new TextView[1];
+                    final FrameLayout[] cRef = new FrameLayout[1];
+                    final View[] tRef = new View[1];
+                    final long[] lastMs = new long[] { 0L };
+                    macroTile = buildDrawerFeatureTile(ctx, d, circleSz, circleTopM, sample, sampleTv,
+                            "macro_shot", "Macro shot", ARR_MACRO_ICONS, DRW_MACRO_FALLBACK, "MAC",
+                            readEnhancerBool("getMacroModeEnabled", false), new Runnable() {
+                                @Override
+                                public void run() {
+                                    long now = SystemClock.uptimeMillis();
+                                    if (now - lastMs[0] < 200L) return;
+                                    lastMs[0] = now;
+                                    boolean next = !readEnhancerBool("getMacroModeEnabled", false);
+                                    writeEnhancerBool("setMacroModeEnabled", next);
+                                    styleFeatureCircle(cRef[0], iRef[0], bRef[0], tRef[0], ctx, d,
+                                            "Macro shot", ARR_MACRO_ICONS, DRW_MACRO_FALLBACK, "MAC", next);
+                                    tRef[0].performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                                }
+                            }, iRef, bRef, cRef);
+                    tRef[0] = macroTile;
+                }
+                if (!hasAutoHdr) {
+                    final ImageView[] iRef = new ImageView[1];
+                    final TextView[] bRef = new TextView[1];
+                    final FrameLayout[] cRef = new FrameLayout[1];
+                    final View[] tRef = new View[1];
+                    final long[] lastMs = new long[] { 0L };
+                    autoHdrTile = buildDrawerFeatureTile(ctx, d, circleSz, circleTopM, sample, sampleTv,
+                            "auto_hdr", "Auto HDR", ARR_AUTO_HDR_ICONS, 0, "HDR",
+                            readEnhancerBool("getAutoHdrEnabled", true), new Runnable() {
+                                @Override
+                                public void run() {
+                                    long now = SystemClock.uptimeMillis();
+                                    if (now - lastMs[0] < 160L) return;
+                                    lastMs[0] = now;
+                                    boolean next = !readEnhancerBool("getAutoHdrEnabled", true);
+                                    writeEnhancerBool("setAutoHdrEnabled", next);
+                                    styleFeatureCircle(cRef[0], iRef[0], bRef[0], tRef[0], ctx, d,
+                                            "Auto HDR", ARR_AUTO_HDR_ICONS, 0, "HDR", next);
+                                    tRef[0].performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                                }
+                            }, iRef, bRef, cRef);
+                    tRef[0] = autoHdrTile;
+                }
+                if (!hasWatermark) {
+                    final ImageView[] iRef = new ImageView[1];
+                    final TextView[] bRef = new TextView[1];
+                    final FrameLayout[] cRef = new FrameLayout[1];
+                    final View[] tRef = new View[1];
+                    final long[] lastMs = new long[] { 0L };
+                    watermarkTile = buildDrawerFeatureTile(ctx, d, circleSz, circleTopM, sample, sampleTv,
+                            "watermark", "Watermark", ARR_WATERMARK_ICONS, 0, "WM",
+                            isAnyWatermarkActive(appCtx), new Runnable() {
+                                @Override
+                                public void run() {
+                                    long now = SystemClock.uptimeMillis();
+                                    if (now - lastMs[0] < 160L) return;
+                                    lastMs[0] = now;
+                                    tRef[0].performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                                    showInlineWatermarkMenu(grid, new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            boolean active = isAnyWatermarkActive(appCtx);
+                                            styleFeatureCircle(cRef[0], iRef[0], bRef[0], tRef[0], ctx, d,
+                                                    "Watermark", ARR_WATERMARK_ICONS, 0, "WM", active);
+                                        }
+                                    });
+                                }
+                            }, iRef, bRef, cRef);
+                    tRef[0] = watermarkTile;
+                }
+            }
 
             final FrameLayout circle = new FrameLayout(ctx);
             final TextView numTv = new TextView(ctx);
             final TextView unitTv = new TextView(ctx);
-            final Context appCtx = ctx.getApplicationContext();
             final float slopPx = 24f * d;
 
             final Runnable[] toggleRef = new Runnable[1];
@@ -1802,8 +2594,6 @@ public final class DadaPreviewStyle {
                 }
             };
             tile.setTag(TAG_VF_FPS_TILE);
-            tile.setTag(ID_TAG_ROW, Integer.valueOf(row));
-            tile.setTag(ID_TAG_COL, Integer.valueOf(col));
             tile.setOrientation(LinearLayout.VERTICAL);
             tile.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.TOP);
             if (sample != null) {
@@ -1900,16 +2690,62 @@ public final class DadaPreviewStyle {
                 }
             };
 
-            GridLayout.LayoutParams gLp = new GridLayout.LayoutParams(
-                    GridLayout.spec(row), GridLayout.spec(col));
-            gLp.width = tileW;
-            gLp.height = tileH;
-            gLp.setMargins(mL, mT, mR, mB);
-            tile.setVisibility(View.VISIBLE);
-            tile.setAlpha(1.0f);
-            grid.addView(tile, gLp);
-            Log.i(TAG, "ensureViewfinderFpsTile: added at row=" + row + " col=" + col
-                    + " (" + tileW + "x" + tileH + ", circle=" + circleSz + ") mode=" + curFps + "fps");
+            // Assemble final ordered GridLayout matching OPPO Find X9/X10 00:06 exact layout:
+            // Row 0: Aspect ratio | Soft light | Action mode | Macro shot
+            // Row 1: Auto HDR     | Timer      | Interval shooting | Watermark
+            // Row 2: Settings     | Viewfinder FPS
+            java.util.ArrayList<View> ordered = new java.util.ArrayList<View>(baseCount + 6);
+            if (hasAspectRatio) {
+                View aspectV = null, settingsV = null;
+                java.util.ArrayList<View> middleNative = new java.util.ArrayList<View>();
+                for (View v : nativeViews) {
+                    TextView tv = findFirstTextView(v);
+                    String t = (tv != null && tv.getText() != null) ? tv.getText().toString().toLowerCase(Locale.US) : "";
+                    if (aspectV == null && (t.contains("aspect") || t.contains("ratio"))) {
+                        aspectV = v;
+                    } else if (settingsV == null && t.contains("setting")) {
+                        settingsV = v;
+                    } else {
+                        middleNative.add(v);
+                    }
+                }
+                if (aspectV != null) ordered.add(aspectV);
+                if (softLightTile != null) ordered.add(softLightTile);
+                if (actionTile != null) ordered.add(actionTile);
+                if (macroTile != null) ordered.add(macroTile);
+                if (autoHdrTile != null) ordered.add(autoHdrTile);
+                ordered.addAll(middleNative);
+                if (watermarkTile != null) ordered.add(watermarkTile);
+                if (settingsV != null) ordered.add(settingsV);
+                ordered.add(tile);
+            } else {
+                ordered.addAll(nativeViews);
+                ordered.add(tile);
+            }
+
+            grid.removeAllViews();
+            int totalRows = (ordered.size() + cols - 1) / cols;
+            if (grid.getRowCount() < totalRows) {
+                grid.setRowCount(totalRows);
+            }
+            for (int idx = 0; idx < ordered.size(); idx++) {
+                View v = ordered.get(idx);
+                int r = idx / cols;
+                int c = idx % cols;
+                v.setTag(ID_TAG_ROW, Integer.valueOf(r));
+                v.setTag(ID_TAG_COL, Integer.valueOf(c));
+                GridLayout.LayoutParams gLp = new GridLayout.LayoutParams(
+                        GridLayout.spec(r), GridLayout.spec(c));
+                gLp.width = tileW;
+                gLp.height = tileH;
+                gLp.setMargins(mL, mT, mR, mB);
+                v.setVisibility(View.VISIBLE);
+                v.setAlpha(1.0f);
+                grid.addView(v, gLp);
+            }
+            Log.i(TAG, "ensureViewfinderFpsTile: populated " + ordered.size() + " drawer tiles ("
+                    + totalRows + " rows x " + cols + " cols, photoSuite=" + hasAspectRatio
+                    + ", fps=" + curFps + "fps)");
         } catch (Throwable t) {
             Log.w(TAG, "ensureViewfinderFpsTile err: " + t);
         }

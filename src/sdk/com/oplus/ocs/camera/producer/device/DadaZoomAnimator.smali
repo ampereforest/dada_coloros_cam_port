@@ -8,10 +8,6 @@
 
 .field private static final TAG:Ljava/lang/String; = "DadaZoomAnim"
 
-.field private static final ZOOM_IN_HOLD_MAX_MS:J = 0x352L
-
-.field private static final ZOOM_OUT_WAIT_MAX_MS:J = 0x3b6L
-
 .field private static sActiveCam:Lcom/oplus/ocs/camera/producer/device/Camera2Impl;
 
 .field private static sAnimHandler:Landroid/os/Handler;
@@ -24,8 +20,6 @@
 
 .field private static volatile sDurationMs:J
 
-.field private static volatile sHoldUntilMs:J
-
 .field private static volatile sLastHalRatio:F
 
 .field private static sLastRequestMs:J
@@ -34,8 +28,6 @@
 
 .field private static sPendingStep:Ljava/lang/Runnable;
 
-.field private static volatile sPendingUncrop:Z
-
 .field private static volatile sStartRatio:F
 
 .field private static volatile sStartTimeMs:J
@@ -43,18 +35,6 @@
 .field private static sStepCount:I
 
 .field private static volatile sTargetRatio:F
-
-.field private static volatile sUncropArmedMs:J
-
-.field private static volatile sUncropDurMs:J
-
-.field private static volatile sUncropFrom:F
-
-.field private static volatile sUncropStartMs:J
-
-.field private static volatile sUncropTarget:F
-
-.field private static volatile sZoomInHold:Z
 
 
 # direct methods
@@ -215,76 +195,52 @@
 .end method
 
 .method static constructor <clinit>()V
-    .registers 6
+    .registers 5
 
-    .line 29
+    .line 28
     const/4 v0, 0x0
 
     sput-boolean v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
 
     .line 30
-    sput-boolean v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sZoomInHold:Z
-
-    .line 31
-    sput-boolean v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
-
-    .line 33
     const/high16 v1, 0x3f800000    # 1.0f
 
     sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStartRatio:F
 
-    .line 34
+    .line 31
     sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
 
-    .line 35
+    .line 32
     sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
 
-    .line 36
+    .line 33
     sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
 
-    .line 37
-    const-wide/16 v2, 0x0
+    .line 34
+    const-wide/16 v1, 0x0
 
-    sput-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStartTimeMs:J
+    sput-wide v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStartTimeMs:J
+
+    .line 35
+    const-wide/16 v3, 0xb9
+
+    sput-wide v3, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sDurationMs:J
+
+    .line 37
+    sput-wide v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sNextTickMs:J
 
     .line 38
-    const-wide/16 v4, 0xc3
-
-    sput-wide v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sDurationMs:J
+    sput-wide v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastRequestMs:J
 
     .line 39
-    sput-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sHoldUntilMs:J
-
-    .line 42
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropFrom:F
-
-    .line 43
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropTarget:F
-
-    .line 44
-    sput-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropArmedMs:J
-
-    .line 45
-    sput-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropStartMs:J
-
-    .line 46
-    sput-wide v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropDurMs:J
-
-    .line 48
-    sput-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sNextTickMs:J
-
-    .line 49
-    sput-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastRequestMs:J
-
-    .line 50
     const/4 v1, 0x0
 
     sput-object v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sActiveCam:Lcom/oplus/ocs/camera/producer/device/Camera2Impl;
 
-    .line 51
+    .line 40
     sput-object v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCallbackHandler:Landroid/os/Handler;
 
-    .line 52
+    .line 41
     sput v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStepCount:I
 
     return-void
@@ -293,16 +249,16 @@
 .method private constructor <init>()V
     .registers 1
 
-    .line 54
+    .line 43
     invoke-direct {p0}, Ljava/lang/Object;-><init>()V
 
     return-void
 .end method
 
 .method public static cancel()V
-    .registers 3
+    .registers 2
 
-    .line 143
+    .line 67
     sget-object v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
 
     if-eqz v0, :cond_f
@@ -311,49 +267,38 @@
 
     if-eqz v0, :cond_f
 
-    .line 144
+    .line 68
     sget-object v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
 
     sget-object v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingStep:Ljava/lang/Runnable;
 
     invoke-virtual {v0, v1}, Landroid/os/Handler;->removeCallbacks(Ljava/lang/Runnable;)V
 
-    .line 146
+    .line 70
     :cond_f
     const/4 v0, 0x0
 
     sput-object v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingStep:Ljava/lang/Runnable;
 
-    .line 147
+    .line 71
     const/4 v1, 0x0
 
     sput-boolean v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
 
-    .line 148
-    sput-boolean v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sZoomInHold:Z
-
-    .line 149
-    sput-boolean v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
-
-    .line 150
-    const-wide/16 v1, 0x0
-
-    sput-wide v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropStartMs:J
-
-    .line 151
+    .line 72
     sput-object v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sActiveCam:Lcom/oplus/ocs/camera/producer/device/Camera2Impl;
 
-    .line 152
+    .line 73
     sput-object v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCallbackHandler:Landroid/os/Handler;
 
-    .line 153
+    .line 74
     return-void
 .end method
 
 .method private static clampZoom(F)F
     .registers 3
 
-    .line 374
+    .line 261
     const v0, 0x3f19999a    # 0.6f
 
     cmpg-float v1, p0, v0
@@ -362,7 +307,7 @@
 
     return v0
 
-    .line 375
+    .line 262
     :cond_8
     const/high16 v0, 0x41200000    # 10.0f
 
@@ -372,7 +317,7 @@
 
     return v0
 
-    .line 376
+    .line 263
     :cond_f
     return p0
 .end method
@@ -380,358 +325,50 @@
 .method public static getDisplayZoomRatio()F
     .registers 1
 
-    .line 81
-    const/high16 v0, -0x40800000    # -1.0f
-
-    invoke-static {v0}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->getDisplayZoomRatioForRes(F)F
-
-    move-result v0
+    .line 59
+    sget v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
 
     return v0
 .end method
 
 .method public static getDisplayZoomRatioForRes(F)F
-    .registers 12
+    .registers 2
 
-    .line 89
-    invoke-static {}, Landroid/os/SystemClock;->uptimeMillis()J
+    .line 63
+    const/high16 v0, 0x3f000000    # 0.5f
 
-    move-result-wide v0
+    cmpl-float v0, p0, v0
 
-    .line 91
-    sget-boolean v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
+    if-lez v0, :cond_7
 
-    const/high16 v3, 0x3f000000    # 0.5f
+    goto :goto_9
 
-    const/4 v4, 0x0
+    :cond_7
+    sget p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
 
-    const-wide/16 v5, 0x0
-
-    if-eqz v2, :cond_a6
-
-    .line 92
-    sget v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropFrom:F
-
-    .line 93
-    sget v7, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropTarget:F
-
-    .line 94
-    sget-wide v8, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropStartMs:J
-
-    .line 95
-    cmp-long v10, v8, v5
-
-    if-nez v10, :cond_8f
-
-    .line 96
-    sget-wide v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropArmedMs:J
-
-    sub-long v5, v0, v5
-
-    const-wide/16 v8, 0x3b6
-
-    cmp-long v5, v5, v8
-
-    if-lez v5, :cond_24
-
-    .line 97
-    sput-boolean v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
-
-    .line 98
-    return v7
-
-    .line 101
-    :cond_24
-    cmpl-float v3, p0, v3
-
-    if-lez v3, :cond_8a
-
-    const v4, 0x3f747ae1    # 0.955f
-
-    mul-float/2addr v4, v2
-
-    cmpg-float v4, p0, v4
-
-    if-gez v4, :cond_8a
-
-    .line 102
-    sput-wide v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropStartMs:J
-
-    .line 103
-    invoke-static {p0}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
-
-    move-result p0
-
-    invoke-static {v2}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
-
-    move-result v3
-
-    .line 104
-    invoke-static {v7}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
-
-    move-result v4
-
-    sget-wide v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropDurMs:J
-
-    sget-wide v7, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropArmedMs:J
-
-    sub-long/2addr v0, v7
-
-    new-instance v7, Ljava/lang/StringBuilder;
-
-    invoke-direct {v7}, Ljava/lang/StringBuilder;-><init>()V
-
-    const-string v8, "uncrop latch: resZoom="
-
-    invoke-virtual {v7, v8}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object v7
-
-    invoke-virtual {v7, p0}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    const-string v7, " easing "
-
-    invoke-virtual {p0, v7}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    invoke-virtual {p0, v3}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    const-string v3, " -> "
-
-    invoke-virtual {p0, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    invoke-virtual {p0, v4}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    const-string v3, " over "
-
-    invoke-virtual {p0, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    invoke-virtual {p0, v5, v6}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    const-string v3, "ms (wait="
-
-    invoke-virtual {p0, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    invoke-virtual {p0, v0, v1}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    const-string v0, "ms)"
-
-    invoke-virtual {p0, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    invoke-virtual {p0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
-
-    move-result-object p0
-
-    .line 103
-    const-string v0, "DadaZoomAnim"
-
-    invoke-static {v0, p0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-
-    .line 106
-    return v2
-
-    .line 108
-    :cond_8a
-    if-lez v3, :cond_8d
-
-    goto :goto_8e
-
-    :cond_8d
-    move p0, v2
-
-    :goto_8e
-    return p0
-
-    .line 110
-    :cond_8f
-    sub-long/2addr v0, v8
-
-    .line 111
-    sget-wide v8, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropDurMs:J
-
-    .line 112
-    cmp-long p0, v8, v5
-
-    if-lez p0, :cond_a3
-
-    cmp-long p0, v0, v8
-
-    if-ltz p0, :cond_9b
-
-    goto :goto_a3
-
-    .line 116
-    :cond_9b
-    long-to-float p0, v0
-
-    long-to-float v0, v8
-
-    div-float/2addr p0, v0
-
-    .line 117
-    invoke-static {v2, v7, p0}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->interpSmoothLog(FFF)F
-
-    move-result p0
-
-    return p0
-
-    .line 113
-    :cond_a3
-    :goto_a3
-    sput-boolean v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
-
-    .line 114
-    return v7
-
-    .line 120
-    :cond_a6
-    sget-boolean v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
-
-    if-eqz v2, :cond_d0
-
-    .line 121
-    sget-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sDurationMs:J
-
-    .line 122
-    cmp-long p0, v2, v5
-
-    if-gtz p0, :cond_b3
-
-    sget p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
-
-    return p0
-
-    .line 123
-    :cond_b3
-    sget-wide v7, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStartTimeMs:J
-
-    sub-long/2addr v0, v7
-
-    .line 124
-    cmp-long p0, v0, v5
-
-    if-gtz p0, :cond_bd
-
-    sget p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStartRatio:F
-
-    return p0
-
-    .line 125
-    :cond_bd
-    cmp-long p0, v0, v2
-
-    if-ltz p0, :cond_c4
-
-    sget p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
-
-    return p0
-
-    .line 126
-    :cond_c4
-    long-to-float p0, v0
-
-    long-to-float v0, v2
-
-    div-float/2addr p0, v0
-
-    .line 127
-    sget v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStartRatio:F
-
-    sget v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
-
-    invoke-static {v0, v1, p0}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->interpSmoothLog(FFF)F
-
-    move-result p0
-
-    return p0
-
-    .line 130
-    :cond_d0
-    sget-boolean v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sZoomInHold:Z
-
-    if-eqz v2, :cond_ed
-
-    .line 131
-    sget v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
-
-    .line 132
-    sget-wide v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sHoldUntilMs:J
-
-    cmp-long v0, v0, v5
-
-    if-gtz v0, :cond_ea
-
-    cmpl-float v0, p0, v3
-
-    if-lez v0, :cond_e9
-
-    const v0, 0x3f79999a    # 0.975f
-
-    mul-float/2addr v0, v2
-
-    cmpl-float p0, p0, v0
-
-    if-ltz p0, :cond_e9
-
-    goto :goto_ea
-
-    .line 136
-    :cond_e9
-    return v2
-
-    .line 133
-    :cond_ea
-    :goto_ea
-    sput-boolean v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sZoomInHold:Z
-
-    .line 134
-    return v2
-
-    .line 139
-    :cond_ed
-    sget p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
-
+    :goto_9
     return p0
 .end method
 
 .method private static interpSmoothLog(FFF)F
     .registers 11
 
-    .line 380
+    .line 267
     float-to-double v0, p2
 
-    .line 381
+    .line 268
     const-wide/high16 v2, 0x3ff0000000000000L    # 1.0
 
     sub-double v4, v2, v0
 
-    .line 382
+    .line 269
     mul-double v6, v4, v4
 
     mul-double/2addr v6, v4
 
     sub-double v4, v2, v6
 
-    .line 383
+    .line 270
     const-wide v6, 0x400921fb54442d18L    # Math.PI
 
     mul-double/2addr v0, v6
@@ -746,18 +383,18 @@
 
     mul-double/2addr v2, v0
 
-    .line 384
-    const-wide v0, 0x3fe70a3d70a3d70aL    # 0.72
+    .line 271
+    const-wide v0, 0x3fe4cccccccccccdL    # 0.65
 
     mul-double/2addr v4, v0
 
-    const-wide v0, 0x3fd1eb851eb851ecL    # 0.28
+    const-wide v0, 0x3fd6666666666666L    # 0.35
 
     mul-double/2addr v2, v0
 
     add-double/2addr v4, v2
 
-    .line 385
+    .line 272
     float-to-double v0, p0
 
     float-to-double p0, p1
@@ -770,7 +407,7 @@
 
     mul-double/2addr v0, p0
 
-    .line 386
+    .line 273
     double-to-float p0, v0
 
     invoke-static {p0}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->clampZoom(F)F
@@ -783,1003 +420,677 @@
 .method public static isAnimating()Z
     .registers 1
 
-    .line 57
+    .line 46
     sget-boolean v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
 
     return v0
 .end method
 
 .method public static isGpuZoomActive()Z
-    .registers 9
+    .registers 1
 
-    .line 61
+    .line 55
+    const/4 v0, 0x0
+
+    return v0
+.end method
+
+.method public static onPreviewZoomRequest(Lcom/oplus/ocs/camera/producer/device/Camera2Impl;FLandroid/os/Handler;)F
+    .registers 15
+
+    .line 98
+    if-eqz p0, :cond_1ce
+
+    invoke-virtual {p0}, Lcom/oplus/ocs/camera/producer/device/Camera2Impl;->dadaCanAnimateZoom()Z
+
+    move-result v0
+
+    if-nez v0, :cond_a
+
+    goto/16 :goto_1ce
+
+    .line 108
+    :cond_a
+    invoke-static {p1}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->clampZoom(F)F
+
+    move-result p1
+
+    .line 109
     invoke-static {}, Landroid/os/SystemClock;->uptimeMillis()J
 
     move-result-wide v0
 
-    .line 62
-    sget-boolean v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
+    .line 110
+    sget-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastRequestMs:J
 
-    const/4 v3, 0x1
+    sub-long v2, v0, v2
 
-    if-eqz v2, :cond_a
+    .line 111
+    sput-wide v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastRequestMs:J
 
-    return v3
+    .line 114
+    sget-boolean v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
 
-    .line 63
-    :cond_a
-    sget-boolean v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sZoomInHold:Z
+    if-eqz v4, :cond_32
 
-    const/4 v4, 0x0
+    sget-object v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sActiveCam:Lcom/oplus/ocs/camera/producer/device/Camera2Impl;
 
-    if-eqz v2, :cond_18
+    if-ne v4, p0, :cond_32
 
-    .line 64
-    sget-wide v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sHoldUntilMs:J
+    sget v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
 
-    cmp-long v2, v0, v5
+    sub-float v4, p1, v4
 
-    if-gtz v2, :cond_16
+    invoke-static {v4}, Ljava/lang/Math;->abs(F)F
 
-    return v3
+    move-result v4
 
-    .line 65
-    :cond_16
-    sput-boolean v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sZoomInHold:Z
+    const v5, 0x3b03126f    # 0.002f
 
-    .line 67
-    :cond_18
-    sget-boolean v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
+    cmpg-float v4, v4, v5
 
-    if-eqz v2, :cond_3b
+    if-gez v4, :cond_32
 
-    .line 68
-    sget-wide v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropStartMs:J
+    .line 115
+    sget p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
 
-    .line 69
-    const-wide/16 v7, 0x0
+    return p0
 
-    cmp-long v2, v5, v7
+    .line 118
+    :cond_32
+    sget v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
 
-    if-nez v2, :cond_31
+    .line 119
+    const v5, 0x3f19999a    # 0.6f
 
-    .line 70
-    sget-wide v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropArmedMs:J
+    cmpg-float v5, v4, v5
 
-    sub-long/2addr v0, v5
-
-    const-wide/16 v5, 0x3b6
-
-    cmp-long v0, v0, v5
-
-    if-gtz v0, :cond_2e
-
-    return v3
-
-    .line 71
-    :cond_2e
-    sput-boolean v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
-
-    goto :goto_3b
-
-    .line 73
-    :cond_31
-    sub-long/2addr v0, v5
-
-    sget-wide v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropDurMs:J
-
-    cmp-long v0, v0, v5
-
-    if-gtz v0, :cond_39
-
-    return v3
-
-    .line 74
-    :cond_39
-    sput-boolean v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
-
-    .line 77
-    :cond_3b
-    :goto_3b
-    return v4
-.end method
-
-.method public static onPreviewZoomRequest(Lcom/oplus/ocs/camera/producer/device/Camera2Impl;FLandroid/os/Handler;)F
-    .registers 21
-
-    .line 178
-    move-object/from16 v0, p0
-
-    if-eqz v0, :cond_26d
-
-    invoke-virtual {v0}, Lcom/oplus/ocs/camera/producer/device/Camera2Impl;->dadaCanAnimateZoom()Z
-
-    move-result v1
-
-    if-nez v1, :cond_c
-
-    goto/16 :goto_26d
-
-    .line 188
-    :cond_c
-    invoke-static/range {p1 .. p1}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->clampZoom(F)F
-
-    move-result v1
-
-    .line 189
-    invoke-static {}, Landroid/os/SystemClock;->uptimeMillis()J
-
-    move-result-wide v2
-
-    .line 190
-    sget-wide v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastRequestMs:J
-
-    sub-long v4, v2, v4
-
-    .line 191
-    sput-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastRequestMs:J
-
-    .line 194
-    sget-boolean v6, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
-
-    if-nez v6, :cond_22
-
-    sget-boolean v6, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
-
-    if-eqz v6, :cond_38
-
-    :cond_22
-    sget-object v6, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sActiveCam:Lcom/oplus/ocs/camera/producer/device/Camera2Impl;
-
-    if-ne v6, v0, :cond_38
-
-    sget v6, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
-
-    sub-float v6, v1, v6
-
-    invoke-static {v6}, Ljava/lang/Math;->abs(F)F
-
-    move-result v6
-
-    const v7, 0x3b03126f    # 0.002f
-
-    cmpg-float v6, v6, v7
-
-    if-gez v6, :cond_38
-
-    .line 195
-    sget v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
-
-    return v0
-
-    .line 198
-    :cond_38
-    sget-boolean v6, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
-
-    if-nez v6, :cond_44
-
-    sget-boolean v6, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
-
-    if-eqz v6, :cond_41
-
-    goto :goto_44
-
-    :cond_41
-    sget v6, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
-
-    goto :goto_48
-
-    :cond_44
-    :goto_44
-    invoke-static {}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->getDisplayZoomRatio()F
-
-    move-result v6
-
-    .line 199
-    :goto_48
-    const v7, 0x3f19999a    # 0.6f
-
-    cmpg-float v7, v6, v7
-
-    if-ltz v7, :cond_55
-
-    const/high16 v7, 0x41200000    # 10.0f
-
-    cmpl-float v7, v6, v7
-
-    if-lez v7, :cond_57
-
-    .line 200
-    :cond_55
     const/high16 v6, 0x3f800000    # 1.0f
 
-    .line 202
-    :cond_57
-    sub-float v7, v1, v6
+    if-ltz v5, :cond_43
 
-    invoke-static {v7}, Ljava/lang/Math;->abs(F)F
+    const/high16 v5, 0x41200000    # 10.0f
 
-    move-result v7
+    cmpl-float v5, v4, v5
 
-    .line 205
-    const v8, 0x3c75c28f    # 0.015f
+    if-lez v5, :cond_44
 
-    cmpg-float v8, v7, v8
+    .line 120
+    :cond_43
+    move v4, v6
 
-    if-ltz v8, :cond_263
+    .line 122
+    :cond_44
+    sub-float v5, p1, v4
 
-    const v8, 0x3df5c28f    # 0.12f
+    invoke-static {v5}, Ljava/lang/Math;->abs(F)F
 
-    cmpg-float v8, v7, v8
+    move-result v5
 
-    if-gez v8, :cond_73
+    .line 125
+    const v7, 0x3c75c28f    # 0.015f
 
-    const-wide/16 v8, 0x3c
+    cmpg-float v7, v5, v7
 
-    cmp-long v4, v4, v8
+    if-ltz v7, :cond_1c4
 
-    if-gtz v4, :cond_73
+    const v7, 0x3df5c28f    # 0.12f
 
-    goto/16 :goto_263
+    cmpg-float v5, v5, v7
 
-    .line 213
-    :cond_73
+    if-gez v5, :cond_60
+
+    const-wide/16 v7, 0x3c
+
+    cmp-long v2, v2, v7
+
+    if-gtz v2, :cond_60
+
+    goto/16 :goto_1c4
+
+    .line 133
+    :cond_60
     invoke-static {}, Landroid/os/Looper;->myLooper()Landroid/os/Looper;
 
-    move-result-object v4
+    move-result-object v2
 
-    .line 214
-    if-nez v4, :cond_83
+    .line 134
+    if-nez v2, :cond_70
 
-    .line 215
+    .line 135
     invoke-static {}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->cancel()V
 
-    .line 216
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
+    .line 136
+    sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
 
-    .line 217
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
+    .line 137
+    sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
 
-    .line 218
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
+    .line 138
+    sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
 
-    .line 219
-    return v1
+    .line 139
+    return p1
 
-    .line 222
-    :cond_83
-    sget-object v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
+    .line 142
+    :cond_70
+    sget-object v3, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
 
-    if-eqz v5, :cond_9f
+    if-eqz v3, :cond_8c
 
-    sget-object v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
+    sget-object v3, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
 
-    invoke-virtual {v5}, Landroid/os/Handler;->getLooper()Landroid/os/Looper;
+    invoke-virtual {v3}, Landroid/os/Handler;->getLooper()Landroid/os/Looper;
 
-    move-result-object v5
+    move-result-object v3
 
-    if-eq v5, v4, :cond_90
+    if-eq v3, v2, :cond_7d
 
-    goto :goto_9f
+    goto :goto_8c
 
-    .line 225
-    :cond_90
-    sget-object v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingStep:Ljava/lang/Runnable;
+    .line 145
+    :cond_7d
+    sget-object v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingStep:Ljava/lang/Runnable;
 
-    if-eqz v4, :cond_a9
+    if-eqz v2, :cond_96
 
-    .line 226
-    sget-object v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
+    .line 146
+    sget-object v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
 
-    sget-object v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingStep:Ljava/lang/Runnable;
+    sget-object v3, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingStep:Ljava/lang/Runnable;
 
-    invoke-virtual {v4, v5}, Landroid/os/Handler;->removeCallbacks(Ljava/lang/Runnable;)V
+    invoke-virtual {v2, v3}, Landroid/os/Handler;->removeCallbacks(Ljava/lang/Runnable;)V
 
-    .line 227
-    const/4 v4, 0x0
+    .line 147
+    const/4 v2, 0x0
 
-    sput-object v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingStep:Ljava/lang/Runnable;
+    sput-object v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingStep:Ljava/lang/Runnable;
 
-    goto :goto_a9
+    goto :goto_96
 
-    .line 223
-    :cond_9f
-    :goto_9f
+    .line 143
+    :cond_8c
+    :goto_8c
     invoke-static {}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->cancel()V
 
-    .line 224
-    new-instance v5, Landroid/os/Handler;
+    .line 144
+    new-instance v3, Landroid/os/Handler;
 
-    invoke-direct {v5, v4}, Landroid/os/Handler;-><init>(Landroid/os/Looper;)V
+    invoke-direct {v3, v2}, Landroid/os/Handler;-><init>(Landroid/os/Looper;)V
 
-    sput-object v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
+    sput-object v3, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
 
-    .line 230
-    :cond_a9
-    :goto_a9
-    cmpg-float v4, v1, v6
+    .line 154
+    :cond_96
+    :goto_96
+    const v2, 0x3ff33333    # 1.9f
 
-    const/4 v5, 0x0
+    cmpl-float v3, v4, v2
 
-    const/4 v8, 0x1
+    const/4 v5, 0x1
 
-    if-gez v4, :cond_b1
+    const v7, 0x3f866666    # 1.05f
 
-    move v4, v8
+    const v8, 0x3f266666    # 0.65f
 
-    goto :goto_b2
+    const/high16 v9, 0x40200000    # 2.5f
 
-    :cond_b1
-    move v4, v5
+    if-ltz v3, :cond_b4
 
-    .line 231
-    :goto_b2
-    const/high16 v9, 0x40100000    # 2.25f
+    cmpg-float v3, v4, v9
 
-    cmpg-float v10, v6, v9
+    if-gez v3, :cond_b4
 
-    const/high16 v11, 0x40200000    # 2.5f
+    cmpl-float v3, p1, v9
 
-    if-gez v10, :cond_c0
+    if-ltz v3, :cond_b4
 
-    cmpl-float v10, v1, v11
+    const/high16 v3, 0x40300000    # 2.75f
+
+    cmpg-float v3, p1, v3
+
+    if-lez v3, :cond_e1
+
+    :cond_b4
+    cmpl-float v3, v4, v9
+
+    if-ltz v3, :cond_c0
+
+    cmpl-float v10, p1, v2
 
     if-ltz v10, :cond_c0
 
-    move v10, v8
+    cmpg-float v10, p1, v9
 
-    goto :goto_c1
+    if-ltz v10, :cond_e1
 
     :cond_c0
-    move v10, v5
+    cmpg-float v10, v4, v7
 
-    .line 232
-    :goto_c1
-    cmpl-float v11, v6, v11
-
-    if-ltz v11, :cond_cb
-
-    cmpg-float v9, v1, v9
-
-    if-gez v9, :cond_cb
-
-    move v9, v8
-
-    goto :goto_cc
-
-    :cond_cb
-    move v9, v5
-
-    .line 233
-    :goto_cc
     const v11, 0x3f733333    # 0.95f
 
-    cmpg-float v12, v6, v11
+    if-gtz v10, :cond_cf
 
-    if-gez v12, :cond_d7
+    cmpl-float v10, v4, v11
 
-    cmpl-float v12, v1, v11
+    if-ltz v10, :cond_cf
 
-    if-gez v12, :cond_df
+    cmpg-float v10, p1, v8
 
-    :cond_d7
-    cmpl-float v12, v6, v11
+    if-lez v10, :cond_e1
 
-    if-ltz v12, :cond_e1
+    :cond_cf
+    cmpg-float v10, v4, v8
 
-    cmpg-float v11, v1, v11
+    if-gtz v10, :cond_db
 
-    if-gez v11, :cond_e1
+    cmpl-float v10, p1, v11
 
-    :cond_df
-    move v11, v8
+    if-ltz v10, :cond_db
 
-    goto :goto_e2
+    cmpg-float v10, p1, v7
+
+    if-lez v10, :cond_e1
+
+    :cond_db
+    if-ltz v3, :cond_e3
+
+    cmpg-float v3, p1, v8
+
+    if-gtz v3, :cond_e3
 
     :cond_e1
-    move v11, v5
+    move v3, v5
 
-    .line 234
-    :goto_e2
-    if-nez v10, :cond_eb
+    goto :goto_e4
 
-    if-nez v9, :cond_eb
+    :cond_e3
+    const/4 v3, 0x0
 
-    if-eqz v11, :cond_e9
+    .line 161
+    :goto_e4
+    const-string v10, " -> "
 
-    goto :goto_eb
+    const-string v11, "DadaZoomAnim"
 
-    :cond_e9
-    move v12, v5
+    if-eqz v3, :cond_11a
 
-    goto :goto_ec
+    .line 162
+    invoke-static {}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->cancel()V
 
-    :cond_eb
-    :goto_eb
-    move v12, v8
+    .line 163
+    sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
 
-    .line 237
-    :goto_ec
-    const-wide/16 v13, 0xeb
+    .line 164
+    sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
 
-    const-wide/16 v15, 0xc3
+    .line 165
+    sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
 
-    const v17, 0x3f99999a    # 1.2f
+    .line 166
+    invoke-static {v4}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
 
-    if-eqz v10, :cond_fc
+    move-result p0
 
-    .line 238
-    cmpl-float v7, v7, v17
+    invoke-static {p1}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
 
-    if-ltz v7, :cond_fa
+    move-result p2
 
-    goto :goto_11c
+    new-instance v0, Ljava/lang/StringBuilder;
 
-    :cond_fa
-    move-wide v13, v15
+    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
 
-    goto :goto_11c
+    const-string v1, "direct-optical "
 
-    .line 239
-    :cond_fc
-    if-eqz v9, :cond_106
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
-    .line 240
-    cmpl-float v7, v7, v17
+    move-result-object v0
 
-    if-ltz v7, :cond_104
+    invoke-virtual {v0, p0}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
 
-    const-wide/16 v15, 0xe1
+    move-result-object p0
 
-    :cond_104
-    move-wide v13, v15
+    invoke-virtual {p0, v10}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
-    goto :goto_11c
+    move-result-object p0
 
-    .line 241
-    :cond_106
-    if-eqz v11, :cond_110
+    invoke-virtual {p0, p2}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
 
-    .line 242
-    cmpl-float v7, v7, v17
+    move-result-object p0
 
-    if-ltz v7, :cond_10d
+    invoke-virtual {p0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
 
-    goto :goto_11c
+    move-result-object p0
 
-    :cond_10d
-    const-wide/16 v13, 0xc8
+    invoke-static {v11, p0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
 
-    goto :goto_11c
+    .line 167
+    return p1
 
-    .line 243
-    :cond_110
-    const v9, 0x3ecccccd    # 0.4f
-
-    cmpl-float v7, v7, v9
-
-    if-ltz v7, :cond_11a
-
-    .line 244
-    const-wide/16 v13, 0xb9
-
-    goto :goto_11c
-
-    .line 246
+    .line 175
     :cond_11a
-    const-wide/16 v13, 0x78
+    nop
 
-    .line 249
-    :goto_11c
-    sput-object v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sActiveCam:Lcom/oplus/ocs/camera/producer/device/Camera2Impl;
+    .line 176
+    cmpl-float v3, v4, v9
 
-    .line 250
-    sput-object p2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCallbackHandler:Landroid/os/Handler;
+    if-ltz v3, :cond_126
 
-    .line 251
-    sput v6, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStartRatio:F
+    cmpg-float v2, p1, v2
 
-    .line 252
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
+    if-gez v2, :cond_126
 
-    .line 253
-    sput-wide v13, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sDurationMs:J
+    .line 177
+    const/high16 v6, 0x40000000    # 2.0f
 
-    .line 254
-    sput-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStartTimeMs:J
+    goto :goto_130
 
-    .line 255
-    sput-boolean v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sZoomInHold:Z
+    .line 178
+    :cond_126
+    cmpg-float v2, v4, v8
 
-    .line 256
-    sput-boolean v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
+    if-gtz v2, :cond_12f
 
-    .line 257
-    const-wide/16 v9, 0x0
+    cmpl-float v2, p1, v7
 
-    sput-wide v9, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropStartMs:J
+    if-lez v2, :cond_12f
 
-    .line 262
-    const-string v0, "ms firstHal="
+    .line 179
+    goto :goto_130
 
-    const-string v7, " dur="
+    .line 182
+    :cond_12f
+    move v6, v4
 
-    const-string v11, " -> "
+    :goto_130
+    sub-float v2, p1, v6
 
-    const-string v15, "start "
-
-    move/from16 p1, v5
-
-    const-string v5, "DadaZoomAnim"
-
-    if-eqz v4, :cond_197
-
-    div-float v16, v6, v1
-
-    const/high16 v17, 0x40600000    # 3.5f
-
-    cmpg-float v16, v16, v17
-
-    if-gtz v16, :cond_197
-
-    .line 263
-    sput-boolean p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
-
-    .line 264
-    sput-boolean v8, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
-
-    .line 265
-    sput v6, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropFrom:F
-
-    .line 266
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropTarget:F
-
-    .line 267
-    sput-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropArmedMs:J
-
-    .line 268
-    sput-wide v9, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropStartMs:J
-
-    .line 269
-    sput-wide v13, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sUncropDurMs:J
-
-    .line 270
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
-
-    .line 271
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
-
-    .line 272
-    invoke-static {v6}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
+    invoke-static {v2}, Ljava/lang/Math;->abs(F)F
 
     move-result v2
 
-    invoke-static {v1}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
+    .line 183
+    const v3, 0x3f99999a    # 1.2f
 
-    move-result v3
+    cmpl-float v3, v2, v3
 
-    .line 273
-    invoke-static {v1}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
+    if-ltz v3, :cond_140
 
-    move-result v4
+    const-wide/16 v2, 0xc8
 
-    new-instance v6, Ljava/lang/StringBuilder;
+    goto :goto_14c
 
-    invoke-direct {v6}, Ljava/lang/StringBuilder;-><init>()V
+    :cond_140
+    const v3, 0x3ecccccd    # 0.4f
 
-    invoke-virtual {v6, v15}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    cmpl-float v2, v2, v3
 
-    move-result-object v6
+    if-ltz v2, :cond_14a
 
-    invoke-virtual {v6, v2}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
+    const-wide/16 v2, 0xb9
 
-    move-result-object v2
+    goto :goto_14c
 
-    invoke-virtual {v2, v11}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    :cond_14a
+    const-wide/16 v2, 0x78
 
-    move-result-object v2
+    .line 185
+    :goto_14c
+    sput-object p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sActiveCam:Lcom/oplus/ocs/camera/producer/device/Camera2Impl;
 
-    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
+    .line 186
+    sput-object p2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCallbackHandler:Landroid/os/Handler;
 
-    move-result-object v2
+    .line 187
+    sput v6, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStartRatio:F
 
-    invoke-virtual {v2, v7}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    .line 188
+    sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
 
-    move-result-object v2
+    .line 189
+    sput-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sDurationMs:J
 
-    invoke-virtual {v2, v13, v14}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
+    .line 190
+    sput-wide v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStartTimeMs:J
 
-    move-result-object v2
+    .line 191
+    sput-boolean v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
 
-    invoke-virtual {v2, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    .line 192
+    const-wide/16 v7, 0x10
 
-    move-result-object v0
+    add-long/2addr v0, v7
 
-    invoke-virtual {v0, v4}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
+    sput-wide v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sNextTickMs:J
 
-    move-result-object v0
+    .line 193
+    sput v5, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStepCount:I
 
-    const-string v2, " [synced-uncrop]"
+    .line 195
+    cmpl-float p0, v6, v4
 
-    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    if-eqz p0, :cond_166
 
-    move-result-object v0
+    goto :goto_16d
 
-    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    :cond_166
+    const p0, 0x3e0f5c29    # 0.14f
 
-    move-result-object v0
-
-    .line 272
-    invoke-static {v5, v0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-
-    .line 274
-    return v1
-
-    .line 280
-    :cond_197
-    if-nez v4, :cond_1f6
-
-    if-eqz v12, :cond_1f6
-
-    .line 281
-    sput-boolean v8, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
-
-    .line 282
-    sput-boolean v8, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sZoomInHold:Z
-
-    .line 283
-    add-long/2addr v2, v13
-
-    const-wide/16 v9, 0x352
-
-    add-long/2addr v9, v2
-
-    sput-wide v9, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sHoldUntilMs:J
-
-    .line 284
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
-
-    .line 285
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
-
-    .line 286
-    sput v8, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStepCount:I
-
-    .line 287
-    invoke-static {v6}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
-
-    move-result v4
-
-    invoke-static {v1}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
+    invoke-static {v6, p1, p0}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->interpSmoothLog(FFF)F
 
     move-result v6
 
-    .line 288
-    invoke-static {v1}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
-
-    move-result v8
-
-    new-instance v9, Ljava/lang/StringBuilder;
-
-    invoke-direct {v9}, Ljava/lang/StringBuilder;-><init>()V
-
-    invoke-virtual {v9, v15}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object v9
-
-    invoke-virtual {v9, v4}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
-
-    move-result-object v4
-
-    invoke-virtual {v4, v11}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object v4
-
-    invoke-virtual {v4, v6}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
-
-    move-result-object v4
-
-    invoke-virtual {v4, v7}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object v4
-
-    invoke-virtual {v4, v13, v14}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
-
-    move-result-object v4
-
-    invoke-virtual {v4, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object v0
-
-    invoke-virtual {v0, v8}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
-
-    move-result-object v0
-
-    const-string v4, " [direct-cross-in+hold]"
-
-    invoke-virtual {v0, v4}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object v0
-
-    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
-
-    move-result-object v0
-
-    .line 287
-    invoke-static {v5, v0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-
-    .line 289
-    new-instance v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator$1;
-
-    invoke-direct {v0}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator$1;-><init>()V
-
-    .line 297
-    sput-object v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingStep:Ljava/lang/Runnable;
-
-    .line 298
-    sget-object v4, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
-
-    invoke-virtual {v4, v0, v2, v3}, Landroid/os/Handler;->postAtTime(Ljava/lang/Runnable;J)Z
-
-    .line 299
-    return v1
-
-    .line 304
-    :cond_1f6
-    sput-boolean v8, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
-
-    .line 305
-    xor-int/lit8 v9, v4, 0x1
-
-    sput-boolean v9, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sZoomInHold:Z
-
-    .line 306
-    add-long v9, v2, v13
-
-    const-wide/16 v16, 0x104
-
-    add-long v9, v9, v16
-
-    sput-wide v9, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sHoldUntilMs:J
-
-    .line 307
-    const-wide/16 v9, 0x10
-
-    add-long/2addr v2, v9
-
-    sput-wide v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sNextTickMs:J
-
-    .line 308
-    sput v8, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStepCount:I
-
-    .line 309
-    if-eqz v4, :cond_211
-
-    const v2, 0x3ee66666    # 0.45f
-
-    goto :goto_214
-
-    :cond_211
-    const v2, 0x3e4ccccd    # 0.2f
-
-    :goto_214
-    invoke-static {v6, v1, v2}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->interpSmoothLog(FFF)F
-
-    move-result v2
-
-    .line 310
+    .line 196
+    :goto_16d
     sput v6, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
 
-    .line 311
-    sput v2, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
+    .line 197
+    sput v6, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
 
-    .line 313
+    .line 199
+    invoke-static {v4}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
+
+    move-result p0
+
+    invoke-static {p1}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
+
+    move-result p1
+
+    .line 200
     invoke-static {v6}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
 
-    move-result v3
+    move-result p2
 
-    invoke-static {v1}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
+    new-instance v0, Ljava/lang/StringBuilder;
 
-    move-result v1
+    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
 
-    .line 314
-    invoke-static {v2}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->round3(F)F
+    const-string v1, "start "
 
-    move-result v4
-
-    new-instance v6, Ljava/lang/StringBuilder;
-
-    invoke-direct {v6}, Ljava/lang/StringBuilder;-><init>()V
-
-    invoke-virtual {v6, v15}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object v6
-
-    invoke-virtual {v6, v3}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
-
-    move-result-object v3
-
-    invoke-virtual {v3, v11}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object v3
-
-    invoke-virtual {v3, v1}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
-
-    move-result-object v1
-
-    invoke-virtual {v1, v7}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object v1
-
-    invoke-virtual {v1, v13, v14}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
-
-    move-result-object v1
-
-    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
     move-result-object v0
 
-    invoke-virtual {v0, v4}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
+    invoke-virtual {v0, p0}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
 
-    move-result-object v0
+    move-result-object p0
 
-    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    invoke-virtual {p0, v10}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
-    move-result-object v0
+    move-result-object p0
 
-    .line 313
-    invoke-static {v5, v0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    invoke-virtual {p0, p1}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
 
-    .line 316
-    new-instance v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator$2;
+    move-result-object p0
 
-    invoke-direct {v0}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator$2;-><init>()V
+    const-string p1, " dur="
 
-    .line 368
-    sput-object v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingStep:Ljava/lang/Runnable;
+    invoke-virtual {p0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
-    .line 369
-    sget-object v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
+    move-result-object p0
 
-    sget-wide v3, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sNextTickMs:J
+    invoke-virtual {p0, v2, v3}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
 
-    invoke-virtual {v1, v0, v3, v4}, Landroid/os/Handler;->postAtTime(Ljava/lang/Runnable;J)Z
+    move-result-object p0
 
-    .line 370
-    return v2
+    const-string p1, "ms firstHal="
 
-    .line 206
-    :cond_263
-    :goto_263
+    invoke-virtual {p0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    move-result-object p0
+
+    invoke-virtual {p0, p2}, Ljava/lang/StringBuilder;->append(F)Ljava/lang/StringBuilder;
+
+    move-result-object p0
+
+    const-string p1, " [monotonic-hw]"
+
+    invoke-virtual {p0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    move-result-object p0
+
+    invoke-virtual {p0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object p0
+
+    .line 199
+    invoke-static {v11, p0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+
+    .line 202
+    new-instance p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator$1;
+
+    invoke-direct {p0}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator$1;-><init>()V
+
+    .line 255
+    sput-object p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingStep:Ljava/lang/Runnable;
+
+    .line 256
+    sget-object p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimHandler:Landroid/os/Handler;
+
+    sget-wide v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sNextTickMs:J
+
+    invoke-virtual {p1, p0, v0, v1}, Landroid/os/Handler;->postAtTime(Ljava/lang/Runnable;J)Z
+
+    .line 257
+    return v6
+
+    .line 126
+    :cond_1c4
+    :goto_1c4
     invoke-static {}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->cancel()V
 
-    .line 207
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
-
-    .line 208
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
-
-    .line 209
-    sput v1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
-
-    .line 210
-    return v1
-
-    .line 179
-    :cond_26d
-    :goto_26d
-    invoke-static {}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->cancel()V
-
-    .line 180
-    const/4 v0, 0x0
-
-    cmpl-float v0, p1, v0
-
-    if-lez v0, :cond_27b
-
-    .line 181
+    .line 127
     sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
 
-    .line 182
+    .line 128
     sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
 
-    .line 183
+    .line 129
     sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
 
-    .line 185
-    :cond_27b
+    .line 130
+    return p1
+
+    .line 99
+    :cond_1ce
+    :goto_1ce
+    invoke-static {}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->cancel()V
+
+    .line 100
+    const/4 p0, 0x0
+
+    cmpl-float p0, p1, p0
+
+    if-lez p0, :cond_1dc
+
+    .line 101
+    sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
+
+    .line 102
+    sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
+
+    .line 103
+    sput p1, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
+
+    .line 105
+    :cond_1dc
     return p1
 .end method
 
 .method public static onStillCaptureZoom(F)F
     .registers 2
 
-    .line 166
+    .line 86
     sget-boolean v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sAnimating:Z
 
-    if-nez v0, :cond_e
+    if-eqz v0, :cond_16
 
-    sget-boolean v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sZoomInHold:Z
-
-    if-nez v0, :cond_e
-
-    sget-boolean v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sPendingUncrop:Z
-
-    if-eqz v0, :cond_d
-
-    goto :goto_e
-
-    .line 174
-    :cond_d
-    return p0
-
-    .line 167
-    :cond_e
-    :goto_e
+    .line 87
     const/4 v0, 0x0
 
     cmpl-float v0, p0, v0
 
-    if-lez v0, :cond_14
+    if-lez v0, :cond_a
 
-    goto :goto_16
+    goto :goto_c
 
-    :cond_14
+    :cond_a
     sget p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
 
-    .line 168
-    :goto_16
+    .line 88
+    :goto_c
     invoke-static {}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->cancel()V
 
-    .line 169
+    .line 89
     sput p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
 
-    .line 170
+    .line 90
     sput p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
 
-    .line 171
+    .line 91
     sput p0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
 
-    .line 172
+    .line 92
+    return p0
+
+    .line 94
+    :cond_16
     return p0
 .end method
 
 .method public static reset()V
     .registers 2
 
-    .line 156
+    .line 77
     invoke-static {}, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->cancel()V
 
-    .line 157
+    .line 78
     const/high16 v0, 0x3f800000    # 1.0f
 
     sput v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sStartRatio:F
 
-    .line 158
+    .line 79
     sput v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sCurrentRatio:F
 
-    .line 159
+    .line 80
     sput v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sTargetRatio:F
 
-    .line 160
+    .line 81
     sput v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastHalRatio:F
 
-    .line 161
+    .line 82
     const-wide/16 v0, 0x0
 
     sput-wide v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sLastRequestMs:J
 
-    .line 162
-    sput-wide v0, Lcom/oplus/ocs/camera/producer/device/DadaZoomAnimator;->sHoldUntilMs:J
-
-    .line 163
+    .line 83
     return-void
 .end method
 
 .method private static round3(F)F
     .registers 2
 
-    .line 390
+    .line 277
     const/high16 v0, 0x447a0000    # 1000.0f
 
     mul-float/2addr p0, v0

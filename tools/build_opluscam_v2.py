@@ -1497,6 +1497,147 @@ def patch_opluscamera_apk():
     cmcb.write_text(cmcbtxt.replace(old_cmcb, new_cmcb, 1), encoding="utf-8")
     print("  [OK] Hooked DadaPreviewStyle.ensureViewfinderFpsTile into CameraMenuContainerBottom.L0()")
 
+    # 4k. v9.6 Sprint 5 Pass 2: Hook HardwareBuffer + SurfaceTexture frame timestamp (Lmn/f1;->R:J)
+    # for exact nanosecond SENSOR_TIMESTAMP-synced zoom across Photo (30/60fps) & Video!
+    mnf1 = apk_dir / "classes7/mn/f1.smali"
+    mnf1_txt = mnf1.read_text(encoding="utf-8")
+    old_mn1 = """.method public final getTransformMatrix([F)V
+    .registers 5
+
+    .line 1
+    iget-object v0, p0, Lmn/f1;->H0:Landroid/graphics/SurfaceTexture;
+
+    .line 2
+    .line 3
+    if-eqz v0, :cond_8
+
+    .line 4
+    .line 5
+    invoke-virtual {v0, p1}, Landroid/graphics/SurfaceTexture;->getTransformMatrix([F)V"""
+    new_mn1 = """.method public final getTransformMatrix([F)V
+    .registers 5
+
+    iget-wide v0, p0, Lmn/f1;->R:J
+
+    invoke-static {v0, v1}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onFrameTimestamp(J)V
+
+    .line 1
+    iget-object v0, p0, Lmn/f1;->H0:Landroid/graphics/SurfaceTexture;
+
+    .line 2
+    .line 3
+    if-eqz v0, :cond_8
+
+    invoke-static {v0}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onSurfaceTextureBound(Landroid/graphics/SurfaceTexture;)V
+
+    .line 4
+    .line 5
+    invoke-virtual {v0, p1}, Landroid/graphics/SurfaceTexture;->getTransformMatrix([F)V"""
+    assert mnf1_txt.count(old_mn1) == 1, f"mn/f1.smali getTransformMatrix #1 anchor count={mnf1_txt.count(old_mn1)}"
+    mnf1_txt = mnf1_txt.replace(old_mn1, new_mn1, 1)
+
+    old_mn2 = """    .line 30
+    .line 31
+    .line 32
+    iget-object v0, p0, Lmn/f1;->H0:Landroid/graphics/SurfaceTexture;
+
+    .line 33
+    .line 34
+    iget-object v1, p0, Lmn/f1;->Z:[F
+
+    .line 35
+    .line 36
+    invoke-virtual {v0, v1}, Landroid/graphics/SurfaceTexture;->getTransformMatrix([F)V"""
+    new_mn2 = """    .line 30
+    .line 31
+    .line 32
+    iget-object v0, p0, Lmn/f1;->H0:Landroid/graphics/SurfaceTexture;
+
+    invoke-static {v0}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onSurfaceTextureBound(Landroid/graphics/SurfaceTexture;)V
+
+    .line 33
+    .line 34
+    iget-object v1, p0, Lmn/f1;->Z:[F
+
+    .line 35
+    .line 36
+    invoke-virtual {v0, v1}, Landroid/graphics/SurfaceTexture;->getTransformMatrix([F)V"""
+    assert mnf1_txt.count(old_mn2) == 1, f"mn/f1.smali getTransformMatrix #2 anchor count={mnf1_txt.count(old_mn2)}"
+    mnf1_txt = mnf1_txt.replace(old_mn2, new_mn2, 1)
+
+    old_mn3 = """    iget-wide v3, v1, Lmn/f1;->R:J
+
+    .line 75
+    iput-wide v3, v2, Lcom/oplus/camera/common/gl/c;->i:J"""
+    new_mn3 = """    iget-wide v3, v1, Lmn/f1;->R:J
+
+    invoke-static {v3, v4}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onFrameTimestamp(J)V
+
+    .line 75
+    iput-wide v3, v2, Lcom/oplus/camera/common/gl/c;->i:J"""
+    assert mnf1_txt.count(old_mn3) == 1, f"mn/f1.smali drawNormalPreview R:J anchor count={mnf1_txt.count(old_mn3)}"
+    mnf1_txt = mnf1_txt.replace(old_mn3, new_mn3, 1)
+
+    old_mn4 = """    :goto_98
+    iput-wide v2, v7, Lmn/f1;->R:J
+
+    .line 154
+    .line 155
+    invoke-virtual {v7, v0, v1}, Lmn/f1;->e(Lcom/oplus/camera/common/gl/j;Lcom/oplus/camera/common/gl/t0;)V"""
+    new_mn4 = """    :goto_98
+    iput-wide v2, v7, Lmn/f1;->R:J
+
+    invoke-static {v2, v3}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onFrameTimestamp(J)V
+
+    .line 154
+    .line 155
+    invoke-virtual {v7, v0, v1}, Lmn/f1;->e(Lcom/oplus/camera/common/gl/j;Lcom/oplus/camera/common/gl/t0;)V"""
+    assert mnf1_txt.count(old_mn4) == 1, f"mn/f1.smali s2dLatency R:J anchor count={mnf1_txt.count(old_mn4)}"
+    mnf1_txt = mnf1_txt.replace(old_mn4, new_mn4, 1)
+
+    old_mn5 = """    .line 64
+    iput-wide v5, v0, Lmn/f1;->R:J
+
+    .line 65
+    .line 66
+    goto :goto_4d"""
+    new_mn5 = """    .line 64
+    iput-wide v5, v0, Lmn/f1;->R:J
+
+    invoke-static {v5, v6}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onFrameTimestamp(J)V
+
+    .line 65
+    .line 66
+    goto :goto_4d"""
+    assert mnf1_txt.count(old_mn5) == 1, f"mn/f1.smali prepareNextTexture R:J anchor count={mnf1_txt.count(old_mn5)}"
+    mnf1_txt = mnf1_txt.replace(old_mn5, new_mn5, 1)
+
+    mnf1.write_text(mnf1_txt, encoding="utf-8")
+    print("  [OK] Hooked DadaPreviewStyle.onFrameTimestamp(J) on Lmn/f1;->R:J (HardwareBuffer + SurfaceTexture exact SENSOR_TIMESTAMP sync)")
+
+    # 4l. v9.6 Sprint 5: Fix "0 mm" / blank focal-length pill via exact Xiaomi 15 Leica focal mapping in ll/h.b(F)F
+    llh = apk_dir / "classes7/ll/h.smali"
+    llh_txt = llh.read_text(encoding="utf-8")
+    old_llh = """.method public final b(F)F
+    .registers 18
+
+    .line 1
+    move-object/from16 v0, p0"""
+    new_llh = """.method public final b(F)F
+    .registers 18
+
+    invoke-static/range {p1 .. p1}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->mapZoomToFocalMm(F)F
+
+    move-result v0
+
+    return v0
+
+    .line 1
+    move-object/from16 v0, p0"""
+    assert llh_txt.count(old_llh) == 1, f"ll/h.smali b(F)F anchor count={llh_txt.count(old_llh)}"
+    llh.write_text(llh_txt.replace(old_llh, new_llh, 1), encoding="utf-8")
+    print("  [OK] Hooked DadaPreviewStyle.mapZoomToFocalMm into ZoomStreetFocalLengthUnit (ll/h.b -> 14/23/46/60mm, 0mm eliminated)")
+
     # 5. Reassemble classes.dex, classes2.dex, classes3.dex, classes4.dex, classes7.dex and repack OplusCamera.apk
     for dex in ("classes", "classes2", "classes3", "classes4", "classes7"):
         run([SMALI, "a", "--api", "35", apk_dir / dex, "-o", apk_dir / f"{dex}.dex"])
@@ -1752,8 +1893,8 @@ def patch_sdk_rebase():
         dev_dir = sdk_dir / "smali/com/oplus/ocs/camera/producer/device"
         for old_za in dev_dir.glob("DadaZoomAnimator*.smali"):
             old_za.unlink()
-        compile_java_to_smali(za_java, sdk_dir / "smali", "zoomanim", extra_cp=stub_dir / "obj")
-        print("  [OK] Compiled upgraded DadaZoomAnimator (120Hz GPU-synced continuous zoom) into unit.sdk.jar")
+        compile_java_to_smali(za_java, sdk_dir / "smali", "zoomanim", extra_cp=f"{stub_dir / 'obj'}:{WORK / 'jbuild_enhancer/obj'}")
+        print("  [OK] Compiled upgraded DadaZoomAnimator (timestamp-synced Photo+Video zoom) into unit.sdk.jar")
 
     run([SMALI, "a", "--api", "35", sdk_dir / "smali", "-o", sdk_dir / "classes.dex"])
     out_jar = OUT / "com.oplus.camera.unit.sdk.jar"

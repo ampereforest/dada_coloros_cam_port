@@ -5,6 +5,10 @@ import android.content.SharedPreferences;
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
 import android.graphics.YuvImage;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.TonemapCurve;
 import android.media.ExifInterface;
@@ -49,6 +53,7 @@ public final class DadaCameraEnhancer {
 
     private static volatile boolean sActive50MP = false;
     public static volatile boolean sIsNightMode = false;
+    public static volatile boolean sIsVideoMode = false;
     private static volatile boolean sIsProMode = false;
     private static volatile boolean sActive4kSlowMo = false;
     private static volatile int sTargetSlowMoFps = 0;
@@ -66,13 +71,32 @@ public final class DadaCameraEnhancer {
     private static volatile String sLastPhotoSig = "";
     private static final String PREF_FILE = "dada_cam_prefs";
     private static final String PREF_VF_FPS = "viewfinder_fps";
+    private static final String PREF_AUTO_HDR = "dada_auto_hdr";
+    private static final String PREF_ACTION_MODE = "dada_action_mode";
+    private static final String PREF_MACRO_MODE = "dada_macro_mode";
     private static volatile int sViewfinderFpsMode = 30; // 30 or 60 (Camera2 preview stream ONLY; UI stays 120 Hz!)
     private static volatile boolean sFpsPrefLoaded = false;
+    public static volatile boolean sAutoHdrEnabled = true;
+    public static volatile boolean sActionModeEnabled = false;
+    public static volatile boolean sMacroModeEnabled = false;
+    private static volatile float sPreMacroZoom = 1.0f;
     private static final Range<Integer> PHOTO_FPS_30 = new Range<Integer>(Integer.valueOf(14), Integer.valueOf(30));
+    private static final Range<Integer> PHOTO_FPS_MACRO = new Range<Integer>(Integer.valueOf(25), Integer.valueOf(30));
+    private static final Range<Integer> PHOTO_FPS_ADAPT_60 = new Range<Integer>(Integer.valueOf(14), Integer.valueOf(60));
     private static final Range<Integer> PHOTO_FPS_60 = new Range<Integer>(Integer.valueOf(60), Integer.valueOf(60));
     private static volatile WeakReference<Object> sActiveCamRef = null;
     private static volatile WeakReference<Handler> sActiveHandlerRef = null;
     private static final ExecutorService sSaveExec = Executors.newSingleThreadExecutor();
+
+    // Phase A Macro Hand-Tremor Anti-Shake: zero-idle-cost Gyroscope-gated sharp-frame shutter trigger.
+    // Registered ONLY while Macro shot is ON in foreground; unregistered immediately on OFF / mode exit!
+    private static volatile SensorManager sGyroMgr = null;
+    private static volatile SensorEventListener sGyroListener = null;
+    private static volatile boolean sGyroActive = false;
+    private static volatile float sGyroOmegaRadS = 0.0f;
+    private static volatile long sGyroLastTsMs = 0L;
+    private static final float MACRO_TREMOR_GATE_RAD_S = 0.14f;
+    private static final long MACRO_TREMOR_MAX_WAIT_MS = 150L;
 
     private static Context getAppContext() {
         try {
@@ -92,7 +116,11 @@ public final class DadaCameraEnhancer {
             SharedPreferences sp = ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE);
             int saved = sp.getInt(PREF_VF_FPS, 30);
             sViewfinderFpsMode = (saved == 60) ? 60 : 30;
-            Log.i(TAG, "ensureFpsPrefLoaded: viewfinder_fps=" + sViewfinderFpsMode);
+            sAutoHdrEnabled = sp.getBoolean(PREF_AUTO_HDR, true);
+            sActionModeEnabled = sp.getBoolean(PREF_ACTION_MODE, false);
+            sMacroModeEnabled = false; // always start Photo with Macro OFF (never stuck at 2.6x on relaunch)
+            Log.i(TAG, "ensureFpsPrefLoaded: viewfinder_fps=" + sViewfinderFpsMode
+                    + " autoHdr=" + sAutoHdrEnabled + " actionMode=" + sActionModeEnabled);
         } catch (Throwable ignored) {}
     }
 
@@ -114,6 +142,180 @@ public final class DadaCameraEnhancer {
             } catch (Throwable ignored) {}
         }
         Log.i(TAG, "setViewfinderFpsMode: switched Camera2 preview target -> " + clamped + "fps (UI stays 120Hz)");
+        refreshActivePreview();
+        if (clamped >= 60) {
+            // Single one-shot post-settle refresh (380ms) so CamX's settled 60fps ISO/PRB locks exact EV tier once (zero loops!)
+            WeakReference<Handler> hr = sActiveHandlerRef;
+            Handler h = (hr != null) ? hr.get() : null;
+            if (h != null) {
+                h.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (sViewfinderFpsMode >= 60) {
+                            sLastPhotoSig = "";
+                            refreshActivePreview();
+                        }
+                    }
+                }, 380L);
+            }
+        }
+    }
+
+    public static boolean getAutoHdrEnabled() {
+        ensureFpsPrefLoaded();
+        return sAutoHdrEnabled;
+    }
+
+    public static void setAutoHdrEnabled(boolean enabled) {
+        sAutoHdrEnabled = enabled;
+        sFpsPrefLoaded = true;
+        sLastPhotoSig = "";
+        Context ctx = getAppContext();
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                        .edit().putBoolean(PREF_AUTO_HDR, enabled).apply();
+            } catch (Throwable ignored) {}
+        }
+        Log.i(TAG, "setAutoHdrEnabled: AutoHDR -> " + (enabled ? "ON" : "OFF"));
+        refreshActivePreview();
+    }
+
+    public static boolean getActionModeEnabled() {
+        ensureFpsPrefLoaded();
+        return sActionModeEnabled;
+    }
+
+    public static void setActionModeEnabled(boolean enabled) {
+        sActionModeEnabled = enabled;
+        sFpsPrefLoaded = true;
+        sLastPhotoSig = "";
+        Context ctx = getAppContext();
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                        .edit().putBoolean(PREF_ACTION_MODE, enabled).apply();
+            } catch (Throwable ignored) {}
+        }
+        Log.i(TAG, "setActionModeEnabled: ActionMode(fast-shutter sports) -> " + (enabled ? "ON" : "OFF"));
+        refreshActivePreview();
+    }
+
+    public static boolean getMacroModeEnabled() {
+        return sMacroModeEnabled;
+    }
+
+    private static synchronized void setMacroGyroActive(boolean enable) {
+        if (enable == sGyroActive) return;
+        try {
+            if (enable) {
+                Context ctx = getAppContext();
+                if (ctx == null) return;
+                SensorManager sm = (SensorManager) ctx.getSystemService(Context.SENSOR_SERVICE);
+                if (sm == null) return;
+                Sensor gyro = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+                if (gyro == null) return;
+                SensorEventListener l = new SensorEventListener() {
+                    @Override
+                    public void onSensorChanged(SensorEvent event) {
+                        if (event == null || event.values == null || event.values.length < 3) return;
+                        float x = event.values[0], y = event.values[1], z = event.values[2];
+                        float omega = (float) Math.sqrt(x * x + y * y + z * z);
+                        sGyroOmegaRadS = 0.55f * omega + 0.45f * sGyroOmegaRadS;
+                        sGyroLastTsMs = android.os.SystemClock.uptimeMillis();
+                    }
+                    @Override
+                    public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+                };
+                if (sm.registerListener(l, gyro, SensorManager.SENSOR_DELAY_GAME)) {
+                    sGyroMgr = sm;
+                    sGyroListener = l;
+                    sGyroActive = true;
+                    sGyroOmegaRadS = 0.0f;
+                    sGyroLastTsMs = android.os.SystemClock.uptimeMillis();
+                    Log.i(TAG, "MacroStabilizer[PhaseA]: Gyroscope registered (active ONLY while Macro ON)");
+                }
+            } else {
+                SensorManager sm = sGyroMgr;
+                SensorEventListener l = sGyroListener;
+                if (sm != null && l != null) {
+                    sm.unregisterListener(l);
+                }
+                sGyroMgr = null;
+                sGyroListener = null;
+                sGyroActive = false;
+                sGyroOmegaRadS = 0.0f;
+                Log.i(TAG, "MacroStabilizer[PhaseA]: Gyroscope unregistered (0% idle cost)");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "setMacroGyroActive err: " + t);
+            sGyroActive = false;
+        }
+    }
+
+    private static void waitForMacroSharpWindow() {
+        if (!sMacroModeEnabled || !sGyroActive) return;
+        long t0 = android.os.SystemClock.uptimeMillis();
+        if (t0 - sGyroLastTsMs > 500L) return; // stale sensor, don't stall
+        float initOmega = sGyroOmegaRadS;
+        float bestOmega = initOmega;
+        long waited = 0L;
+        while (waited < MACRO_TREMOR_MAX_WAIT_MS && sGyroOmegaRadS >= MACRO_TREMOR_GATE_RAD_S) {
+            try {
+                Thread.sleep(10L);
+            } catch (InterruptedException ignored) {
+                break;
+            }
+            waited = android.os.SystemClock.uptimeMillis() - t0;
+            if (sGyroOmegaRadS < bestOmega) bestOmega = sGyroOmegaRadS;
+        }
+        Log.i(TAG, "MacroStabilizer[PhaseA]: OIS=ON MFNR=1 initOmega="
+                + String.format(java.util.Locale.US, "%.3f", initOmega)
+                + " fireOmega=" + String.format(java.util.Locale.US, "%.3f", sGyroOmegaRadS)
+                + " rad/s waited=" + waited + "ms");
+    }
+
+    private static void applyZoomOnActiveCam(final float zoomRatio) {
+        WeakReference<Object> cr = sActiveCamRef;
+        final Object cam = (cr != null) ? cr.get() : null;
+        if (cam == null) return;
+        WeakReference<Handler> hr = sActiveHandlerRef;
+        final Handler h = (hr != null) ? hr.get() : null;
+        Runnable r = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Method m = cam.getClass().getMethod("dadaApplyAnimatedZoom", float.class, Handler.class);
+                    m.invoke(cam, Float.valueOf(zoomRatio), h);
+                } catch (Throwable t) {
+                    Log.w(TAG, "applyZoomOnActiveCam(" + zoomRatio + ") err: " + t);
+                }
+            }
+        };
+        if (h != null) h.post(r);
+        else r.run();
+    }
+
+    public static void setMacroModeEnabled(boolean enabled) {
+        if (enabled == sMacroModeEnabled) return;
+        sMacroModeEnabled = enabled;
+        sLastPhotoSig = "";
+        if (enabled) {
+            float curZ = DadaTelemetry.sResultZoomRatio;
+            sPreMacroZoom = (curZ >= 0.6f && curZ < 2.5f) ? curZ : 1.0f;
+            setMacroGyroActive(true);
+            // Switch to Xiaomi 15's 60mm Floating-Lens Telephoto Macro (2.6x, phys=4, 10cm close-focus)
+            if (curZ < 2.55f) {
+                applyZoomOnActiveCam(2.6f);
+            }
+            Log.i(TAG, "setMacroModeEnabled: ON -> 60mm Floating Telephoto Macro (2.6x) + HW OIS + MFNR + PhaseA Gyro Gate");
+        } else {
+            setMacroGyroActive(false);
+            if (DadaTelemetry.sResultZoomRatio >= 2.50f && sPreMacroZoom < 2.50f) {
+                applyZoomOnActiveCam(sPreMacroZoom);
+            }
+            Log.i(TAG, "setMacroModeEnabled: OFF -> restored zoom=" + sPreMacroZoom + "x (Gyro unregistered)");
+        }
         refreshActivePreview();
     }
 
@@ -222,8 +424,8 @@ public final class DadaCameraEnhancer {
             return 0; // start neutral (0 EV) to prevent bright white flash on open under desk lamps
         }
         double expSec = (double) Math.max(10000L, DadaTelemetry.sLastExposureNs) / 1_000_000_000.0;
-        double prb = (double) Math.max(100, DadaTelemetry.sLastPostRawBoost) / 100.0;
-        double effIso = (double) Math.max(50, DadaTelemetry.sLastIso) * prb;
+        double prbRaw = (double) Math.max(100, DadaTelemetry.sLastPostRawBoost) / 100.0;
+        double effIso = (double) Math.max(50, DadaTelemetry.sLastIso) * prbRaw;
         double ap = (double) Math.max(1.2f, DadaTelemetry.sLastAperture);
         // Cancel our own applied AE bias (1/6 EV step on dada) & postRawSensitivityBoost so sceneEv100 is invariant
         double measuredEv100 = (Math.log((ap * ap) / expSec) / Math.log(2.0))
@@ -234,19 +436,19 @@ public final class DadaCameraEnhancer {
         int tier = sCurrentAeTier;
         if (tier == 0) {
             if (sceneEv100 < 0.6) tier = 3;
-            else if (sceneEv100 < 2.4) tier = 2;
-            else if (sceneEv100 < 4.6) tier = 1;
+            else if (sceneEv100 < 2.6) tier = 2;
+            else if (sceneEv100 < 4.9) tier = 1;
         } else if (tier == 1) {
-            if (sceneEv100 >= 5.4) tier = 0;
+            if (sceneEv100 >= 5.6) tier = 0;
             else if (sceneEv100 < 0.6) tier = 3;
-            else if (sceneEv100 < 2.4) tier = 2;
+            else if (sceneEv100 < 2.6) tier = 2;
         } else if (tier == 2) {
-            if (sceneEv100 >= 5.4) tier = 0;
-            else if (sceneEv100 >= 3.0) tier = 1;
+            if (sceneEv100 >= 5.6) tier = 0;
+            else if (sceneEv100 >= 3.2) tier = 1;
             else if (sceneEv100 < 0.6) tier = 3;
         } else {
-            if (sceneEv100 >= 5.4) tier = 0;
-            else if (sceneEv100 >= 3.0) tier = 1;
+            if (sceneEv100 >= 5.6) tier = 0;
+            else if (sceneEv100 >= 3.2) tier = 1;
             else if (sceneEv100 >= 1.2) tier = 2;
         }
         sCurrentAeTier = tier;
@@ -300,7 +502,15 @@ public final class DadaCameraEnhancer {
         } catch (Throwable ignored) {}
 
         sIsNightMode = "night_mode".equals(modeName);
+        sIsVideoMode = modeName.contains("video") || modeName.contains("movie");
         sIsProMode = "professional_mode".equals(modeName) || "master_mode".equals(modeName);
+        if (!"photo_mode".equals(modeName) && !"common".equals(modeName) && !"common_mode".equals(modeName)) {
+            if (sMacroModeEnabled) {
+                sMacroModeEnabled = false;
+                setMacroGyroActive(false);
+            }
+        }
+        DadaTelemetry.clearRing();
         sCurrentAeTier = 0;
         sLastAppliedAe = 0;
         sActiveUserEv = 0;
@@ -699,16 +909,50 @@ public final class DadaCameraEnhancer {
                     brightSuppress = 56.0f;
                 }
 
-                // Persisted Viewfinder FPS toggle (30fps / 60fps) on rear Photo preview stream ONLY (UI stays 120 Hz!).
+                // Persisted Viewfinder FPS toggle (30fps / 60fps), Action Mode, Macro Shot & Auto HDR (UI stays 120 Hz!)
                 ensureFpsPrefLoaded();
                 int vfMode = sViewfinderFpsMode;
-                if (vfMode >= 60 && !sActive50MP && !DadaTelemetry.sIsFrontActive) {
-                    // Xiaomi 15 OVX9000 [60,60] mode runs ~+1.2 EV hotter in CamX AEC (spiking postRawBoost ~340).
-                    // Apply negative baseAe offset (-2 bright, -5 indoor/dim, 1/6 EV steps) so 60fps preview &
-                    // still captures match 30fps / MiuiCamera EV 0.0 brightness 1:1 without highlight clipping.
-                    baseAe = (tier == 0) ? -2 : -5;
-                    darkBoost = (tier == 0) ? 10.0f : 14.0f;
-                    brightSuppress = 84.0f;
+                boolean autoHdr = sAutoHdrEnabled;
+                boolean actionOn = sActionModeEnabled && !sActive50MP && !DadaTelemetry.sIsFrontActive;
+                boolean macroOn = sMacroModeEnabled && !sActive50MP && !DadaTelemetry.sIsFrontActive;
+                boolean use60Preview = (vfMode >= 60 || actionOn) && !sActive50MP && !DadaTelemetry.sIsFrontActive;
+
+                if (use60Preview) {
+                    // Pass-5 60fps EV 0.0 parity across BOTH bright scenes (prb=100, user's 60fps-ev.png!)
+                    // AND dim indoor scenes (prb=222..388, CamX linear 60fps high-gain boost):
+                    // - Bright / normal (tier 0/1, prb~100): baseAe=-1 -> fixes -0.79 EV darkening in 60fps-ev.png!
+                    // - Dim (tier 2/3, prb>150): baseAe=-5 -> cancels CamX +1.15 EV digital boost 1:1 with 30fps!
+                    if (tier == 0) {
+                        baseAe = -1;
+                        darkBoost = 12.0f;
+                        brightSuppress = 84.0f;
+                    } else if (tier == 1) {
+                        baseAe = -1;
+                        darkBoost = 24.0f;
+                        brightSuppress = 80.0f;
+                    } else if (tier == 2) {
+                        baseAe = -5;
+                        darkBoost = 16.0f;
+                        brightSuppress = 84.0f;
+                    } else {
+                        baseAe = -5;
+                        darkBoost = 20.0f;
+                        brightSuppress = 84.0f;
+                    }
+                    if (isStill && DadaTelemetry.sLastPostRawBoost > 150) {
+                        // Trim 1 extra stop when dim 60fps still inherits high ISO
+                        baseAe = Math.max(-8, baseAe - 2);
+                    }
+                }
+
+                if (actionOn) {
+                    // Action Mode: fast anti-blur sports shutter priority (-2 AE headroom, fast ZSL capture, HW OIS)
+                    baseAe = Math.max(-10, baseAe - 2);
+                }
+
+                if (macroOn && isStill) {
+                    // Phase A Macro Hand-Tremor Anti-Shake: fire shutter at minimum gyro angular velocity trough (<0.14 rad/s)
+                    waitForMacroSharpWindow();
                 }
 
                 int userEv = resolveUserEvSteps(builder);
@@ -722,40 +966,73 @@ public final class DadaCameraEnhancer {
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
                 builder.set(CaptureRequest.TONEMAP_CURVE, null);
                 String fpsTag = (fpsRange != null) ? fpsRange.toString() : "def";
+                // CRITICAL: NEVER touch CONTROL_AE_TARGET_FPS_RANGE on STILL_CAPTURE (isStill / intent=2)!
+                // Setting [60,60] OR [14,60] on intent=2 breaks Xiaomi 15 CamX still AWB/stride (green tint + black bottom bar).
                 if (!isStill && !sActive50MP && !DadaTelemetry.sIsFrontActive) {
                     Range<Integer> targetRange;
-                    if (vfMode >= 60) {
+                    if (use60Preview) {
                         // [60, 60] is native in Camera 0 aeAvailableTargetFpsRanges ([30, 60] is not!)
                         targetRange = PHOTO_FPS_60;
                         fpsTag = "[60,60]";
+                    } else if (macroOn) {
+                        // Anti-blur shutter floor for 60mm floating telephoto macro (blocks blurry 1/14s hand-shake!)
+                        targetRange = PHOTO_FPS_MACRO;
+                        fpsTag = "[25,30]";
                     } else {
                         targetRange = PHOTO_FPS_30;
                         fpsTag = "[14,30]";
                     }
                     builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetRange);
                 }
-                safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 1);
+
+                // Always enforce Hardware OIS for Macro shot & Action mode (zero video-EIS crop)
+                if (macroOn || actionOn) {
+                    try {
+                        builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                                Integer.valueOf(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF));
+                        builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                                Integer.valueOf(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON));
+                    } catch (Throwable ignored) {}
+                }
+
+                if (autoHdr) {
+                    safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 1);
+                    safeSetFloat(builder, KEY_LTM_DARK_BOOST, darkBoost);
+                    safeSetFloat(builder, KEY_LTM_CONTRAST, contrast);
+                    safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, brightSuppress);
+                } else {
+                    // Auto HDR OFF: true linear single-exposure output (disables Spectra AutoHDR & LTM highlight/shadow compression)
+                    safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 0);
+                    safeSetFloat(builder, KEY_LTM_DARK_BOOST, 0.0f);
+                    safeSetFloat(builder, KEY_LTM_CONTRAST, 0.0f);
+                    safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 0.0f);
+                }
                 safeSetInt(builder, KEY_ENABLE_MFNR, 1);
-                safeSetFloat(builder, KEY_LTM_DARK_BOOST, darkBoost);
-                safeSetFloat(builder, KEY_LTM_CONTRAST, contrast);
-                safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, brightSuppress);
 
                 if (isStill) {
-                    builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
-                    builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+                    if (actionOn) {
+                        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
+                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
+                        try { builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, Boolean.TRUE); } catch (Throwable ignored) {}
+                    } else {
+                        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
+                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+                    }
                     builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
                             CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY);
                     builder.set(CaptureRequest.JPEG_QUALITY, Byte.valueOf((byte) 97));
                 }
 
                 String sig = "tier=" + tier + " baseAe=" + baseAe + " userEv=" + userEv + " finalAe=" + finalAe
-                        + " dark=" + (int) darkBoost + " bSup=" + (int) brightSuppress
-                        + " intent=" + intent + " vf=" + vfMode + " fps=" + fpsTag;
+                        + " dark=" + (int) (autoHdr ? darkBoost : 0) + " bSup=" + (int) (autoHdr ? brightSuppress : 0)
+                        + " intent=" + intent + " vf=" + vfMode + " fps=" + fpsTag
+                        + " hdr=" + (autoHdr ? 1 : 0) + " act=" + (actionOn ? 1 : 0) + " mac=" + (macroOn ? 1 : 0);
                 if (!sig.equals(sLastPhotoSig)) {
                     sLastPhotoSig = sig;
                     Log.i(TAG, "onBuildRequest[V96-ISP]: " + sig + " ev100="
                             + (Math.round(sLastSceneEv100 * 10.0) / 10.0)
-                            + " tm=HQ AutoHDR=1 MFNR=1 iso=" + DadaTelemetry.sLastIso
+                            + " tm=HQ AutoHDR=" + (autoHdr ? 1 : 0) + " MFNR=1"
+                            + " iso=" + DadaTelemetry.sLastIso
                             + " prb=" + DadaTelemetry.sLastPostRawBoost);
                 }
             }

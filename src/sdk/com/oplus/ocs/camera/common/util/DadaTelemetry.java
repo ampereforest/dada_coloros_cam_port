@@ -1,17 +1,21 @@
 package com.oplus.ocs.camera.common.util;
 
-import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
 import android.util.Log;
 
 /**
- * Zero-overhead, zero-loop live hardware EXIF & active-lens telemetry collector for Xiaomi 15 (dada).
+ * Zero-overhead, zero-loop live hardware EXIF, active-lens, and SENSOR_TIMESTAMP-synced
+ * zoom/lens ring-buffer telemetry collector for Xiaomi 15 (dada).
  * Populated directly from Camera2 TotalCaptureResult callbacks (onCaptureCompleted).
  * Xiaomi 15 logical Camera 0 physicalIds: "3"=2.16mm (0.6x UW), "2"=6.55mm (1x Wide), "4"=9.00mm (2.6x Tele).
  */
 public final class DadaTelemetry {
     private static final String TAG = "DadaTelemetry";
+    private static final int RING_SIZE = 64;
+    private static final int RING_MASK = RING_SIZE - 1;
+    private static final long EXACT_TOLERANCE_NS = 4_000_000L; // 4 ms
+
     public static volatile int sLastIso = 100;
     public static volatile long sLastExposureNs = 10000000L; // 1/100s fallback
     public static volatile float sLastAperture = 1.62f;
@@ -22,8 +26,88 @@ public final class DadaTelemetry {
     public static volatile boolean sIsFrontActive = false;
     public static volatile boolean sHasLiveResult = false;
     public static volatile int sLastPostRawBoost = 100;
+    public static volatile long sLastSensorTimestampNs = 0L;
+
+    // 32-slot ring buffer mapping hardware SENSOR_TIMESTAMP -> (resZoom, isTele, isFront)
+    // Eliminates CaptureResult-vs-SurfaceTexture BufferQueue phase skew (1-4 frames at 30/60fps & Video).
+    private static final Object sRingLock = new Object();
+    private static final long[] sTsRing = new long[RING_SIZE];
+    private static final float[] sZoomRing = new float[RING_SIZE];
+    private static final boolean[] sTeleRing = new boolean[RING_SIZE];
+    private static final boolean[] sFrontRing = new boolean[RING_SIZE];
+    private static int sRingHead = 0;
 
     private DadaTelemetry() {}
+
+    public static void clearRing() {
+        synchronized (sRingLock) {
+            for (int i = 0; i < RING_SIZE; i++) {
+                sTsRing[i] = 0L;
+            }
+            sRingHead = 0;
+        }
+    }
+
+    /**
+     * Looks up the exact (resZoom, isTele, isFront) matching the GL SurfaceTexture's
+     * hardware timestamp (nanoseconds).
+     * out[0] = resZoom, out[1] = isTele (1f/0f), out[2] = isFront (1f/0f), out[3] = matchKind
+     * (1f=exact ts match, 2f=nearest <= glTs, 0f=latest fallback).
+     */
+    public static int lookupForTimestamp(long glTsNs, float[] out) {
+        if (out == null || out.length < 4) return 0;
+        float fallbackZoom = sResultZoomRatio;
+        float fallbackTele = sIsTeleActive ? 1.0f : 0.0f;
+        float fallbackFront = sIsFrontActive ? 1.0f : 0.0f;
+        if (glTsNs <= 0L) {
+            out[0] = fallbackZoom;
+            out[1] = fallbackTele;
+            out[2] = fallbackFront;
+            out[3] = 0.0f;
+            return 0;
+        }
+
+        int exactIdx = -1;
+        long exactDiff = Long.MAX_VALUE;
+        int prevIdx = -1;
+        long prevTs = Long.MIN_VALUE;
+
+        synchronized (sRingLock) {
+            for (int i = 0; i < RING_SIZE; i++) {
+                long ts = sTsRing[i];
+                if (ts <= 0L) continue;
+                long diff = Math.abs(ts - glTsNs);
+                if (diff <= EXACT_TOLERANCE_NS && diff < exactDiff) {
+                    exactDiff = diff;
+                    exactIdx = i;
+                }
+                if (ts <= glTsNs && ts > prevTs) {
+                    prevTs = ts;
+                    prevIdx = i;
+                }
+            }
+            if (exactIdx >= 0) {
+                out[0] = sZoomRing[exactIdx];
+                out[1] = sTeleRing[exactIdx] ? 1.0f : 0.0f;
+                out[2] = sFrontRing[exactIdx] ? 1.0f : 0.0f;
+                out[3] = 1.0f;
+                return 1;
+            }
+            if (prevIdx >= 0 && (glTsNs - prevTs) <= 600_000_000L) {
+                out[0] = sZoomRing[prevIdx];
+                out[1] = sTeleRing[prevIdx] ? 1.0f : 0.0f;
+                out[2] = sFrontRing[prevIdx] ? 1.0f : 0.0f;
+                out[3] = 2.0f;
+                return 2;
+            }
+        }
+
+        out[0] = fallbackZoom;
+        out[1] = fallbackTele;
+        out[2] = fallbackFront;
+        out[3] = 0.0f;
+        return 0;
+    }
 
     public static void record(TotalCaptureResult result) {
         if (result == null) return;
@@ -52,25 +136,45 @@ public final class DadaTelemetry {
                 sLastFocalMm = fl;
             }
             Float zr = result.get(CaptureResult.CONTROL_ZOOM_RATIO);
+            float curZoom = sResultZoomRatio;
             if (zr != null && zr > 0.0f) {
+                curZoom = zr;
                 sResultZoomRatio = zr;
             }
             String pid = null;
             try {
                 pid = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
             } catch (Throwable ignored) {}
+            boolean isTele;
+            boolean isFront;
             if (pid != null && !pid.isEmpty()) {
                 if (!pid.equals(sActivePhysicalId)) {
                     Log.i(TAG, "lens switch: phys=" + sActivePhysicalId + " -> " + pid
-                            + " fl=" + sLastFocalMm + "mm zoom=" + sResultZoomRatio);
+                            + " fl=" + sLastFocalMm + "mm zoom=" + curZoom);
                     sActivePhysicalId = pid;
                 }
-                sIsTeleActive = "4".equals(pid);
-                sIsFrontActive = "1".equals(pid);
+                isTele = "4".equals(pid);
+                isFront = "1".equals(pid);
             } else {
                 // Single-camera session fallback (e.g. Front cam 1 or direct Tele/Wide)
-                sIsFrontActive = (sLastFocalMm > 2.5f && sLastFocalMm < 3.2f);
-                sIsTeleActive = (sLastFocalMm >= 8.0f);
+                isFront = (sLastFocalMm > 2.5f && sLastFocalMm < 3.2f);
+                isTele = (sLastFocalMm >= 8.0f);
+            }
+            sIsTeleActive = isTele;
+            sIsFrontActive = isFront;
+
+            Long tsObj = result.get(CaptureResult.SENSOR_TIMESTAMP);
+            if (tsObj != null && tsObj.longValue() > 0L) {
+                long ts = tsObj.longValue();
+                sLastSensorTimestampNs = ts;
+                synchronized (sRingLock) {
+                    int idx = sRingHead;
+                    sTsRing[idx] = ts;
+                    sZoomRing[idx] = curZoom;
+                    sTeleRing[idx] = isTele;
+                    sFrontRing[idx] = isFront;
+                    sRingHead = (idx + 1) & RING_MASK;
+                }
             }
         } catch (Throwable ignored) {}
     }
