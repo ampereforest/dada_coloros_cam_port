@@ -42,6 +42,18 @@ public final class DadaCameraConfig {
      * Format pill, Extra HD submenu, zoom, shutter, and mode switch unlock cleanly. Zero loops.
      */
     public static void completeActiveCapture() {
+        completeActiveCaptureDelayed(90L);
+    }
+
+    /**
+     * Section 1B: Fast 20ms foreground CaptureProcessor unlock once HAL burst frames are handed off
+     * to DadaIspEngine's background FIFO queue, enabling fluid 10x rapid-fire shutter taps.
+     */
+    public static void completeActiveCaptureFast() {
+        completeActiveCaptureDelayed(20L);
+    }
+
+    private static void completeActiveCaptureDelayed(long delayMs) {
         java.lang.ref.WeakReference<Object> pr = sActiveCaptureProcRef;
         java.lang.ref.WeakReference<Object> ir = sActiveCaptureInfoRef;
         final Object proc = (pr != null) ? pr.get() : null;
@@ -58,7 +70,7 @@ public final class DadaCameraConfig {
                     Log.w("DadaCameraConfig", "completeActiveCapture err: " + t);
                 }
             }
-        }, 90L);
+        }, delayMs);
     }
 
     /**

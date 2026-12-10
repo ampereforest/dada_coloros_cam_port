@@ -7,6 +7,7 @@ import android.graphics.ImageFormat;
 import android.media.Image;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -16,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -34,8 +36,10 @@ public final class DadaIspEngine {
     private static final String TAG = "DadaIspEngine";
     private static final long FRAME_TIMEOUT_MS = 1800L;
     private static final long ARM_EXPIRE_MS = 5500L;
-    private static final long OWNED_TS_TTL_MS = 18000L;
-    private static final int MAX_INFLIGHT_MERGES = 2;
+    private static final long OWNED_TS_TTL_MS = 28000L;
+    // Section 1B: Decoupled bounded async FIFO queue (up to 4 full 8-frame AI bursts queued in background;
+    // rapid taps 5..10 cleanly fall back to single-frame HQ without blocking shutter, OOM, or 0 B ghosts!)
+    private static final int MAX_INFLIGHT_MERGES = 4;
 
     private static final boolean sNativeLoaded;
     private static final boolean sNcnnLoaded;
@@ -85,7 +89,23 @@ public final class DadaIspEngine {
 
     private static final Object LOCK = new Object();
     private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
-    private static final ExecutorService sMergeExec = Executors.newSingleThreadExecutor();
+    // Section 1A: Strictly THREAD_PRIORITY_BACKGROUND (nice +10) single FIFO worker so 120Hz UI/Camera2 never starves!
+    private static final ExecutorService sMergeExec = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(final Runnable r) {
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                    } catch (Throwable ignored) {}
+                    r.run();
+                }
+            }, "DadaIspBg");
+            t.setDaemon(true);
+            return t;
+        }
+    });
     private static final AtomicInteger sInFlightMerges = new AtomicInteger(0);
     private static volatile ProcessingListener sListener = null;
     private static volatile boolean sStartupPurgeDone = false;
@@ -466,6 +486,12 @@ public final class DadaIspEngine {
                                         final boolean macroFlag) {
         final int activeNow = sInFlightMerges.incrementAndGet();
         notifyProcessingChanged(activeNow);
+        // Section 1B: Release foreground CaptureProcessor lock immediately once HAL frames are collected
+        // so the user can frame & fire up to 10 consecutive rapid-fire shots while earlier bursts process in FIFO!
+        try {
+            Class<?> cfg = Class.forName("com.oplus.camera.configure.DadaCameraConfig");
+            cfg.getMethod("completeActiveCaptureFast").invoke(null);
+        } catch (Throwable ignored) {}
 
         sMergeExec.execute(new Runnable() {
             @Override
@@ -544,7 +570,9 @@ public final class DadaIspEngine {
                             Log.w(TAG, "VulkanAI[sid=" + sid + "] err — keeping NEON output", nt);
                         }
                     }
-                    if (zoomRatio >= 1.80f || (zoomRatio >= 0.95f && isoVal >= 500)) {
+                    // Section 4: Disable post-SR Landweber PSF+CAS on 10x..30x so dark surfaces stay silky clean
+                    // (0.6x / 1x / 2x / 2.6x remain 100% untouched!)
+                    if (zoomRatio < 9.50f && (zoomRatio >= 1.80f || (zoomRatio >= 0.95f && isoVal >= 500))) {
                         try {
                             nativeRestoreTeleClarity(outBmp, isoVal, zoomRatio, macroFlag, isIszActive);
                         } catch (Throwable ct) {

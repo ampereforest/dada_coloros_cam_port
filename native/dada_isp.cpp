@@ -12,6 +12,7 @@
 #include <android/bitmap.h>
 #include <android/log.h>
 #include <arm_neon.h>
+#include <sys/resource.h>
 
 #include <algorithm>
 #include <atomic>
@@ -30,7 +31,9 @@
 
 namespace {
 
-constexpr int NUM_WORKERS = 6;
+// Section 1A: Cap background NEON workers to 4 threads at nice +10 (THREAD_PRIORITY_BACKGROUND)
+// so 4 Snapdragon 8 Elite cores (incl. Prime cores) stay 100% free for 120Hz UI + Camera2 viewfinder!
+constexpr int NUM_WORKERS = 4;
 constexpr float kPi = 3.14159265358979323846f;
 
 struct YuvFrame {
@@ -73,6 +76,7 @@ static inline float smoothstep(float edge0, float edge1, float x) {
 template <typename Fn>
 static void parallelFor(int count, Fn&& fn) {
     if (count <= 0) return;
+    setpriority(PRIO_PROCESS, 0, 10);
     int nThreads = std::min(NUM_WORKERS, count);
     if (nThreads <= 1) {
         fn(0, count);
@@ -85,7 +89,10 @@ static void parallelFor(int count, Fn&& fn) {
         int start = t * chunk;
         int end = std::min(count, start + chunk);
         if (start < end) {
-            workers.emplace_back([&, start, end]() { fn(start, end); });
+            workers.emplace_back([&, start, end]() {
+                setpriority(PRIO_PROCESS, 0, 10);
+                fn(start, end);
+            });
         }
     }
     fn(0, std::min(count, chunk));

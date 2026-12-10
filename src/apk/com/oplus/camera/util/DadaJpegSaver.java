@@ -60,6 +60,25 @@ public final class DadaJpegSaver {
     public static volatile Uri sLastSavedUri = null;
     public static volatile String sLastSavedMime = "image/jpeg";
     private static volatile boolean sGalleryPrewarmed = false;
+    // Section 1B: Dedicated low-priority background executor for single-frame rapid-fire overflow saves
+    // so rapid-fire taps 5..10 unlock CaptureProcessor immediately without colliding with 0.55s tap cadence.
+    private static final java.util.concurrent.ExecutorService sSingleSaveExec =
+            java.util.concurrent.Executors.newSingleThreadExecutor(new java.util.concurrent.ThreadFactory() {
+                @Override
+                public Thread newThread(final Runnable r) {
+                    Thread t = new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                            } catch (Throwable ignored) {}
+                            r.run();
+                        }
+                    }, "DadaJpegBg");
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
 
     private DadaJpegSaver() {}
 
@@ -106,6 +125,25 @@ public final class DadaJpegSaver {
         }
 
         prewarmGalleryOnce(context);
+        // Section 1B: If multi-frame ISP queue is busy (rapid-fire overflow taps 5..10), unlock foreground
+        // CaptureProcessor immediately and commit JPEG on DadaJpegBg so taps never collide at 0.55s spacing!
+        if (DadaIspEngine.isBusyForNewBurst()) {
+            try {
+                Class<?> cfg = Class.forName("com.oplus.camera.configure.DadaCameraConfig");
+                cfg.getMethod("completeActiveCaptureFast").invoke(null);
+            } catch (Throwable ignored) {}
+            final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+            final byte[] jpegOwned = jpeg;
+            final int orientVal = orientation;
+            final long tsVal = timestamp;
+            sSingleSaveExec.execute(new Runnable() {
+                @Override
+                public void run() {
+                    commitInternal(appCtx, jpegOwned, null, orientVal, tsVal, false);
+                }
+            });
+            return;
+        }
         commitInternal(context, jpeg, null, orientation, timestamp, false);
     }
 

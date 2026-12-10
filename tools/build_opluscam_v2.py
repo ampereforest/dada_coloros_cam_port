@@ -2358,8 +2358,48 @@ def patch_opluscamera_apk():
     .line 104
     const-string v1, "capture, checkStateBeforeCapture true, so return\""""
     assert bm_txt.count(old_af_gate) == 1, f"BaseMode CF_AF_STATE_CHECK anchor count={bm_txt.count(old_af_gate)}"
-    bm_f.write_text(bm_txt.replace(old_af_gate, new_af_gate, 1), encoding="utf-8")
-    print("  [OK] Bypassed BaseMode CF_AF_STATE_CHECK refusal (shutter NEVER drops on handheld shake!)")
+    bm_txt = bm_txt.replace(old_af_gate, new_af_gate, 1)
+
+    # 4n. v9.7 Sprint 5 (Section 1C): Eliminate ALL remaining shaky-hand shutter refusals (especially 1x):
+    #     (a) BaseMode.jc(ZZ)Z (CF_WAIT_FALLBACK) -> never refuse capture while handheld motion shifts fallback state
+    old_fb_gate = """.method public final jc(ZZ)Z
+    .registers 9
+
+    .line 1
+    invoke-virtual {p0}, Lcom/oplus/camera/module/BaseMode;->kc()Z"""
+    new_fb_gate = """.method public final jc(ZZ)Z
+    .registers 9
+
+    const/4 v0, 0x1
+
+    return v0
+
+    .line 1
+    invoke-virtual {p0}, Lcom/oplus/camera/module/BaseMode;->kc()Z"""
+    assert bm_txt.count(old_fb_gate) == 1, f"BaseMode.jc CF_WAIT_FALLBACK anchor count={bm_txt.count(old_fb_gate)}"
+    bm_txt = bm_txt.replace(old_fb_gate, new_fb_gate, 1)
+    bm_f.write_text(bm_txt, encoding="utf-8")
+
+    #     (b) FocusExposurePresenter.L1() ("onCheckForCapture, wait for AF") -> never block 1x capture while AF is hunting!
+    hgi_f = apk_dir / "classes4/hg/i0.smali"
+    hgi_txt = hgi_f.read_text(encoding="utf-8")
+    old_hgi_l1 = """.method public final L1(Lcom/oplus/camera/protocal/event/message/deviceProtocol/deviceControlRequest/EventMessageCaptureRequestStage;)Z
+    .registers 2
+
+    .line 1
+    invoke-virtual {p0}, Lhg/i0;->O2()Lhg/b2;"""
+    new_hgi_l1 = """.method public final L1(Lcom/oplus/camera/protocal/event/message/deviceProtocol/deviceControlRequest/EventMessageCaptureRequestStage;)Z
+    .registers 2
+
+    const/4 p0, 0x1
+
+    return p0
+
+    .line 1
+    invoke-virtual {p0}, Lhg/i0;->O2()Lhg/b2;"""
+    assert hgi_txt.count(old_hgi_l1) == 1, f"hg/i0.L1 onCheckForCapture anchor count={hgi_txt.count(old_hgi_l1)}"
+    hgi_f.write_text(hgi_txt.replace(old_hgi_l1, new_hgi_l1, 1), encoding="utf-8")
+    print("  [OK] Bypassed BaseMode CF_AF_STATE_CHECK + CF_WAIT_FALLBACK + FocusExposurePresenter wait-for-AF (0 shaky-hand shutter drops!)")
 
     # 5. Reassemble classes.dex, classes2.dex, classes3.dex, classes4.dex, classes7.dex and repack OplusCamera.apk
     for dex in ("classes", "classes2", "classes3", "classes4", "classes7"):
