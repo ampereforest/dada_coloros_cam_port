@@ -75,15 +75,15 @@ public final class DadaPunchHoleGlowView extends View {
         setAlpha(0f);
 
         mAuraOuterPaint.setStyle(Paint.Style.STROKE);
-        mAuraOuterPaint.setColor(0x28FF9E2C);
+        mAuraOuterPaint.setColor(DadaMikuTheme.glow(0x28FF9E2C));
         mAuraOuterPaint.setStrokeWidth(9.5f * mDensity);
 
         mAuraMidPaint.setStyle(Paint.Style.STROKE);
-        mAuraMidPaint.setColor(0x4AFFA73B);
+        mAuraMidPaint.setColor(DadaMikuTheme.glow(0x4AFFA73B));
         mAuraMidPaint.setStrokeWidth(6.0f * mDensity);
 
         mAuraInnerPaint.setStyle(Paint.Style.STROKE);
-        mAuraInnerPaint.setColor(0x78FFC56B);
+        mAuraInnerPaint.setColor(DadaMikuTheme.glow(0x78FFC56B));
         mAuraInnerPaint.setStrokeWidth(3.6f * mDensity);
 
         mRingPaint.setStyle(Paint.Style.STROKE);
@@ -209,14 +209,14 @@ public final class DadaPunchHoleGlowView extends View {
         if (changed || mSweepGradient == null) {
             // Luminous Hasselblad amber-gold -> pearl-white rotating comet sweep
             int[] colors = new int[] {
-                    0x00FF8C1A,
-                    0x44FF9E2C,
-                    0xCCFFB85C,
-                    0xFFFFF4DC,
+                    DadaMikuTheme.glow(0x00FF8C1A),
+                    DadaMikuTheme.glow(0x44FF9E2C),
+                    DadaMikuTheme.glow(0xCCFFB85C),
+                    DadaMikuTheme.glow(0xFFFFF4DC),
                     0xFFFFFFFF,
-                    0xEEFFC46B,
-                    0x33FF8C1A,
-                    0x00FF8C1A
+                    DadaMikuTheme.glow(0xEEFFC46B),
+                    DadaMikuTheme.glow(0x33FF8C1A),
+                    DadaMikuTheme.glow(0x00FF8C1A)
             };
             float[] stops = new float[] {
                     0.00f, 0.25f, 0.56f, 0.74f, 0.80f, 0.86f, 0.94f, 1.00f

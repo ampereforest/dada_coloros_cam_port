@@ -47,6 +47,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -576,9 +577,10 @@ public final class DadaPreviewStyle {
 
     private static void maybeCaptureLiveThumbSnap(int callerProg) {
         long now = SystemClock.uptimeMillis();
+        // Only the open Filter tray consumes live snaps: closed tray = zero GL readbacks (v9.8 Section 3).
         boolean trayOpen = (now - sLastThumbDrawMs <= 800L);
-        long minInterval = trayOpen ? 20L : (sSnapGen == 0 ? 0L : 2000L);
-        if (now - sLastSnapMs < minInterval) return;
+        if (!trayOpen) return;
+        if (now - sLastSnapMs < 20L) return;
         EGLContext curCtx = EGL14.eglGetCurrentContext();
         if (curCtx == null || curCtx.equals(EGL14.EGL_NO_CONTEXT)) return;
 
@@ -2325,6 +2327,7 @@ public final class DadaPreviewStyle {
 
     private static Drawable loadNativeDrawerIcon(Context ctx, int arrayId, int fallbackDrawableId, boolean active) {
         if (ctx == null) return null;
+        if (fallbackDrawableId == ICON_MIKU_NOTE) return DadaMikuTheme.noteDrawable(ctx);
         if (arrayId != 0) {
             TypedArray ta = null;
             try {
@@ -2350,12 +2353,66 @@ public final class DadaPreviewStyle {
         return null;
     }
 
+    // v9.8 S2B: render custom drawer circles with OplusCamera's own stock tile renderer
+    // (com.oplus.camera.common.view.BottomMenuIcon: ON = native orange LinearGradient + inner sheen,
+    // OFF = native color_menu_grey_bg glass + rim/shadow pass). Inserted as a passive background layer.
+    private static final String TAG_NATIVE_BMI = "dada_native_bmi_v98";
+    private static final int ICON_MIKU_NOTE = -0x4D1C0;   // sentinel: Path-drawn filled single note
+    private static volatile Constructor<?> sBmiCtor = null;
+    private static volatile boolean sBmiFailed = false;
+
+    private static View ensureNativeCircleLayer(FrameLayout circle, Context ctx) {
+        if (circle == null || ctx == null) return null;
+        for (int i = 0; i < circle.getChildCount(); i++) {
+            View c = circle.getChildAt(i);
+            if (TAG_NATIVE_BMI.equals(c.getTag())) return c;
+        }
+        if (sBmiFailed) return null;
+        try {
+            Constructor<?> ctor = sBmiCtor;
+            if (ctor == null) {
+                Class<?> cls = Class.forName("com.oplus.camera.common.view.BottomMenuIcon", true,
+                        DadaPreviewStyle.class.getClassLoader());
+                ctor = cls.getConstructor(Context.class);
+                sBmiCtor = ctor;
+            }
+            View v = (View) ctor.newInstance(ctx);
+            v.setTag(TAG_NATIVE_BMI);
+            v.setClickable(false);
+            v.setFocusable(false);
+            v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            circle.addView(v, 0, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+            return v;
+        } catch (Throwable t) {
+            sBmiFailed = true;
+            Log.w(TAG, "native BottomMenuIcon unavailable, using fallback circle: " + t);
+            return null;
+        }
+    }
+
+    private static void applyNativeCircle(FrameLayout circle, Context ctx, float density, boolean active) {
+        View bmi = ensureNativeCircleLayer(circle, ctx);
+        if (bmi != null) {
+            circle.setBackground(null);
+            bmi.setSelected(active);
+            applyAccentToNativeCircle(bmi, ctx);
+            bmi.invalidate();
+        } else {
+            circle.setBackground(buildStockDrawerCircleBg(ctx, density, active));
+        }
+    }
+
+    // Section 4C hook point: re-shade the native ON paint (field "m") when an accent theme is active.
+    private static void applyAccentToNativeCircle(View bmi, Context ctx) {
+    }
+
     private static void styleFeatureCircle(FrameLayout circle, ImageView iconIv, TextView badgeTv,
                                            View tileRoot, Context ctx, float density,
                                            String label, int arrayId, int fallbackId,
                                            String fallbackGlyph, boolean active) {
-        circle.setBackground(buildStockDrawerCircleBg(ctx, density, active));
-        int fgColor = active ? 0xFF14110E : 0xF2FFFFFF;
+        applyNativeCircle(circle, ctx, density, active);
+        int fgColor = active ? 0xFF000000 : 0xF2FFFFFF;
 
         Drawable dr = loadNativeDrawerIcon(ctx, arrayId, fallbackId, active);
         if (dr != null) {
@@ -2566,13 +2623,13 @@ public final class DadaPreviewStyle {
     private static void styleFpsCircle(FrameLayout circle, TextView numTv, TextView unitTv,
                                        View tileRoot, Context ctx, float density, int fps) {
         boolean hi = (fps >= 60);
-        circle.setBackground(buildStockDrawerCircleBg(ctx, density, hi));
+        applyNativeCircle(circle, ctx, density, hi);
         if (hi) {
-            // Active 60fps: full stock orange gradient fill with dark crisp typography matching Face Metering ON
+            // Active 60fps: native stock ON circle with black typography (BottomMenuIcon ON filter = 0xFF000000)
             numTv.setText("60");
-            numTv.setTextColor(0xFF14110E);
+            numTv.setTextColor(0xFF000000);
             unitTv.setText("FPS");
-            unitTv.setTextColor(0xDD14110E);
+            unitTv.setTextColor(0xDD000000);
         } else {
             // Balanced 30fps: native frosted translucent glass circle matching Interval shooting / Focus / Histogram OFF
             numTv.setText("30");
@@ -3029,6 +3086,24 @@ public final class DadaPreviewStyle {
                 }
             };
 
+            // v9.8 S4A: Miku theme toggle (filled single-note icon, native ON/OFF circle, persisted state)
+            final View[] mikuRef = new View[1];
+            final long[] mikuLastMs = new long[] { 0L };
+            final View mikuTile = buildDrawerFeatureTile(ctx, d, circleSz, circleTopM, sample, sampleTv,
+                    "miku", "Miku", 0, ICON_MIKU_NOTE, "\u266A",
+                    DadaMikuTheme.isOn(appCtx), new Runnable() {
+                        @Override
+                        public void run() {
+                            long now = SystemClock.uptimeMillis();
+                            if (now - mikuLastMs[0] < 600L) return;
+                            mikuLastMs[0] = now;
+                            if (mikuRef[0] != null) mikuRef[0].performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                            Activity act = unwrapActivity(ctx);
+                            if (act != null) DadaMikuTheme.toggle(act);
+                        }
+                    }, null, null, null);
+            mikuRef[0] = mikuTile;
+
             // Assemble final ordered GridLayout matching OPPO Find X9/X10 00:06 exact layout:
             // Row 0: Aspect ratio | Soft light | Action mode | Macro shot
             // Row 1: Auto HDR     | Timer      | Interval shooting | Watermark
@@ -3057,9 +3132,11 @@ public final class DadaPreviewStyle {
                 if (watermarkTile != null) ordered.add(watermarkTile);
                 if (settingsV != null) ordered.add(settingsV);
                 ordered.add(tile);
+                ordered.add(mikuTile);
             } else {
                 ordered.addAll(nativeViews);
                 ordered.add(tile);
+                ordered.add(mikuTile);
             }
 
             grid.removeAllViews();

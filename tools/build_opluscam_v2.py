@@ -476,6 +476,65 @@ def patch_sdk():
     print(f"  [OK] Built {out_jar} ({out_jar.stat().st_size:,} B)")
 
 
+MIKU_CLS = "Lcom/oplus/camera/common/gl/DadaMikuTheme;"
+
+
+def apply_miku_smali_hooks(apk_dir: Path):
+    """v9.8 S4C: theme hooks — overlay install at base-activity onCreate + stock ON gradient literals."""
+    a0 = apk_dir / "classes/oa/a0.smali"
+    t = a0.read_text(encoding="utf-8")
+    head = ".method public final onCreate(Landroid/os/Bundle;)V\n    .registers 7\n"
+    assert t.count(head) == 1, "oa/a0.onCreate anchor"
+    t = t.replace(head, head + f"\n    invoke-static {{p0}}, {MIKU_CLS}->onActivityCreate(Landroid/app/Activity;)V\n", 1)
+    a0.write_text(t, encoding="utf-8")
+    grad = re.compile(r"(    const ([pv]\d+), -0x9500\n(?:(?:\s*\.line \d+)?\n)*?    const/16 ([pv]\d+), -0x6cd3\n(?:(?:\s*\.line \d+)?\n)*?)(    filled-new-array \{\2, \3\}, \[I\n)")
+    n = 0
+    for rel in ("classes/com/oplus/camera/common/view/BottomMenuIcon.smali",
+                "classes7/com/oplus/camera/ui/newsetting/container/q3.smali"):
+        f = apk_dir / rel
+        t = f.read_text(encoding="utf-8")
+        def sub(m):
+            ra, rb = m.group(2), m.group(3)
+            return (m.group(1)
+                    + f"    invoke-static {{{ra}}}, {MIKU_CLS}->c(I)I\n    move-result {ra}\n"
+                    + f"    invoke-static {{{rb}}}, {MIKU_CLS}->c(I)I\n    move-result {rb}\n"
+                    + m.group(4))
+        t2, k = grad.subn(sub, t)
+        assert k == 1, f"gradient anchor in {rel}: {k}"
+        f.write_text(t2, encoding="utf-8")
+        n += k
+    # Shutter statics (<clinit> parseColor, kept stock) are mapped at every read so runtime toggles work both ways.
+    sget_re = re.compile(r"^(\s*)sget ([vp]\d+), Lcom/oplus/camera/control/MainShutterButton;->(d5|e5|E5|F5):I\n", re.M)
+    pc_old = "Landroid/graphics/Color;->parseColor(Ljava/lang/String;)I"
+    pc_new = f"{MIKU_CLS}->pc(Ljava/lang/String;)I"
+    n_sget = n_pc = 0
+    for dex in ("classes", "classes2", "classes3", "classes4", "classes7"):
+        for f in (apk_dir / dex).rglob("*.smali"):
+            if "DadaMikuTheme" in f.name:
+                continue
+            t = f.read_text(encoding="utf-8")
+            if "MainShutterButton;->" not in t and pc_old not in t:
+                continue
+            t2, k = sget_re.subn(lambda m: m.group(0) + f"{m.group(1)}invoke-static/range {{{m.group(2)} .. {m.group(2)}}}, {MIKU_CLS}->c(I)I\n{m.group(1)}move-result {m.group(2)}\n", t)
+            n_sget += k
+            if pc_old in t2:
+                out, in_clinit = [], False
+                for ln in t2.split("\n"):
+                    if ln.startswith(".method") and "<clinit>" in ln:
+                        in_clinit = True
+                    elif ln.startswith(".end method"):
+                        in_clinit = False
+                    if not in_clinit and pc_old in ln and "invoke-static" in ln:
+                        ln = ln.replace(pc_old, pc_new)
+                        n_pc += 1
+                    out.append(ln)
+                t2 = "\n".join(out)
+            if t2 != t:
+                f.write_text(t2, encoding="utf-8")
+    assert n_sget >= 4, f"shutter sget hooks: {n_sget}"
+    print(f"  [OK] Miku hooks: oa/a0.onCreate overlay install + {n} stock ON gradient pairs + {n_sget} shutter static reads + {n_pc} parseColor sites via DadaMikuTheme")
+
+
 def patch_opluscamera_apk():
     print("=== [2/4] Patching OplusCamera.apk (classes, classes2, classes3, classes7) ===")
     apk_dir = WORK / "build_apk"
@@ -831,14 +890,15 @@ def patch_opluscamera_apk():
 
     # 3b. Compile DadaPunchHoleGlowView + DadaPreviewStyle into classes/ and hook live OES viewfinder grading (y0.h, y0.s, dd/e.G2)
     gl_dir = apk_dir / "classes/com/oplus/camera/common/gl"
-    for pat in ("DadaPreviewStyle*.smali", "DadaPunchHoleGlowView*.smali"):
+    for pat in ("DadaPreviewStyle*.smali", "DadaPunchHoleGlowView*.smali", "DadaMikuTheme*.smali"):
         for old_ps in gl_dir.glob(pat):
             old_ps.unlink()
     compile_java_to_smali(
-        [WORK / "src/DadaPunchHoleGlowView.java", WORK / "src/DadaPreviewStyle.java"],
+        [WORK / "src/DadaPunchHoleGlowView.java", WORK / "src/DadaPreviewStyle.java", WORK / "src/DadaMikuTheme.java"],
         apk_dir / "classes",
         "previewstyle",
     )
+    apply_miku_smali_hooks(apk_dir)
 
     y0 = apk_dir / "classes/com/oplus/camera/common/gl/y0.smali"
     y0txt = y0.read_text(encoding="utf-8")
@@ -2440,7 +2500,7 @@ def patch_opluscamera_apk():
             fn = info.filename
             if fn.startswith("META-INF/") and (fn.endswith(".SF") or fn.endswith(".RSA") or fn.endswith(".DSA") or fn.endswith(".EC") or fn == "META-INF/MANIFEST.MF"):
                 continue
-            if fn.startswith("assets/dada_luts/") or fn.startswith("assets/dada_ncnn/"):
+            if fn.startswith("assets/dada_luts/") or fn.startswith("assets/dada_ncnn/") or fn.startswith("assets/dada_miku/"):
                 continue
             if fn in ("lib/arm64-v8a/libdada_isp.so", "lib/arm64-v8a/libdada_ncnn.so"):
                 continue
@@ -2479,6 +2539,15 @@ def patch_opluscamera_apk():
                     zout.writestr(zi, lp.read_bytes())
                     lut_added += 1
         print(f"  [OK] Bundled {lut_added} authentic 3D LUT binaries into assets/dada_luts/")
+        miku_added = 0
+        for mp in sorted((WORK / "dada_miku").iterdir()):
+            if mp.is_file():
+                zi = zipfile.ZipInfo(f"assets/dada_miku/{mp.name}", date_time=(2009, 1, 1, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_STORED   # openFd() needs STORED (arsc + mp3)
+                zout.writestr(zi, mp.read_bytes())
+                miku_added += 1
+        assert miku_added == 3, f"dada_miku assets: {miku_added}"
+        print(f"  [OK] Bundled {miku_added} uncompressed Miku theme assets into assets/dada_miku/")
 
     aligned = apk_dir / "OplusCamera_aligned.apk"
     out_apk = OUT / "OplusCamera.apk"
