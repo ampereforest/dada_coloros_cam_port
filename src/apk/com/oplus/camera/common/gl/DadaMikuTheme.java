@@ -9,6 +9,7 @@ import android.app.Activity;
 import android.app.Application;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.res.AssetFileDescriptor;
 import android.content.res.Resources;
 import android.content.res.loader.ResourcesLoader;
@@ -31,12 +32,14 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
@@ -71,10 +74,10 @@ public final class DadaMikuTheme {
     private static final float MIKU_H = 177.6f, MIKU_S = 0.430f, MIKU_L = 0.539f;
     private static final float STOCK_H = 25.2f, STOCK_L = 0.500f;
 
-    private static final long T_FADE_IN = 320L;
+    private static final long T_FADE_IN = 300L;
     private static final long T_ICON_IN = 420L;
     private static final long T_HOLD_BEFORE_RECREATE = 520L;
-    private static final long T_HOLD_AFTER_RECREATE = 380L;
+    private static final long T_HOLD_AFTER_RECREATE = 560L;
     private static final long T_ICON_OUT = 300L;
     private static final long T_FADE_OUT = 320L;
 
@@ -87,6 +90,11 @@ public final class DadaMikuTheme {
     private static boolean sPendingTargetOn = false;
     private static boolean sNavWasVisible = true;
     private static boolean sStatusWasVisible = false;
+    private static int sTransitionSeq = 0;
+    private static FrameLayout sOverlayView = null;
+    private static WindowManager sOverlayWm = null;
+    private static WindowManager.LayoutParams sOverlayLp = null;
+    private static boolean sUsingWmOverlay = false;
     private static MediaPlayer sPlayer = null;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
@@ -229,9 +237,20 @@ public final class DadaMikuTheme {
             applyResources(app.getResources(), app, on);
             applyResources(a.getResources(), app, on);
             installCallbacks(a.getApplication());
+            if (sPendingReveal && isCameraActivity(a)) {
+                hideBars(a);
+                try { a.overrideActivityTransition(Activity.OVERRIDE_TRANSITION_OPEN, 0, 0); } catch (Throwable ignored) {}
+                if (!sUsingWmOverlay) {
+                    a.getWindow().setBackgroundDrawable(makeBackdropDrawable(sPendingTargetOn));
+                }
+            }
         } catch (Throwable t) {
             Log.w(TAG, "onActivityCreate err: " + t);
         }
+    }
+
+    private static boolean isCameraActivity(Activity a) {
+        return a != null && "com.oplus.camera.Camera".equals(a.getClass().getName());
     }
 
     private static void installCallbacks(Application app) {
@@ -241,16 +260,33 @@ public final class DadaMikuTheme {
             @Override public void onActivityPreCreated(Activity a, Bundle b) {
                 Context ctx = a.getApplicationContext();
                 applyResources(a.getResources(), ctx, isOn(ctx));
+                if (sPendingReveal && isCameraActivity(a)) {
+                    hideBars(a);
+                    if (!sUsingWmOverlay) {
+                        a.getWindow().setBackgroundDrawable(makeBackdropDrawable(sPendingTargetOn));
+                    }
+                }
             }
             @Override public void onActivityPostCreated(Activity a, Bundle b) {
-                if (sPendingReveal && "com.oplus.camera.Camera".equals(a.getClass().getName())) {
-                    sPendingReveal = false;
-                    revealPhase(a);
+                if (sPendingReveal && isCameraActivity(a)) {
+                    hideBars(a);
+                    if (!sUsingWmOverlay && sOverlayView == null) {
+                        attachFallbackOverlay(a, sPendingTargetOn, 1f);
+                        View icon = (sOverlayView != null) ? sOverlayView.getChildAt(0) : null;
+                        if (icon != null) { icon.setScaleX(1f); icon.setScaleY(1f); icon.setAlpha(1f); }
+                    }
                 }
             }
             @Override public void onActivityCreated(Activity a, Bundle b) {}
-            @Override public void onActivityStarted(Activity a) {}
-            @Override public void onActivityResumed(Activity a) {}
+            @Override public void onActivityStarted(Activity a) {
+                if (sPendingReveal && isCameraActivity(a)) hideBars(a);
+            }
+            @Override public void onActivityResumed(Activity a) {
+                if (sPendingReveal && isCameraActivity(a)) {
+                    sPendingReveal = false;
+                    revealPhase(a, sTransitionSeq);
+                }
+            }
             @Override public void onActivityPaused(Activity a) {}
             @Override public void onActivityStopped(Activity a) {}
             @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
@@ -317,18 +353,24 @@ public final class DadaMikuTheme {
     public static void toggle(final Activity a) {
         if (a == null || sBusy || a.isFinishing()) return;
         sBusy = true;
+        final int seq = ++sTransitionSeq;
         final Context app = a.getApplicationContext();
         if (sApp == null) sApp = app;
         final boolean next = !isOn(app);
         persist(app, next);
         sPendingTargetOn = next;
         if (next) playAudio(app);
-        Log.i(TAG, "toggle -> " + (next ? "ON" : "OFF"));
-        MAIN.postDelayed(new Runnable() {   // watchdog: never leave the UI stuck
+        Log.i(TAG, "toggle -> " + (next ? "ON" : "OFF") + " seq=" + seq);
+        MAIN.postDelayed(new Runnable() {   // watchdog: never leave the UI stuck or overlay leaked
             @Override public void run() {
-                if (sBusy) { sBusy = false; sPendingReveal = false; Log.w(TAG, "transition watchdog reset"); }
+                if (sBusy && sTransitionSeq == seq) {
+                    removeOverlay();
+                    sBusy = false;
+                    sPendingReveal = false;
+                    Log.w(TAG, "transition watchdog reset seq=" + seq);
+                }
             }
-        }, 4000L);
+        }, 4500L);
 
         WindowInsets wi = a.getWindow().getDecorView().getRootWindowInsets();
         if (wi != null) {
@@ -336,7 +378,7 @@ public final class DadaMikuTheme {
             sStatusWasVisible = wi.isVisible(WindowInsets.Type.statusBars());
         }
         hideBars(a);
-        final FrameLayout ov = buildOverlay(a, next, 0f);
+        final FrameLayout ov = attachOverlay(a, app, next, 0f);
         final View icon = ov.getChildAt(0);
         ObjectAnimator bg = ObjectAnimator.ofFloat(ov, View.ALPHA, 0f, 1f).setDuration(T_FADE_IN);
         bg.setInterpolator(new PathInterpolator(0.33f, 0f, 0.2f, 1f));
@@ -345,14 +387,22 @@ public final class DadaMikuTheme {
                 PropertyValuesHolder.ofFloat(View.SCALE_Y, 0f, 1f),
                 PropertyValuesHolder.ofFloat(View.ALPHA, 0f, 1f)).setDuration(T_ICON_IN);
         in.setInterpolator(new OvershootInterpolator(2.2f));   // peaks at ~1.08
-        in.setStartDelay(120L);
+        in.setStartDelay(100L);
         AnimatorSet set = new AnimatorSet();
         set.playTogether(bg, in);
         set.addListener(new AnimatorListenerAdapter() {
             @Override public void onAnimationEnd(Animator animation) {
+                if (sTransitionSeq != seq) return;
                 MAIN.postDelayed(new Runnable() {
                     @Override public void run() {
-                        if (a.isFinishing() || a.isDestroyed()) { sBusy = false; return; }
+                        if (sTransitionSeq != seq) return;
+                        if (a.isFinishing() || a.isDestroyed()) {
+                            removeOverlay();
+                            sBusy = false;
+                            return;
+                        }
+                        ov.setAlpha(1f);
+                        icon.setScaleX(1f); icon.setScaleY(1f); icon.setAlpha(1f);
                         applyResources(app.getResources(), app, next);
                         applyResources(a.getResources(), app, next);
                         sPendingReveal = true;
@@ -364,45 +414,82 @@ public final class DadaMikuTheme {
         set.start();
     }
 
-    private static void revealPhase(final Activity a) {
+    private static void revealPhase(final Activity a, final int seq) {
         hideBars(a);
-        final FrameLayout ov = buildOverlay(a, sPendingTargetOn, 1f);
-        final View icon = ov.getChildAt(0);
-        icon.setScaleX(1f); icon.setScaleY(1f); icon.setAlpha(1f);
-        MAIN.postDelayed(new Runnable() {
+        FrameLayout ov = sOverlayView;
+        if (!sUsingWmOverlay || ov == null || !ov.isAttachedToWindow()) {
+            // Fallback path if Application overlay was unavailable
+            ov = attachFallbackOverlay(a, sPendingTargetOn, 1f);
+        }
+        final FrameLayout targetOv = ov;
+        final View icon = targetOv.getChildAt(0);
+        targetOv.setAlpha(1f);
+        if (icon != null) {
+            icon.setScaleX(1f); icon.setScaleY(1f); icon.setAlpha(1f);
+        }
+        // Let the new Camera window finish its first layout pass with hidden system bars, then
+        // release window focus to the new Camera Activity underneath the still-opaque overlay so
+        // Camera2 preview & themed chrome render completely before the curtain lifts.
+        View decor = a.getWindow().getDecorView();
+        decor.post(new Runnable() {
             @Override public void run() {
-                ObjectAnimator pop = ObjectAnimator.ofPropertyValuesHolder(icon,
-                        PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.06f),
-                        PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.06f)).setDuration(T_ICON_OUT / 3);
-                pop.setInterpolator(new DecelerateInterpolator());
-                ObjectAnimator out = ObjectAnimator.ofPropertyValuesHolder(icon,
-                        PropertyValuesHolder.ofFloat(View.SCALE_X, 1.06f, 0f),
-                        PropertyValuesHolder.ofFloat(View.SCALE_Y, 1.06f, 0f),
-                        PropertyValuesHolder.ofFloat(View.ALPHA, 1f, 0f)).setDuration(T_ICON_OUT * 2 / 3);
-                out.setInterpolator(new AccelerateInterpolator(1.4f));
-                ObjectAnimator bg = ObjectAnimator.ofFloat(ov, View.ALPHA, 1f, 0f).setDuration(T_FADE_OUT);
-                bg.setInterpolator(new PathInterpolator(0.33f, 0f, 0.2f, 1f));
-                AnimatorSet set = new AnimatorSet();
-                set.playSequentially(pop, out, bg);
-                set.addListener(new AnimatorListenerAdapter() {
-                    @Override public void onAnimationEnd(Animator animation) {
-                        ViewGroup p = (ViewGroup) ov.getParent();
-                        if (p != null) p.removeView(ov);
-                        restoreBars(a);
-                        sBusy = false;
+                if (sTransitionSeq != seq) return;
+                Log.i(TAG, "reveal focus released seq=" + seq);
+                hideBars(a);
+                releaseOverlayFocus();
+                MAIN.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (sTransitionSeq != seq) return;
+                        if (targetOv != sOverlayView) return;
+                        hideBars(a);
+                        ObjectAnimator bg = ObjectAnimator.ofFloat(targetOv, View.ALPHA, 1f, 0f).setDuration(T_FADE_OUT);
+                        bg.setInterpolator(new PathInterpolator(0.33f, 0f, 0.2f, 1f));
+                        AnimatorSet set = new AnimatorSet();
+                        if (icon != null) {
+                            ObjectAnimator pop = ObjectAnimator.ofPropertyValuesHolder(icon,
+                                    PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.06f),
+                                    PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.06f)).setDuration(T_ICON_OUT / 3);
+                            pop.setInterpolator(new DecelerateInterpolator());
+                            ObjectAnimator out = ObjectAnimator.ofPropertyValuesHolder(icon,
+                                    PropertyValuesHolder.ofFloat(View.SCALE_X, 1.06f, 0f),
+                                    PropertyValuesHolder.ofFloat(View.SCALE_Y, 1.06f, 0f),
+                                    PropertyValuesHolder.ofFloat(View.ALPHA, 1f, 0f)).setDuration(T_ICON_OUT * 2 / 3);
+                            out.setInterpolator(new AccelerateInterpolator(1.4f));
+                            set.playSequentially(pop, out, bg);
+                        } else {
+                            set.play(bg);
+                        }
+                        set.addListener(new AnimatorListenerAdapter() {
+                            @Override public void onAnimationEnd(Animator animation) {
+                                if (sTransitionSeq == seq) {
+                                    removeOverlay();
+                                    restoreBars(a);
+                                    sBusy = false;
+                                    Log.i(TAG, "reveal complete seq=" + seq);
+                                }
+                            }
+                        });
+                        set.start();
                     }
-                });
-                set.start();
+                }, T_HOLD_AFTER_RECREATE);
             }
-        }, T_HOLD_AFTER_RECREATE);
+        });
     }
 
-    /** Fresh instance under the opaque hold. recreate() reuses the window and comes back with
-     *  rotated camera chrome; finish + relaunch behaves like a normal same-process launch. */
+    /** Fresh instance under the opaque hold. Build a clean same-task intent (no NEW_TASK) so
+     *  ActivityTaskManager reuses the current task without spawning a StartingWindow or task-switch
+     *  Shell transition, while the persistent TYPE_APPLICATION_OVERLAY locks orientation above it. */
     private static void relaunch(Activity a) {
         try {
-            android.content.Intent i = new android.content.Intent(a.getIntent());
+            android.content.Intent i = new android.content.Intent(a, a.getClass());
+            android.content.Intent orig = a.getIntent();
+            if (orig != null) {
+                if (orig.getAction() != null) i.setAction(orig.getAction());
+                if (orig.getData() != null) i.setData(orig.getData());
+                if (orig.getExtras() != null) i.putExtras(orig.getExtras());
+            }
             i.addFlags(android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            try { a.overrideActivityTransition(Activity.OVERRIDE_TRANSITION_CLOSE, 0, 0); } catch (Throwable ignored) {}
             a.finish();
             a.overridePendingTransition(0, 0);
             a.startActivity(i);
@@ -413,34 +500,135 @@ public final class DadaMikuTheme {
         }
     }
 
-    private static FrameLayout buildOverlay(Activity a, boolean miku, float alpha) {
-        ViewGroup decor = (ViewGroup) a.getWindow().getDecorView();
-        View old = decor.findViewWithTag(TAG_OVERLAY);
-        if (old != null) decor.removeView(old);
-        FrameLayout ov = new FrameLayout(a);
+    private static Drawable makeBackdropDrawable(boolean miku) {
+        return new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, miku
+                ? new int[] { 0xFF0C2423, 0xFF17403E, 0xFF0C2423 }
+                : new int[] { 0xFF1B130D, 0xFF2B1D12, 0xFF1B130D });
+    }
+
+    private static FrameLayout createOverlayLayout(Context ctx, boolean miku, float alpha, boolean isWmRoot) {
+        FrameLayout ov = new FrameLayout(ctx);
         ov.setTag(TAG_OVERLAY);
         ov.setClickable(true);   // swallow touches during the transition
-        ov.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, miku
-                ? new int[] { 0xFF0C2423, 0xFF17403E, 0xFF0C2423 }
-                : new int[] { 0xFF1B130D, 0xFF2B1D12, 0xFF1B130D }));
+        ov.setBackground(makeBackdropDrawable(miku));
         ov.setAlpha(alpha);
-        ov.setElevation(10000f);
-        ImageView iv = new ImageView(a);
+        // Never set elevation on a WindowManager root view: ViewRootImpl expands surfaceInsets
+        // by 2x elevation on every edge, which overflows GraphicBuffer dimensions!
+        if (!isWmRoot) ov.setElevation(10000f);
+        ImageView iv = new ImageView(ctx);
         iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        try (InputStream in = a.getAssets().open(ASSET_ICON)) {
+        try (InputStream in = ctx.getAssets().open(ASSET_ICON)) {
             Bitmap bm = BitmapFactory.decodeStream(in);
-            BitmapDrawable bd = new BitmapDrawable(a.getResources(), bm);
+            BitmapDrawable bd = new BitmapDrawable(ctx.getResources(), bm);
             bd.setFilterBitmap(true);
             iv.setImageDrawable(bd);
         } catch (Throwable t) {
             Log.w(TAG, "icon load err: " + t);
         }
-        android.util.DisplayMetrics dm = a.getResources().getDisplayMetrics();
-        int side = Math.round(0.25f * Math.min(dm.widthPixels, dm.heightPixels));   // 25% of the natural screen width
+        android.util.DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+        int side = Math.round(0.25f * Math.min(dm.widthPixels, dm.heightPixels));   // 25% of natural width
         iv.setScaleX(0f); iv.setScaleY(0f); iv.setAlpha(0f);
         ov.addView(iv, new FrameLayout.LayoutParams(side, side, Gravity.CENTER));
-        decor.addView(ov, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         return ov;
+    }
+
+    /** Primary path: persistent Application-context TYPE_APPLICATION_OVERLAY window that survives
+     *  Activity finish+relaunch seamlessly with zero black gap or status-bar flash. */
+    private static FrameLayout attachOverlay(Activity a, Context app, boolean miku, float alpha) {
+        removeOverlay();
+        try {
+            WindowManager wm = (WindowManager) app.getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null && Settings.canDrawOverlays(app)) {
+                FrameLayout ov = createOverlayLayout(app, miku, alpha, true);
+                WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                                | WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+                                | WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                        PixelFormat.TRANSLUCENT);
+                lp.gravity = Gravity.TOP | Gravity.START;
+                lp.windowAnimations = 0;
+                lp.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED;
+                lp.setFitInsetsTypes(0);
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                ov.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                    @Override public void onViewAttachedToWindow(View v) { hideViewBars(v); }
+                    @Override public void onViewDetachedFromWindow(View v) {}
+                });
+                wm.addView(ov, lp);
+                sOverlayWm = wm;
+                sOverlayLp = lp;
+                sOverlayView = ov;
+                sUsingWmOverlay = true;
+                Log.i(TAG, "overlay attached via TYPE_APPLICATION_OVERLAY");
+                return ov;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "TYPE_APPLICATION_OVERLAY failed, falling back to DecorView: " + t);
+        }
+        return attachFallbackOverlay(a, miku, alpha);
+    }
+
+    private static FrameLayout attachFallbackOverlay(Activity a, boolean miku, float alpha) {
+        removeOverlay();
+        ViewGroup decor = (ViewGroup) a.getWindow().getDecorView();
+        View old = decor.findViewWithTag(TAG_OVERLAY);
+        if (old != null) decor.removeView(old);
+        FrameLayout ov = createOverlayLayout(a, miku, alpha, false);
+        decor.addView(ov, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        sOverlayView = ov;
+        sOverlayWm = null;
+        sOverlayLp = null;
+        sUsingWmOverlay = false;
+        Log.i(TAG, "overlay attached via Activity DecorView fallback");
+        return ov;
+    }
+
+    private static void releaseOverlayFocus() {
+        if (!sUsingWmOverlay || sOverlayWm == null || sOverlayView == null || sOverlayLp == null) return;
+        try {
+            if (!sOverlayView.isAttachedToWindow()) return;
+            if ((sOverlayLp.flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0) {
+                sOverlayLp.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+                sOverlayWm.updateViewLayout(sOverlayView, sOverlayLp);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "releaseOverlayFocus err: " + t);
+        }
+    }
+
+    private static void removeOverlay() {
+        FrameLayout ov = sOverlayView;
+        WindowManager wm = sOverlayWm;
+        boolean useWm = sUsingWmOverlay;
+        sOverlayView = null;
+        sOverlayWm = null;
+        sOverlayLp = null;
+        sUsingWmOverlay = false;
+        if (ov == null) return;
+        try {
+            if (useWm && wm != null) {
+                if (ov.isAttachedToWindow()) wm.removeViewImmediate(ov);
+            } else {
+                ViewGroup p = (ViewGroup) ov.getParent();
+                if (p != null) p.removeView(ov);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "removeOverlay err: " + t);
+        }
+    }
+
+    private static void hideViewBars(View v) {
+        try {
+            WindowInsetsController c = v.getWindowInsetsController();
+            if (c != null) {
+                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                c.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static void hideBars(Activity a) {
