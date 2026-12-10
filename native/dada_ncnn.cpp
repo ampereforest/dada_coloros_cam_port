@@ -105,7 +105,7 @@ static inline float catmullRomW(float t) {
 // Section 4: Fast (<12ms) Pre-SR Multi-Scale Chroma + Shadow Cast + Edge-Preserving Bilateral Luma Denoiser
 // Runs strictly on high-zoom (>=4.5x) quarter/eighth-res ROI BEFORE Real-ESRGAN so the SR network
 // never hallucinates carpet noise out of high-ISO purple-green chroma clouds or dark sand grain.
-static void preDenoiseHighZoomRgb(uint8_t* rgb, int sw, int sh, int iso, bool isSuperZoom) {
+static void preDenoiseHighZoomRgb(uint8_t* rgb, int sw, int sh, int iso, bool strongChroma, bool isSuperZoom) {
     const size_t n = static_cast<size_t>(sw) * sh;
     std::vector<float> Y(n), Cb(n), Cr(n), tmp(n), tmp2(n);
 
@@ -157,10 +157,10 @@ static void preDenoiseHighZoomRgb(uint8_t* rgb, int sw, int sh, int iso, bool is
         }
     };
 
-    // Pass 1: fine chroma blotches (r=3); Pass 2 (SuperZoom): medium-scale purple/blue clouds (r=6)
+    // Pass 1: fine chroma blotches (r=3); Pass 2 (10x & 30x strongChroma): medium-scale purple/green clouds (r=6)
     sepJointChroma(Cb, 3, 20.0f);
     sepJointChroma(Cr, 3, 20.0f);
-    if (isSuperZoom) {
+    if (strongChroma) {
         sepJointChroma(Cb, 6, 22.0f);
         sepJointChroma(Cr, 6, 22.0f);
     }
@@ -169,47 +169,46 @@ static void preDenoiseHighZoomRgb(uint8_t* rgb, int sw, int sh, int iso, bool is
     for (size_t i = 0; i < n; ++i) {
         float yv = Y[i];
         float cmag = std::fabs(Cb[i]) + std::fabs(Cr[i]);
-        float dmask = isSuperZoom
+        float dmask = strongChroma
             ? (smoothstep(105.0f, 45.0f, yv) * smoothstep(34.0f, 14.0f, cmag))
             : (smoothstep(78.0f,  32.0f, yv) * smoothstep(24.0f, 10.0f, cmag));
-        float keep = 1.0f - (isSuperZoom ? 0.88f : 0.72f) * dmask;
+        float keep = 1.0f - (strongChroma ? 0.88f : 0.72f) * dmask;
         Cb[i] *= keep;
         Cr[i] *= keep;
     }
 
-    // SuperZoom (>10x): 2-pass dark-adaptive 5x5 bilateral luma denoise + subtle rich-black toe grounding
+    // SuperZoom (>10x ONLY): single gentle 3x3 dark-adaptive bilateral luma denoise + subtle rich-black toe.
+    // Note: 10x (!isSuperZoom) ALREADY has Qualcomm HW NOISE_REDUCTION_MODE_HIGH_QUALITY + 8-frame temporal merge,
+    // so skipping heavy luma bilateral preserves 100% of sharp wood grain & lettering while keeping zero chroma noise!
     if (isSuperZoom) {
-        const float baseSig = 10.5f + clampf(static_cast<float>(iso) * 0.0025f, 0.0f, 6.5f);
-        for (int pass = 0; pass < 2; ++pass) {
-            const float passMul = (pass == 0) ? 1.0f : 0.85f;
-            for (int y = 0; y < sh; ++y) {
-                for (int x = 0; x < sw; ++x) {
-                    const float yc = Y[static_cast<size_t>(y) * sw + x];
-                    const float sr = baseSig * passMul * (1.0f + 0.90f * smoothstep(125.0f, 45.0f, yc));
-                    const float inv2s2 = -0.5f / (sr * sr);
-                    float num = 0.0f, den = 0.0f;
-                    for (int dy = -2; dy <= 2; ++dy) {
-                        int sy = std::min(std::max(y + dy, 0), sh - 1);
-                        const float* srow = Y.data() + static_cast<size_t>(sy) * sw;
-                        for (int dx = -2; dx <= 2; ++dx) {
-                            int sx = std::min(std::max(x + dx, 0), sw - 1);
-                            float yn = srow[sx];
-                            float dl = yn - yc;
-                            float w = std::exp(dl * dl * inv2s2 - static_cast<float>(dx * dx + dy * dy) * 0.14f);
-                            num += w * yn;
-                            den += w;
-                        }
+        const float baseSig = 5.0f + clampf(static_cast<float>(iso) * 0.0010f, 0.0f, 3.0f);
+        for (int y = 0; y < sh; ++y) {
+            for (int x = 0; x < sw; ++x) {
+                const float yc = Y[static_cast<size_t>(y) * sw + x];
+                const float sr = baseSig * (1.0f + 0.65f * smoothstep(110.0f, 40.0f, yc));
+                const float inv2s2 = -0.5f / (sr * sr);
+                float num = 0.0f, den = 0.0f;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    int sy = std::min(std::max(y + dy, 0), sh - 1);
+                    const float* srow = Y.data() + static_cast<size_t>(sy) * sw;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int sx = std::min(std::max(x + dx, 0), sw - 1);
+                        float yn = srow[sx];
+                        float dl = yn - yc;
+                        float w = std::exp(dl * dl * inv2s2 - static_cast<float>(dx * dx + dy * dy) * 0.22f);
+                        num += w * yn;
+                        den += w;
                     }
-                    tmp2[static_cast<size_t>(y) * sw + x] = num / std::max(den, 1e-6f);
                 }
+                tmp2[static_cast<size_t>(y) * sw + x] = num / std::max(den, 1e-6f);
             }
-            Y.swap(tmp2);
         }
-        // Subtle monotonic shadow black-point grounding (matches MiuiCamera rich black keycaps, C1 at Y=90)
+        Y.swap(tmp2);
+        // Subtle monotonic shadow black-point grounding (matches MiuiCamera rich black keycaps, C1 at Y=85)
         for (size_t i = 0; i < n; ++i) {
-            if (Y[i] < 90.0f) {
-                float t = clampf(Y[i] / 90.0f, 0.0f, 1.0f);
-                Y[i] = 90.0f * std::pow(t, 1.18f);
+            if (Y[i] < 85.0f) {
+                float t = clampf(Y[i] / 85.0f, 0.0f, 1.0f);
+                Y[i] = 85.0f * std::pow(t, 1.12f);
             }
         }
     }
@@ -307,30 +306,27 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeEnhanceBitmapVulkan(
     const int w = static_cast<int>(binfo.width);
     const int h = static_cast<int>(binfo.height);
     const bool isSuperZoom = (zoomRatio > 10.05f);
+    const bool isStrongTele = (zoomRatio >= 7.50f); // Sprint 6 Section 2: covers BOTH 10x AND 30x!
     const bool isHighTele  = (zoomRatio >= 4.50f);
     const float extraZoom  = isSuperZoom ? clampf(zoomRatio / 10.0f, 1.0f, 3.0f) : 1.0f;
-    // Section 4: At 10.1x..30x, sample centered crop at true optical rate (w/8 x h/8 = 512x384 -> 4x SR -> 2048x1536
-    // -> crisp Catmull-Rom 2x -> 4096x3072), collapsing CamX's 3x digital bloat & slashing noise 2.7x BEFORE SR!
-    // At <=10x (0.6x/1x/2x/2.6x/10x), keep exact 1024x768 -> 4x SR -> 4096x3072 (ZERO downgrade!).
+    // Sprint 6 Section 2 Pass 2:
+    //  - 0.6x / 1x / 2x / 2.6x (<4.5x): 100% UNTOUCHED (1024x768 -> realesr_photo_x4v3 -> 4096x3072)
+    //  - 4.5x..10.05x (10x!): HW HQ_NR + 8-frame merge + multi-scale chroma pre-denoise (zero luma blur!)
+    //    -> sharp realesr_tele_x4v3 (1024x768 -> 4096x3072) + cored optical luma HF fusion = crisp wood grain & zero chroma blotches!
+    //  - >10.05x (30x!): HW HQ_NR + 8-frame merge + chroma r=3+r=6 + single gentle 3x3 luma bilateral
+    //    -> sharp realesr_tele_x4v3 (512x384 -> 2048x1536) + crisp edge lift -> Catmull-Rom 2x -> 4096x3072!
     const int qw = isSuperZoom ? (w / 8) : (w / 4);
     const int qh = isSuperZoom ? (h / 8) : (h / 4);
     const int stride = static_cast<int>(binfo.stride);
 
-    // Real-ESRGAN (SRVGGNetCompact x4v3) selection:
-    //   - 0.6x / 1x / 2x / 2.6x: realesr_photo_x4v3     (dn=0.25 -> 100% UNTOUCHED!)
-    //   - 5x..10x telephoto:     realesr_tele_x4v3      (dn=0.75 + light pre-SR chroma denoise)
-    //   - 10.1x..30x super-zoom: realesr_superzoom_x4v3 (dn=1.00 + optical-rate multi-scale pre-SR denoise!)
-    const char* modelTag  = isSuperZoom ? "realesr_superzoom_x4v3"
-                          : (isHighTele ? "realesr_tele_x4v3" : "realesr_photo_x4v3");
-    const char* paramPath = isSuperZoom ? "dada_ncnn/realesr_superzoom_x4v3.param"
-                          : (isHighTele ? "dada_ncnn/realesr_tele_x4v3.param" : "dada_ncnn/realesr_photo_x4v3.param");
-    const char* binPath   = isSuperZoom ? "dada_ncnn/realesr_superzoom_x4v3.bin"
-                          : (isHighTele ? "dada_ncnn/realesr_tele_x4v3.bin" : "dada_ncnn/realesr_photo_x4v3.bin");
+    const char* modelTag  = isHighTele ? "realesr_tele_x4v3" : "realesr_photo_x4v3";
+    const char* paramPath = isHighTele ? "dada_ncnn/realesr_tele_x4v3.param" : "dada_ncnn/realesr_photo_x4v3.param";
+    const char* binPath   = isHighTele ? "dada_ncnn/realesr_tele_x4v3.bin" : "dada_ncnn/realesr_photo_x4v3.bin";
 
-    // Golden-calibrated frequency-preserving Real-ESRGAN fusion (Pass 3 — zero pepper dots, authentic wood grain!):
-    //   - 0.6x / 1x / 2x / 2.6x: hfDeadLo=2.40..4.40 blocks 100% of single-pixel shot noise while passing
-    //     authentic wood grain & paper fibers (optWeight=0.65, optCap=10.0) over Real-ESRGAN's clean base!
-    //   - 5x..10x & 10.1x..30x: Multi-scale pre-SR denoised neural reconstruction!
+    // Golden-calibrated frequency-preserving Real-ESRGAN fusion:
+    //   - 0.6x / 1x / 2x / 2.6x: 100% UNTOUCHED!
+    //   - 7.5x..10.05x (10x): HQ_NR already cleaned chroma/shot noise -> fuse cored luma wood/text HF cleanly!
+    //   - >10.05x (30x): crisp dn=0.75 optical-rate 4x Real-ESRGAN + strong neural edge lift (zero chroma carpet!)
     float blendAlpha = 0.66f;
     float hfGain     = 0.92f;
     float optWeight  = 0.65f;
@@ -339,11 +335,19 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeEnhanceBitmapVulkan(
     float hfDeadLo   = clampf(2.20f + 0.00055f * static_cast<float>(iso), 2.40f, 4.40f);
 
     if (isSuperZoom) {
-        blendAlpha  = 1.00f; // 100% pre-denoised optical-rate 4x Real-ESRGAN super-resolution
+        blendAlpha  = 1.00f;
         hfGain      = 0.0f;
         optWeight   = 0.0f;
-        aiEdgeLift  = 0.24f;
+        aiEdgeLift  = 0.64f;
         hfDeadLo    = 6.0f;
+    } else if (isStrongTele) {
+        // 7.5x..10.05x (10x!): Crisp realesr_tele_x4v3 + clean HQ_NR cored optical luma HF (zero waxy blur, zero chroma noise!)
+        blendAlpha  = 0.84f;
+        hfGain      = 0.88f;
+        optWeight   = 0.58f;
+        optCap      = 10.5f;
+        aiEdgeLift  = 0.56f;
+        hfDeadLo    = clampf(1.80f + 0.00030f * static_cast<float>(iso), 2.00f, 3.80f);
     } else if (isHighTele) {
         blendAlpha  = 0.90f; // Crushes 10x sand-grain noise while letting Real-ESRGAN reconstruct crisp text/edges
         hfGain      = 0.70f;
@@ -511,9 +515,9 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeEnhanceBitmapVulkan(
                 }
             }
 
-            // Section 4: Pre-SR multi-scale chroma + shadow neutralization + bilateral luma denoise strictly on >=4.5x!
+            // Section 2 Pass 2: Pre-SR multi-scale chroma denoise (10x: r=3+r=6 chroma-only; 30x: chroma + gentle 3x3 luma!)
             if (isHighTele) {
-                preDenoiseHighZoomRgb(qRgb.data(), qw, qh, iso, isSuperZoom);
+                preDenoiseHighZoomRgb(qRgb.data(), qw, qh, iso, isStrongTele, isSuperZoom);
             }
 
             // Super-Zoom writes 4x SR output to intermediate (qw*4 x qh*4 = 2048x1536), then Catmull-Rom 2x -> rgba!
@@ -641,8 +645,11 @@ Java_com_oplus_camera_util_DadaIspEngine_nativeEnhanceBitmapVulkan(
                                               + 2.0f * yRowM[xL] + 4.0f * yc + 2.0f * yRowM[xR]
                                               + yRowD[xL] + 2.0f * yRowD[x] + yRowD[xR]) * 0.0625f;
                                 float aiHp = yc - blurAi;
-                                float aiGate = smoothstep(1.3f, 4.4f, std::fabs(aiHp));
-                                float aiLift = 6.5f * std::tanh((aiHp * aiEdgeLift * aiGate) / 6.5f);
+                                float aiGate = isStrongTele
+                                        ? smoothstep(0.85f, 3.2f, std::fabs(aiHp))
+                                        : smoothstep(1.3f, 4.4f, std::fabs(aiHp));
+                                float aiCap = isStrongTele ? 10.5f : 6.5f;
+                                float aiLift = aiCap * std::tanh((aiHp * aiEdgeLift * aiGate) / aiCap);
 
                                 float aiR = clampf(chR[roff + x] * 255.0f, 0.0f, 255.0f) + dcR + aiLift;
                                 float aiG = clampf(chG[roff + x] * 255.0f, 0.0f, 255.0f) + dcG + aiLift;

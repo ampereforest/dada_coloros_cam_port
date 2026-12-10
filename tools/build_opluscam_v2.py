@@ -1031,6 +1031,28 @@ def patch_opluscamera_apk():
     cmtxt = cmtxt.replace(old_cm, new_cm, 1)
     cm.write_text(cmtxt, encoding="utf-8")
 
+    # 3b2a. Sprint 6 Section 3: Hook Camera$o.onOrientationChanged(I)V -> DadaJpegSaver.onRawDeviceOrientationChanged(I)V
+    # Feeds live physical device angle (0/90/180/270) at 0 extra sensor cost so landscape (4:3/16:9/1:1/Full)
+    # & portrait EXIF + watermark orientation are 100% accurate even with Rotation Lock ON!
+    cam_o = apk_dir / "classes/com/oplus/camera/Camera$o.smali"
+    cam_o_txt = cam_o.read_text(encoding="utf-8")
+    old_cam_o = """.method public final onOrientationChanged(I)V
+    .registers 14
+
+    .line 1
+    iget-object v0, p0, Lcom/oplus/camera/Camera$o;->e:Lcom/oplus/camera/Camera;"""
+    new_cam_o = """.method public final onOrientationChanged(I)V
+    .registers 14
+
+    invoke-static {p1}, Lcom/oplus/camera/util/DadaJpegSaver;->onRawDeviceOrientationChanged(I)V
+
+    .line 1
+    iget-object v0, p0, Lcom/oplus/camera/Camera$o;->e:Lcom/oplus/camera/Camera;"""
+    assert old_cam_o in cam_o_txt, "Camera$o.onOrientationChanged anchor not found!"
+    cam_o_txt = cam_o_txt.replace(old_cam_o, new_cam_o, 1)
+    cam_o.write_text(cam_o_txt, encoding="utf-8")
+    print("  [OK] Hooked Camera$o.onOrientationChanged -> DadaJpegSaver.onRawDeviceOrientationChanged (Sprint 6 Section 3)")
+
     # 3b2b. Hook CameraManager$e.smali so toggling MASTER Format (pref_super_raw_control_key: JPG/RAW/RAW+)
     # also triggers ModeManager.reconfigureSession() (this.a.R.c1.U()V) cleanly
     cme = apk_dir / "classes/com/oplus/camera/CameraManager$e.smali"

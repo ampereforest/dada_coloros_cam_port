@@ -1446,11 +1446,18 @@ public final class DadaCameraEnhancer {
                         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
                         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL);
                     } else if (isTeleStill) {
-                        // 2.6x Tele (s5kjn5_tele3x_i, phys=4): leave stock TONEMAP/SHADING/AutoHDR/MFNR untouched
-                        // + clean EDGE_MODE_OFF / NR_MINIMAL to isolate highlight-only green tint in opMode=0!
-                        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
-                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL);
-                        Log.i(TAG, "onBuildRequest[TeleClean]: stock tonemap/shading/hdr/mfnr + EDGE_OFF/NR_MIN zoom=" + curZoom);
+                        if (curZoom >= 4.50f) {
+                            // v9.7 Sprint 6 Section 2 (5x..30x high-zoom tele): match clean live viewfinder
+                            // with full Spectra HQ Noise Reduction + Fast Edge instead of NR_MINIMAL raw speckle!
+                            builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
+                            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+                            Log.i(TAG, "onBuildRequest[HighZoomNR]: HQ_NR + EDGE_FAST zoom=" + curZoom);
+                        } else {
+                            // 2.6x Tele (s5kjn5_tele3x_i, phys=4): 100% UNCHANGED (zero downgrade on 2.6x!)
+                            builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
+                            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL);
+                            Log.i(TAG, "onBuildRequest[TeleClean]: stock tonemap/shading/hdr/mfnr + EDGE_OFF/NR_MIN zoom=" + curZoom);
+                        }
                     } else {
                         // Rapid-fire single-frame fallback: full hardware Spectra HQ NR + HQ Edge
                         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);

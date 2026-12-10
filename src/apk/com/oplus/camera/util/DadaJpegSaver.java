@@ -60,6 +60,49 @@ public final class DadaJpegSaver {
     public static volatile Uri sLastSavedUri = null;
     public static volatile String sLastSavedMime = "image/jpeg";
     private static volatile boolean sGalleryPrewarmed = false;
+    // v9.7 Sprint 6 Section 3: Real-time physical device orientation (0/90/180/270) fed directly from
+    // OplusCamera's own Camera$o OrientationEventListener (0 extra sensors, works even with Rotation Lock ON!).
+    private static volatile int sDeviceOrientationDeg = -1;
+
+    public static void onRawDeviceOrientationChanged(int rawDeg) {
+        if (rawDeg < 0 || rawDeg >= 360) return; // OrientationEventListener.ORIENTATION_UNKNOWN (-1) when flat
+        int cur = sDeviceOrientationDeg;
+        if (cur < 0) {
+            sDeviceOrientationDeg = (((rawDeg + 45) / 90) * 90) % 360;
+            return;
+        }
+        int diff = Math.abs(rawDeg - cur);
+        if (diff > 180) diff = 360 - diff;
+        if (diff >= 55) { // 10-deg hysteresis prevents jitter near 45 deg diagonal
+            sDeviceOrientationDeg = (((rawDeg + 45) / 90) * 90) % 360;
+        }
+    }
+
+    /**
+     * Resolves exact upright JPEG clockwise rotation (0/90/180/270) at shutter press for Xiaomi 15:
+     *  - Rear cameras (SENSOR_ORIENTATION=90):  (90 + deviceDeg) % 360
+     *      Portrait(0) -> 90, Landscape CCW(270) -> 0, Landscape CW(90) -> 180, Upside-Down(180) -> 270
+     *  - Front camera (SENSOR_ORIENTATION=270): (270 - deviceDeg + 360) % 360
+     *      Portrait(0) -> 270, Landscape CCW(270) -> 0, Landscape CW(90) -> 180, Upside-Down(180) -> 90
+     * Falls back cleanly to Display.getRotation() if device started flat (ORIENTATION_UNKNOWN).
+     */
+    public static int getCaptureOrientation(Context ctx, boolean front) {
+        int devDeg = sDeviceOrientationDeg;
+        if (devDeg < 0 && ctx != null) {
+            try {
+                android.view.WindowManager wm = (android.view.WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+                if (wm != null && wm.getDefaultDisplay() != null) {
+                    int rot = wm.getDefaultDisplay().getRotation();
+                    if (rot == android.view.Surface.ROTATION_90) devDeg = 270;
+                    else if (rot == android.view.Surface.ROTATION_180) devDeg = 180;
+                    else if (rot == android.view.Surface.ROTATION_270) devDeg = 90;
+                    else devDeg = 0;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (devDeg < 0) devDeg = 0;
+        return front ? ((270 - devDeg + 360) % 360) : ((90 + devDeg) % 360);
+    }
     // Section 1B: Dedicated low-priority background executor for single-frame rapid-fire overflow saves
     // so rapid-fire taps 5..10 unlock CaptureProcessor immediately without colliding with 0.55s tap cadence.
     private static final java.util.concurrent.ExecutorService sSingleSaveExec =
@@ -188,10 +231,16 @@ public final class DadaJpegSaver {
                 rawMax = Math.max(bo.outWidth, bo.outHeight);
             }
             boolean front = (rawMax == 3264);
-            if (front) {
-                // Xiaomi 15 Front Camera 1 has SENSOR_ORIENTATION=270 (vs Rear 90):
-                // compensate 180° vertical inversion while preserving horizontal selfie mirroring
-                orientation = ((orientation % 360) + 540) % 360;
+            // v9.7 Sprint 6 Section 3: Always resolve true physical orientation for single-frame shots
+            // (multi-frame burst shots already pass exact shutter-time orientation from DadaIspEngine!).
+            if (!ispEnhanced) {
+                orientation = getCaptureOrientation(context, front);
+            } else if (front) {
+                orientation = getCaptureOrientation(context, true);
+            }
+            orientation = ((orientation % 360) + 360) % 360;
+            if (orientation != 0 && orientation != 90 && orientation != 180 && orientation != 270) {
+                orientation = 90;
             }
             boolean nightMode = readNightModeActive();
             float z = readLastZoomRatio();
@@ -226,6 +275,7 @@ public final class DadaJpegSaver {
 
             // 2. Read active Hasselblad Dual Style, Soft Light, Macro, Master Effect (8 params) & Native Watermark preferences
             String dualStyle = readCameraPref(context, "pref_dual_style_key", "0");
+            String photoRatio = readCameraPref(context, "pref_camera_photo_ratio_key", "standard");
             boolean watermarkOn = isWatermarkEnabled(context);
             float softLightLvl = readEffectiveSoftLightLevel();
             boolean softLightOn = (softLightLvl > 0.01f);
@@ -255,7 +305,9 @@ public final class DadaJpegSaver {
                         work.recycle();
                         work = mut;
                     }
-                    if ((watermarkOn || isTeleOptical || front) && orientation != 0) {
+                    // v9.7 Sprint 6 Section 3: Bake upright pixel rotation on all non-50MP shots (and 50MP when watermark is ON)
+                    // so Landscape (4:3, 16:9, 1:1, Full) & Portrait photos ALWAYS have upright dimensions + bottom watermark!
+                    if ((rawMax < 8000 || watermarkOn || isTeleOptical || front) && orientation != 0) {
                         Matrix m = new Matrix();
                         m.postRotate(orientation);
                         Bitmap rotated = Bitmap.createBitmap(
@@ -270,6 +322,8 @@ public final class DadaJpegSaver {
                             work = mut;
                         }
                         finalExifOrient = 1; // upright baked in
+                    } else if (orientation == 0) {
+                        finalExifOrient = 1; // native sensor landscape is already upright!
                     }
 
                     // Match live viewfinder optical parallax compensation on 2.6x Tele (cid=4 -> cid=2 alignment)
@@ -278,6 +332,24 @@ public final class DadaJpegSaver {
                         if (aligned != null && aligned != work) {
                             work.recycle();
                             work = aligned;
+                        }
+                    }
+
+                    // v9.7 Sprint 6 Section 3: Enforce exact 1:1 square center-crop when aspect ratio is "square"
+                    // (Qualcomm HAL outputs 4096x3072 YUV even in 1:1 mode; APS normally center-crops to 3072x3072).
+                    if ("square".equals(photoRatio) && work.getWidth() != work.getHeight()) {
+                        int sq = Math.min(work.getWidth(), work.getHeight());
+                        int cx0 = (work.getWidth() - sq) / 2;
+                        int cy0 = (work.getHeight() - sq) / 2;
+                        Bitmap cropped = Bitmap.createBitmap(work, cx0, cy0, sq, sq);
+                        if (cropped != null && cropped != work) {
+                            work.recycle();
+                            work = cropped;
+                            if (!work.isMutable()) {
+                                Bitmap mut = work.copy(Bitmap.Config.ARGB_8888, true);
+                                work.recycle();
+                                work = mut;
+                            }
                         }
                     }
 
@@ -1283,6 +1355,8 @@ public final class DadaJpegSaver {
             dmVal = readDataManagerField("p9.d", "k2", "off");
         } else if ("pref_watermark_function_key".equals(key)) {
             dmVal = readDataManagerField("p9.d", "f2", "off");
+        } else if ("pref_camera_photo_ratio_key".equals(key)) {
+            dmVal = readDataManagerField("xd.c", "b", defVal != null ? defVal : "standard");
         }
         if (dmVal != null && !dmVal.isEmpty()) {
             return dmVal;

@@ -235,8 +235,12 @@ public final class DadaIspEngine {
             sIso = Math.max(50, iso);
             sEv100 = ev100;
             sIsMacro = isMacro ? 1 : 0;
-            sSessionOrient = (orientation == 0 || orientation == 90 || orientation == 180 || orientation == 270)
-                    ? orientation : -1;
+            // v9.7 Sprint 6 Section 3: Snapshot exact physical shutter-time orientation (0/90/180/270)
+            // immediately at beginBurst() so landscape (0/180) never gets overwritten by hardcoded 90!
+            int liveOrient = DadaJpegSaver.getCaptureOrientation(app, false);
+            sSessionOrient = (liveOrient == 0 || liveOrient == 90 || liveOrient == 180 || liveOrient == 270)
+                    ? liveOrient
+                    : ((orientation == 0 || orientation == 90 || orientation == 180 || orientation == 270) ? orientation : 90);
             sFirstTs = 0L;
             sArmedAtMs = now;
             sDispatched = false;
@@ -286,6 +290,11 @@ public final class DadaIspEngine {
     }
 
     private static int resolveOrientationForTs(long ts, int fallbackOrient) {
+        // v9.7 Sprint 6 Section 3: Prefer exact shutter-time physical orientation snapshotted in beginBurst()
+        // over ThumbnailHelper's CameraPictureImage.getOrientation() (which hardcodes 90 even in landscape!).
+        if (fallbackOrient == 0 || fallbackOrient == 90 || fallbackOrient == 180 || fallbackOrient == 270) {
+            return fallbackOrient;
+        }
         synchronized (LOCK) {
             Integer o = sOrientByTsMap.get(Long.valueOf(ts));
             if (o != null) {
@@ -293,8 +302,7 @@ public final class DadaIspEngine {
                 if (v == 0 || v == 90 || v == 180 || v == 270) return v;
             }
         }
-        return (fallbackOrient == 0 || fallbackOrient == 90 || fallbackOrient == 180 || fallbackOrient == 270)
-                ? fallbackOrient : 90;
+        return 90;
     }
 
     /**
@@ -570,9 +578,9 @@ public final class DadaIspEngine {
                             Log.w(TAG, "VulkanAI[sid=" + sid + "] err — keeping NEON output", nt);
                         }
                     }
-                    // Section 4: Disable post-SR Landweber PSF+CAS on 10x..30x so dark surfaces stay silky clean
-                    // (0.6x / 1x / 2x / 2.6x remain 100% untouched!)
-                    if (zoomRatio < 9.50f && (zoomRatio >= 1.80f || (zoomRatio >= 0.95f && isoVal >= 500))) {
+                    // v9.7 Sprint 6 Section 2: Disable post-SR Landweber PSF+CAS on >=4.5x (5x/10x/30x)
+                    // so dark keycaps & shadows stay silky clean (0.6x / 1x / 2x / 2.6x remain 100% untouched!)
+                    if (zoomRatio < 4.50f && (zoomRatio >= 1.80f || (zoomRatio >= 0.95f && isoVal >= 500))) {
                         try {
                             nativeRestoreTeleClarity(outBmp, isoVal, zoomRatio, macroFlag, isIszActive);
                         } catch (Throwable ct) {

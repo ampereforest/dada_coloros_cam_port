@@ -159,69 +159,47 @@ public final class DadaPunchHoleGlowView extends View {
         int vh = getHeight();
         if (vw <= 0 || vh <= 0) return;
 
-        Rect best = null;
+        // v9.7 Sprint 6 Section 4: Exact physical Xiaomi 15 (dada, 1200x2670 OLED) punch-hole coordinates
+        // verified directly from stock Xiaomi 15 HyperOS product/overlay/DevicesAndroidOverlay.apk
+        // (config_mainBuiltInDisplayCutout = "M 0,0 H -34 V 140 H 34 V 0 H 0 Z", r = 34.0 px,
+        // status_bar_padding_top = 26 px, status_bar_padding_bottom = 20 px, measured icon/lens center cy = 71.0 px).
+        // ColorOS's padded DisplayCutout shifts cy down by ~18 px for status bar comfort; anchoring directly
+        // to Xiaomi 15's true physical lens center + display rotation keeps the ring dead-center in all orientations!
+        float shortSide = (float) Math.min(vw, vh);
+        float scale = shortSide / 1200.0f;
+        float physOffset = 71.0f * scale;
+        float radius = 34.0f * scale;
+
+        int dispRot = android.view.Surface.ROTATION_0;
         try {
-            WindowInsets wi = (insets != null) ? insets : getRootWindowInsets();
-            DisplayCutout dc = (wi != null) ? wi.getDisplayCutout() : null;
-            if (dc == null) {
+            android.view.Display disp = getDisplay();
+            if (disp == null) {
                 WindowManager wm = (WindowManager) getContext().getSystemService(Context.WINDOW_SERVICE);
-                if (wm != null && wm.getCurrentWindowMetrics() != null) {
-                    dc = wm.getCurrentWindowMetrics().getWindowInsets().getDisplayCutout();
-                }
+                if (wm != null) disp = wm.getDefaultDisplay();
             }
-            if (dc != null) {
-                List<Rect> rects = dc.getBoundingRects();
-                if (rects != null) {
-                    int minArea = Integer.MAX_VALUE;
-                    for (int i = 0; i < rects.size(); i++) {
-                        Rect r = rects.get(i);
-                        if (r != null && !r.isEmpty()) {
-                            int area = r.width() * r.height();
-                            if (area < minArea) {
-                                minArea = area;
-                                best = r;
-                            }
-                        }
-                    }
-                }
-            }
+            if (disp != null) dispRot = disp.getRotation();
         } catch (Throwable ignored) {}
 
         float cx;
         float cy;
-        float radius;
-        if (best != null) {
-            // Punch-hole bounding rect starts at the top/side screen edge; the circular camera lens sits
-            // toward the inner end of the cutout rect with diameter ~ min(width, height) clamped cleanly.
-            int bw = best.width();
-            int bh = best.height();
-            float dia = Math.min(bw, bh);
-            if (dia < 14f * mDensity) dia = 18f * mDensity;
-            if (dia > 34f * mDensity) dia = 26f * mDensity;
-            radius = dia * 0.5f;
-            cx = best.exactCenterX();
-            cy = best.exactCenterY();
-            if (best.top == 0 && bh > bw * 1.15f) {
-                // Portrait top cutout rect extends from y=0 to bottom of hole
-                cy = best.bottom - radius - 2.0f * mDensity;
-            } else if (best.left == 0 && bw > bh * 1.15f) {
-                // ROTATION_90 left cutout rect extends from x=0 to right edge of hole
-                cx = best.right - radius - 2.0f * mDensity;
-            } else if (best.right >= vw - 2 && bw > bh * 1.15f) {
-                // ROTATION_270 right cutout rect
-                cx = best.left + radius + 2.0f * mDensity;
-            }
-        } else {
-            // Xiaomi 15 fallback if DisplayCutout insets are transiently null
-            radius = 10.5f * mDensity;
-            if (vw > vh) {
-                cx = 23.0f * mDensity;
-                cy = vh * 0.5f;
+        if (vw > vh) {
+            // Landscape: ROTATION_90 puts physical top bezel (punch-hole) on LEFT edge; ROTATION_270 puts it on RIGHT
+            if (dispRot == android.view.Surface.ROTATION_270) {
+                cx = vw - physOffset;
             } else {
-                cx = vw * 0.5f;
-                cy = 23.0f * mDensity;
+                cx = physOffset;
+            }
+            cy = vh * 0.5f;
+        } else {
+            // Portrait: ROTATION_180 puts physical top bezel at BOTTOM; ROTATION_0 at TOP
+            cx = vw * 0.5f;
+            if (dispRot == android.view.Surface.ROTATION_180) {
+                cy = vh - physOffset;
+            } else {
+                cy = physOffset;
             }
         }
+        String rotTag = "dada_phys_rot" + dispRot;
 
         boolean changed = Math.abs(cx - mCx) > 0.5f || Math.abs(cy - mCy) > 0.5f
                 || Math.abs(radius - mCutoutRadius) > 0.5f;
@@ -247,7 +225,7 @@ public final class DadaPunchHoleGlowView extends View {
             mRingPaint.setShader(mSweepGradient);
             if (!mLoggedBounds) {
                 mLoggedBounds = true;
-                Log.i(TAG, "cutout resolved: rect=" + best + " center=(" + Math.round(mCx)
+                Log.i(TAG, "cutout resolved[" + rotTag + "]: center=(" + Math.round(mCx)
                         + "," + Math.round(mCy) + ") r=" + Math.round(mCutoutRadius)
                         + " view=" + vw + "x" + vh);
             }
