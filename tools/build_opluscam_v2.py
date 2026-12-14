@@ -2635,15 +2635,35 @@ def patch_configs():
     out_cuc = OUT / "camera_unit_config"
     out_cuc.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
-    # Stage PMX110_17.0.1.202 oplus_camera_config & camera_unit_feature_config.protobuf
-    for fn in ("oplus_camera_config", "camera_unit_feature_config.protobuf"):
-        src_p = PMX_MNT / "odm/etc/camera/config" / fn
-        dst_p = OUT / fn
-        if src_p.is_file():
-            shutil.copyfile(src_p, dst_p)
-        else:
-            assert dst_p.is_file(), f"Missing {dst_p} (and {src_p} not mounted)"
-    print("  [OK] Wrote out/camera_unit_config (HAL-safe opMode=0 for video_60fps & high_pixel_mode) + PMX110_17.0.1.202 configs")
+    # Generate clean plaintext oplus_camera_config (native UpdateHelper.getConfigString UTF-8 JSON)
+    # so OppoGallery2's CameraConfigInitializer natively enables Hasselblad + ColorOS watermark
+    # families WITHOUT requiring libOplusSecurity.so (which would otherwise decrypt MTK PMX110
+    # oplus_camera_algo_switch_config inside OplusCamera and break Xiaomi SM8750 capture).
+    plain_cam_cfg = {
+        "file_version": "20261214.0",
+        "file_data": [
+            {"VendorTag": "com.oplus.camera.support.custom.hasselblad.watermark", "Value": "1"},
+            {"VendorTag": "com.oplus.use.hasselblad.style.support", "Value": "1"},
+            {"VendorTag": "com.oplus.watermark.is.new.project.behavior", "Value": "1"},
+            {"VendorTag": "com.oplus.camera.support.custom.color.watermark", "Value": "1"},
+            {"VendorTag": "com.oplus.camera.capture.hdr.support", "Value": "1"},
+            {"VendorTag": "com.oplus.camera.hasselblad.super.definition.support", "Value": "1"},
+            {"VendorTag": "com.oplus.feature.video.hlg10.support", "Value": "1"},
+            {"VendorTag": "com.oplus.feature.video.dv.support", "Value": "1"},
+            {"VendorTag": "com.oplus.feature.video.8k.support", "Value": "1"},
+            {"VendorTag": "com.oplus.feature.color.palette.support", "Value": "1"},
+        ],
+    }
+    (OUT / "oplus_camera_config").write_text(json.dumps(plain_cam_cfg, indent=2) + "\n", encoding="utf-8")
+
+    # Stage PMX110_17.0.1.202 camera_unit_feature_config.protobuf
+    src_p = PMX_MNT / "odm/etc/camera/config/camera_unit_feature_config.protobuf"
+    dst_p = OUT / "camera_unit_feature_config.protobuf"
+    if src_p.is_file():
+        shutil.copyfile(src_p, dst_p)
+    else:
+        assert dst_p.is_file(), f"Missing {dst_p} (and {src_p} not mounted)"
+    print("  [OK] Wrote out/camera_unit_config + plaintext out/oplus_camera_config (native Hasselblad watermarks) + protobuf")
 
 
 def patch_sdk_rebase():

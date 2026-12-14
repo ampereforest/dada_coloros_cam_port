@@ -1,0 +1,15 @@
+{
+  "file_version": "20261214.0",
+  "file_data": [
+    {"VendorTag": "com.oplus.camera.support.custom.hasselblad.watermark", "Value": "1"},
+    {"VendorTag": "com.oplus.use.hasselblad.style.support", "Value": "1"},
+    {"VendorTag": "com.oplus.watermark.is.new.project.behavior", "Value": "1"},
+    {"VendorTag": "com.oplus.camera.support.custom.color.watermark", "Value": "1"},
+    {"VendorTag": "com.oplus.camera.capture.hdr.support", "Value": "1"},
+    {"VendorTag": "com.oplus.camera.hasselblad.super.definition.support", "Value": "1"},
+    {"VendorTag": "com.oplus.feature.video.hlg10.support", "Value": "1"},
+    {"VendorTag": "com.oplus.feature.video.dv.support", "Value": "1"},
+    {"VendorTag": "com.oplus.feature.video.8k.support", "Value": "1"},
+    {"VendorTag": "com.oplus.feature.color.palette.support", "Value": "1"}
+  ]
+}

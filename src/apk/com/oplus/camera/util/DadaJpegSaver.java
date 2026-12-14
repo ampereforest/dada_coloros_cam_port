@@ -739,11 +739,19 @@ public final class DadaJpegSaver {
             boolean rFlag = "true".equalsIgnoreCase(readDataManagerField("p9.d", "y1", Boolean.FALSE));
 
             JSONObject json = null;
+            File wmDir = new File(appCtx.getFilesDir(), "photo_watermark");
+            String resolvedResDir = null;
             if (styleId != null && !styleId.isEmpty()) {
+                File subDir = new File(wmDir, styleId);
+                if (subDir.isDirectory()) {
+                    resolvedResDir = subDir.getAbsolutePath();
+                }
                 try {
                     Class<?> dlp = Class.forName("dl.p");
+                    String dlpArg = (subDir.isDirectory() || rFlag)
+                            ? ("/photo_watermark/" + styleId) : styleId;
                     Object obj = dlp.getMethod("U", Context.class, String.class, boolean.class)
-                            .invoke(null, appCtx, styleId, Boolean.TRUE);
+                            .invoke(null, appCtx, dlpArg, Boolean.TRUE);
                     if (obj instanceof JSONObject) {
                         json = (JSONObject) obj;
                     }
@@ -752,11 +760,32 @@ public final class DadaJpegSaver {
                 }
             }
 
-            // Fallback: read directly from files/photo_watermark/<styleId>.json or newest *.json
+            // Fallback: read directly from files/photo_watermark/<styleId>/<styleId>.json,
+            // files/photo_watermark/<styleId>.json, or newest *.json (including 1-level subdirs)
             if (json == null) {
-                File wmDir = new File(appCtx.getFilesDir(), "photo_watermark");
-                File target = (styleId != null && !styleId.isEmpty())
-                        ? new File(wmDir, styleId + ".json") : null;
+                File target = null;
+                if (styleId != null && !styleId.isEmpty()) {
+                    File subJson = new File(new File(wmDir, styleId), styleId + ".json");
+                    File flatJson = new File(wmDir, styleId + ".json");
+                    if (subJson.isFile()) {
+                        target = subJson;
+                    } else if (flatJson.isFile()) {
+                        target = flatJson;
+                    } else {
+                        File subDir = new File(wmDir, styleId);
+                        if (subDir.isDirectory()) {
+                            File[] subFiles = subDir.listFiles();
+                            if (subFiles != null) {
+                                for (File sf : subFiles) {
+                                    if (sf.isFile() && sf.getName().endsWith(".json")) {
+                                        target = sf;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if (target == null || !target.isFile()) {
                     File[] files = wmDir.listFiles();
                     long bestMod = -1L;
@@ -765,6 +794,16 @@ public final class DadaJpegSaver {
                             if (f.isFile() && f.getName().endsWith(".json") && f.lastModified() > bestMod) {
                                 bestMod = f.lastModified();
                                 target = f;
+                            } else if (f.isDirectory()) {
+                                File[] subFiles = f.listFiles();
+                                if (subFiles != null) {
+                                    for (File sf : subFiles) {
+                                        if (sf.isFile() && sf.getName().endsWith(".json") && sf.lastModified() > bestMod) {
+                                            bestMod = sf.lastModified();
+                                            target = sf;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -780,6 +819,9 @@ public final class DadaJpegSaver {
                     json = new JSONObject(new String(raw, StandardCharsets.UTF_8));
                     String fn = target.getName();
                     styleId = fn.substring(0, fn.length() - 5);
+                    if (target.getParentFile() != null) {
+                        resolvedResDir = target.getParentFile().getAbsolutePath();
+                    }
                 }
             }
 
@@ -806,17 +848,18 @@ public final class DadaJpegSaver {
             gCls.getField("P").setBoolean(yuvInfo, true); // Photo watermark (not /video_watermark)
             gCls.getField("z0").set(yuvInfo, json);
             gCls.getField("Q").set(yuvInfo, styleGroup != null ? styleGroup : "Frame");
-            // Lzs/g;->X is the watermark asset directory path (dl.p.J or <filesDir>/photo_watermark), NOT styleId!
-            String resDirPath = null;
-            try {
-                Object dlpJ = Class.forName("dl.p").getField("J").get(null);
-                if (dlpJ instanceof String && !((String) dlpJ).isEmpty()) {
-                    resDirPath = (String) dlpJ;
-                }
-            } catch (Throwable ignored) {}
+            // Lzs/g;->X is the watermark asset directory path (<filesDir>/photo_watermark/<styleId> or <filesDir>/photo_watermark)
+            String resDirPath = resolvedResDir;
             if (resDirPath == null) {
-                File wmDirObj = new File(appCtx.getFilesDir(), "photo_watermark");
-                resDirPath = wmDirObj.getAbsolutePath();
+                try {
+                    Object dlpJ = Class.forName("dl.p").getField("J").get(null);
+                    if (dlpJ instanceof String && !((String) dlpJ).isEmpty()) {
+                        resDirPath = (String) dlpJ;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (resDirPath == null) {
+                resDirPath = wmDir.getAbsolutePath();
             }
             gCls.getField("X").set(yuvInfo, resDirPath);
             gCls.getField("R").setBoolean(yuvInfo, rFlag);
