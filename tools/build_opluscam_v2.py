@@ -1308,16 +1308,21 @@ def patch_opluscamera_apk():
     bm.write_text(bmtxt, encoding="utf-8")
     print("  [OK] Hooked DadaPreviewStyle Hardware ISP TONEMAP_CURVE into BaseMode (startup + live toggle) + GL y0.h/y0.s & dd/e.G2")
 
-    # 4. Replace DadaJpegSaver + DadaIspEngine in classes7 (v9.7 HDR+ DCT Wiener + Guided Clarity + 100% Native Watermark)
-    for pat in ("DadaJpegSaver*.smali", "DadaIspEngine*.smali"):
+    # 4. Replace DadaJpegSaver + DadaIspEngine + DadaCustomDeviceName in classes7
+    # (v9.7 HDR+ DCT Wiener + Guided Clarity + 100% Native Watermark + Sprint 20 Custom device names)
+    for pat in ("DadaJpegSaver*.smali", "DadaIspEngine*.smali", "DadaCustomDeviceName*.smali"):
         for old_f in (apk_dir / "classes7/com/oplus/camera/util").glob(pat):
             old_f.unlink()
     compile_java_to_smali(
-        [WORK / "src/DadaIspEngine.java", WORK / "src/DadaJpegSaver.java"],
+        [
+            WORK / "src/DadaCustomDeviceName.java",
+            WORK / "src/DadaIspEngine.java",
+            WORK / "src/DadaJpegSaver.java",
+        ],
         apk_dir / "classes7",
         "jpegsaver",
     )
-    print("  [OK] Compiled DadaIspEngine + DadaJpegSaver v9.7 into classes7")
+    print("  [OK] Compiled DadaCustomDeviceName + DadaIspEngine + DadaJpegSaver into classes7")
 
     # 4b. Clamp CaptureProcessor.l() Night burstCapture picture count (CameraRequestTag.A == 0 -> 1)
     cpf = apk_dir / "classes7/com/oplus/camera/module/processor/captureprocessor/CaptureProcessor.smali"
@@ -1613,20 +1618,30 @@ def patch_opluscamera_apk():
     invoke-static {p1}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->setActiveFilter(Ljava/lang/String;)V"""
     assert old_bgv in bgvtxt, "classes4/bg/v.smali updateFilterParam :cond_94 anchor not found!"
     bgvtxt = bgvtxt.replace(old_bgv, new_bgv, 1)
-    # v9.9 Sprint 19 Section 7: Also sync Photo-mode Soft Light & Style intensity in bg/v.j5()
+    # v9.9 Sprint 19/20 Section 4: Sync Photo-mode Soft Light (raw p2 0..3 + type v0) & Style intensity in bg/v.j5()
     ws_ln_bgv = r"(?:\s*\.line \d+\s*|\s*)*"
     pat_bgv_sl = re.compile(
         r'(:cond_b5' + ws_ln_bgv + r'move-object v0, v3' + ws_ln_bgv + r':goto_b6)',
         re.S,
     )
     bgvtxt, n_bgv_sl = pat_bgv_sl.subn(
-        r'\1\n\n    invoke-static {v0, p3}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onPhotoFilterUpdate(Ljava/lang/String;I)V',
+        r'\1\n\n    invoke-static {v0, p2, p3}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onPhotoFilterUpdateEx(Ljava/lang/String;II)V',
         bgvtxt,
         count=1,
     )
     assert n_bgv_sl == 1, f"classes4/bg/v.smali :cond_b5/:goto_b6 softLight anchor count={n_bgv_sl}"
+
+    # Sprint 20 Section 4: Hook FilterPresenter.u4(I)V (universal funnel for Photo SoftLightScaleBar l0.g -> dg/l.q -> t4 -> u4 & resets)
+    old_bgv_u4 = ".method public final u4(I)V\n    .registers 19\n"
+    new_bgv_u4 = (
+        ".method public final u4(I)V\n"
+        "    .registers 19\n\n"
+        "    invoke-static/range {p1 .. p1}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onPhotoSoftLightIndex(I)V\n"
+    )
+    assert bgvtxt.count(old_bgv_u4) == 1, f"classes4/bg/v.smali u4(I)V anchor count={bgvtxt.count(old_bgv_u4)}"
+    bgvtxt = bgvtxt.replace(old_bgv_u4, new_bgv_u4, 1)
     bgv.write_text(bgvtxt, encoding="utf-8")
-    print("  [OK] Hooked DadaPreviewStyle.setActiveFilter + onPhotoFilterUpdate into classes4/bg/v.smali")
+    print("  [OK] Hooked DadaPreviewStyle.setActiveFilter + onPhotoFilterUpdateEx + onPhotoSoftLightIndex into classes4/bg/v.smali")
 
     # 4f1a. v9.9 Sprint 19 Section 7: Hook Photo-mode Effects 2D toning pad (Tonality bg/y, Saturation bg/a0)
     #       and Style intensity slider (bg/z) — strictly isolated from Master mode (ff/p$b & if/e1)!
@@ -2624,6 +2639,77 @@ def patch_opluscamera_apk():
     assert n_moda == 1, f"module/a.smali E7() :cond_4a6 anchor count={n_moda}"
     moda.write_text(moda_txt, encoding="utf-8")
     print("  [OK] Hooked DadaCameraConfig.fixVideoSatZoomConfig into classes7/com/oplus/camera/module/a.smali E7() (1080p60 0.6x SAT)")
+
+    # 4q. v9.9 Sprint 20 Section 7: "Custom device names" dynamic watermark setting
+    #     1) Hook MarketNameInfo (classes7/dt/d.smali a/b/c/d/e) -> DadaCustomDeviceName.resolveMarketName()
+    dtd_f = apk_dir / "classes7/dt/d.smali"
+    dtd_txt = dtd_f.read_text(encoding="utf-8")
+    dtd_txt, n_dtd_p0 = re.subn(
+        r'(    return-object p0)',
+        r'    invoke-static {p0}, Lcom/oplus/camera/util/DadaCustomDeviceName;->resolveMarketName(Ljava/lang/String;)Ljava/lang/String;\n\n    move-result-object p0\n\n\1',
+        dtd_txt,
+    )
+    dtd_txt, n_dtd_v0 = re.subn(
+        r'(    return-object v0)',
+        r'    invoke-static {v0}, Lcom/oplus/camera/util/DadaCustomDeviceName;->resolveMarketName(Ljava/lang/String;)Ljava/lang/String;\n\n    move-result-object v0\n\n\1',
+        dtd_txt,
+    )
+    assert n_dtd_p0 >= 1 and n_dtd_v0 >= 6, f"classes7/dt/d.smali return-object counts unexpected: p0={n_dtd_p0}, v0={n_dtd_v0}"
+    dtd_f.write_text(dtd_txt, encoding="utf-8")
+
+    #     2) Hook WatermarkProcessParameter.covertToWatermarkYuvInfo -> DadaCustomDeviceName.applyToYuvInfo(v0)
+    wpp_f = apk_dir / "classes7/com/oplus/ocs/camera/ipuapi/process/watermark/entity/WatermarkProcessParameter.smali"
+    wpp_txt = wpp_f.read_text(encoding="utf-8")
+    old_wpp_b = "    iput-object v1, v0, Lzs/g;->B:Ljava/lang/String;\n"
+    new_wpp_b = (
+        "    iput-object v1, v0, Lzs/g;->B:Ljava/lang/String;\n\n"
+        "    invoke-static {v0}, Lcom/oplus/camera/util/DadaCustomDeviceName;->applyToYuvInfo(Ljava/lang/Object;)V\n"
+    )
+    assert wpp_txt.count(old_wpp_b) == 1, f"WatermarkProcessParameter Lzs/g;->B anchor count={wpp_txt.count(old_wpp_b)}"
+    wpp_f.write_text(wpp_txt.replace(old_wpp_b, new_wpp_b, 1), encoding="utf-8")
+
+    #     3) Protect "pref_dada_custom_device_name" from CameraSettingActivityFragment.Y() key-whitelist removal
+    #        AND inject directly above M1 ("pref_about_key") inside K1 (same grouped card) right after Y(K1) + M1 init!
+    csaf_f = apk_dir / "classes7/com/oplus/camera/setting/CameraSettingActivityFragment.smali"
+    csaf_txt = csaf_f.read_text(encoding="utf-8")
+    ws_ln_csaf = r"(?:\s*\.line \d+\s*|\s*)*"
+    pat_csaf_y = re.compile(
+        r'(invoke-static \{v2\}, Lcom/oplus/camera/common/config/CameraSettingsConfig;->getSupportSettingMenuKey\(Ljava/lang/String;\)Z'
+        + ws_ln_csaf + r'move-result v2'
+        + ws_ln_csaf + r'if-nez v2, :cond_1e)',
+        re.S,
+    )
+    csaf_txt, n_csaf_y = pat_csaf_y.subn(
+        r'invoke-static {v2}, Lcom/oplus/camera/util/DadaCustomDeviceName;->isProtectedSettingKey(Ljava/lang/String;)Z\n\n'
+        r'    move-result v3\n\n'
+        r'    if-nez v3, :cond_1e\n\n'
+        r'\1',
+        csaf_txt,
+        count=1,
+    )
+    assert n_csaf_y == 1, f"CameraSettingActivityFragment.Y() whitelist anchor count={n_csaf_y}"
+    # Bump .registers 4 -> 5 in Y(COUIPreferenceCategory)V since we used v3 (p0 is last reg)
+    old_y_hdr = ".method public static Y(Lcom/coui/appcompat/preference/COUIPreferenceCategory;)V\n    .registers 4\n"
+    new_y_hdr = ".method public static Y(Lcom/coui/appcompat/preference/COUIPreferenceCategory;)V\n    .registers 5\n"
+    assert csaf_txt.count(old_y_hdr) == 1, f"CameraSettingActivityFragment.Y() header count={csaf_txt.count(old_y_hdr)}"
+    csaf_txt = csaf_txt.replace(old_y_hdr, new_y_hdr, 1)
+
+    pat_csaf_m1 = re.compile(
+        r'(iget-object v8, v0, Lcom/oplus/camera/setting/CameraSettingActivityFragment;->M1:Lcom/coui/appcompat/preference/COUIJumpPreference;'
+        + ws_ln_csaf + r'if-eqz v8, :cond_707'
+        + ws_ln_csaf + r'new-instance v12, Lcom/oplus/camera/setting/w0;'
+        + ws_ln_csaf + r'invoke-direct \{v12, v0, v2\}, Lcom/oplus/camera/setting/w0;-><init>\(Lcom/oplus/camera/setting/CameraSettingActivityFragment;I\)V'
+        + ws_ln_csaf + r'iput-object v12, v8, Landroidx/preference/Preference;->f:Landroidx/preference/Preference\$d;)',
+        re.S,
+    )
+    csaf_txt, n_csaf_m1 = pat_csaf_m1.subn(
+        r'\1\n\n    invoke-static {v0, v8}, Lcom/oplus/camera/util/DadaCustomDeviceName;->injectSettingsRow(Ljava/lang/Object;Ljava/lang/Object;)V',
+        csaf_txt,
+        count=1,
+    )
+    assert n_csaf_m1 == 1, f"CameraSettingActivityFragment M1 anchor count={n_csaf_m1}"
+    csaf_f.write_text(csaf_txt, encoding="utf-8")
+    print(f"  [OK] Hooked DadaCustomDeviceName (dt/d p0={n_dtd_p0} v0={n_dtd_v0}, WPP.covertToWatermarkYuvInfo, CSAF.Y + M1)")
 
     # 5. Reassemble classes.dex, classes2.dex, classes3.dex, classes4.dex, classes7.dex and repack OplusCamera.apk
     for dex in ("classes", "classes2", "classes3", "classes4", "classes7"):

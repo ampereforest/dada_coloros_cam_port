@@ -211,6 +211,17 @@ public final class DadaPreviewStyle {
         return 1.0f;
     }
 
+    /**
+     * Sprint 20 Section 4: Calibrated optical Pro-Mist Soft Light levels for Photo mode
+     * (None=0.00 < Weak=0.36 < Medium=0.74 < Strong=1.18) with unmistakably distinct halation.
+     */
+    private static float mapPhotoSoftLightLevel(int idx) {
+        if (idx <= 0) return 0.0f;
+        if (idx == 1) return 0.36f;
+        if (idx == 2) return 0.74f;
+        return 1.18f;
+    }
+
     private static String extractDataKeyName(Object dataKeyObj) {
         if (dataKeyObj == null) return null;
         if (dataKeyObj instanceof String) return (String) dataKeyObj;
@@ -334,11 +345,36 @@ public final class DadaPreviewStyle {
     }
 
     /**
+     * Sprint 20 Section 4: Hooked directly at entry of FilterPresenter (Lbg/v;->u4(I)V),
+     * the universal Photo SoftLightScaleBar / Reset / Filter-restore funnel (strictly isolated from Master).
+     */
+    public static void onPhotoSoftLightIndex(int uiIdx) {
+        int clamped = clampInt(uiIdx, 0, 3);
+        if (sPhotoSoftLight != clamped) {
+            sPhotoSoftLight = clamped;
+            Log.i(TAG, "onPhotoSoftLightIndex: slIdx=" + clamped
+                    + " lvl=" + mapPhotoSoftLightLevel(clamped)
+                    + " [int=" + sPhotoStyleIntensity + " tonality=" + sPhotoTonality + " sat=" + sPhotoSaturation + "]");
+        }
+    }
+
+    /**
      * Hooked into FilterPresenter (Lbg/v;->j5):
      * Syncs Photo mode Soft Light level (0..3) and Style intensity (0..100) on filter/softlight updates.
      */
     public static void onPhotoFilterUpdate(String softLightType, int intensity) {
+        onPhotoFilterUpdateEx(softLightType, -1, intensity);
+    }
+
+    /**
+     * Sprint 20 Section 4: Also accepts direct raw UI index p2 (0..3) from bg/v.j5 so Photo Soft Light
+     * works even when pref_soft_light_process_key causes softLightType to fall back to "default".
+     */
+    public static void onPhotoFilterUpdateEx(String softLightType, int softLightIdx, int intensity) {
         int slIdx = resolveSoftLightIndex(softLightType);
+        if (slIdx == 0 && softLightIdx >= 0 && softLightIdx <= 3) {
+            slIdx = softLightIdx;
+        }
         boolean changed = (slIdx != sPhotoSoftLight);
         sPhotoSoftLight = slIdx;
         if (intensity >= 0 && intensity <= 100) {
@@ -346,7 +382,8 @@ public final class DadaPreviewStyle {
             sPhotoStyleIntensity = intensity;
         }
         if (changed) {
-            Log.i(TAG, "onPhotoFilterUpdate: softLight=" + softLightType + "(" + slIdx + ")"
+            Log.i(TAG, "onPhotoFilterUpdateEx: softLight=" + softLightType + " rawIdx=" + softLightIdx
+                    + " -> slIdx=" + slIdx + " lvl=" + mapPhotoSoftLightLevel(slIdx)
                     + " intensity=" + sPhotoStyleIntensity
                     + " [tonality=" + sPhotoTonality + " sat=" + sPhotoSaturation + "]");
         }
@@ -386,7 +423,7 @@ public final class DadaPreviewStyle {
             float ml = mapMasterSoftLightLevel(sMasterSoftLight);
             if (ml > lvl) lvl = ml;
         } else if (!isVideoModeActive()) {
-            float pl = mapMasterSoftLightLevel(sPhotoSoftLight);
+            float pl = mapPhotoSoftLightLevel(sPhotoSoftLight);
             if (pl > lvl) lvl = pl;
         }
         return lvl;
@@ -1743,23 +1780,43 @@ public final class DadaPreviewStyle {
             softLightBody =
                     "    if (uDadaMasterB.w > 0.01) {\n"
                     + "        float sl = uDadaMasterB.w;\n"
-                    + "        vec2 r1 = vec2(0.0085, 0.0085);\n"
-                    + "        vec2 r2 = vec2(0.0190, 0.0190);\n"
-                    + "        vec3 s1 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2( r1.x, 0.0), 0.0, 1.0)).rgb;\n"
-                    + "        vec3 s2 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(-r1.x, 0.0), 0.0, 1.0)).rgb;\n"
-                    + "        vec3 s3 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(0.0,  r1.y), 0.0, 1.0)).rgb;\n"
-                    + "        vec3 s4 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(0.0, -r1.y), 0.0, 1.0)).rgb;\n"
-                    + "        vec3 s5 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2( r2.x,  r2.y), 0.0, 1.0)).rgb;\n"
-                    + "        vec3 s6 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(-r2.x,  r2.y), 0.0, 1.0)).rgb;\n"
-                    + "        vec3 s7 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2( r2.x, -r2.y), 0.0, 1.0)).rgb;\n"
-                    + "        vec3 s8 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(-r2.x, -r2.y), 0.0, 1.0)).rgb;\n"
-                    + "        vec3 ring = (s1 + s2 + s3 + s4) * 0.15 + (s5 + s6 + s7 + s8) * 0.10;\n"
-                    + "        float rl = dot(ring, vec3(0.2126, 0.7152, 0.0722));\n"
-                    + "        float hl = smoothstep(0.45, 0.96, rl);\n"
-                    + "        vec3 bloom = ring * hl * vec3(1.06, 1.02, 0.96);\n"
-                    + "        // Screen-blend luminous Pro-Mist halation + dreamy milky shadow veil scaled by sl\n"
-                    + "        vec3 veiled = c * (1.0 - 0.08 * sl) + vec3(0.036, 0.032, 0.030) * sl;\n"
-                    + "        c = 1.0 - (1.0 - clamp(veiled, 0.0, 1.0)) * (1.0 - clamp(bloom * (0.62 * sl), 0.0, 0.78));\n"
+                    + "        float sln = clamp(sl, 0.0, 1.25);\n"
+                    + "        float spread = mix(0.68, 1.42, clamp(sln / 1.18, 0.0, 1.0));\n"
+                    + "        vec2 r1 = vec2(0.0075, 0.0075) * spread;\n"
+                    + "        vec2 r2 = vec2(0.0175, 0.0175) * spread;\n"
+                    + "        vec2 r3 = vec2(0.0320, 0.0320) * spread;\n"
+                    + "        vec3 t1 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2( r1.x, 0.0), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 t2 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(-r1.x, 0.0), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 t3 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(0.0,  r1.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 t4 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(0.0, -r1.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 t5 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2( r2.x,  r2.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 t6 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(-r2.x,  r2.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 t7 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2( r2.x, -r2.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 t8 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(-r2.x, -r2.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 t9 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2( r3.x, 0.0), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 t10 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(-r3.x, 0.0), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 t11 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(0.0,  r3.y), 0.0, 1.0)).rgb;\n"
+                    + "        vec3 t12 = " + texFn + "(" + oesSampler + ", clamp(uv + vec2(0.0, -r3.y), 0.0, 1.0)).rgb;\n"
+                    + "        // Per-tap highlight extraction BEFORE Gaussian sum so bright edges genuinely bloom into dark neighbors\n"
+                    + "        vec3 bloom = vec3(0.0);\n"
+                    + "        bloom += t1  * smoothstep(0.42, 0.90, dot(t1,  vec3(0.2126, 0.7152, 0.0722))) * 0.11;\n"
+                    + "        bloom += t2  * smoothstep(0.42, 0.90, dot(t2,  vec3(0.2126, 0.7152, 0.0722))) * 0.11;\n"
+                    + "        bloom += t3  * smoothstep(0.42, 0.90, dot(t3,  vec3(0.2126, 0.7152, 0.0722))) * 0.11;\n"
+                    + "        bloom += t4  * smoothstep(0.42, 0.90, dot(t4,  vec3(0.2126, 0.7152, 0.0722))) * 0.11;\n"
+                    + "        bloom += t5  * smoothstep(0.42, 0.90, dot(t5,  vec3(0.2126, 0.7152, 0.0722))) * 0.085;\n"
+                    + "        bloom += t6  * smoothstep(0.42, 0.90, dot(t6,  vec3(0.2126, 0.7152, 0.0722))) * 0.085;\n"
+                    + "        bloom += t7  * smoothstep(0.42, 0.90, dot(t7,  vec3(0.2126, 0.7152, 0.0722))) * 0.085;\n"
+                    + "        bloom += t8  * smoothstep(0.42, 0.90, dot(t8,  vec3(0.2126, 0.7152, 0.0722))) * 0.085;\n"
+                    + "        bloom += t9  * smoothstep(0.42, 0.90, dot(t9,  vec3(0.2126, 0.7152, 0.0722))) * 0.055;\n"
+                    + "        bloom += t10 * smoothstep(0.42, 0.90, dot(t10, vec3(0.2126, 0.7152, 0.0722))) * 0.055;\n"
+                    + "        bloom += t11 * smoothstep(0.42, 0.90, dot(t11, vec3(0.2126, 0.7152, 0.0722))) * 0.055;\n"
+                    + "        bloom += t12 * smoothstep(0.42, 0.90, dot(t12, vec3(0.2126, 0.7152, 0.0722))) * 0.055;\n"
+                    + "        bloom *= vec3(1.06, 1.02, 0.96);\n"
+                    + "        // Subtle optical soft-focus micro-diffusion + dreamy Pro-Mist veil + screen halation\n"
+                    + "        vec3 softAvg = 0.25 * (t1 + t2 + t3 + t4);\n"
+                    + "        vec3 softC = mix(c, softAvg, clamp(0.14 * sln * sln, 0.0, 0.24));\n"
+                    + "        vec3 veiled = softC * (1.0 - 0.09 * sln) + vec3(0.036, 0.032, 0.028) * (sln * sln);\n"
+                    + "        c = 1.0 - (1.0 - clamp(veiled, 0.0, 1.0)) * (1.0 - clamp(bloom * (0.98 * sln), 0.0, 0.90));\n"
                     + "        c = clamp(c, 0.0, 1.0);\n"
                     + "    }\n";
         } else {
@@ -2223,9 +2280,11 @@ public final class DadaPreviewStyle {
             parallaxScale = TELE_PARALLAX_SCALE;
             offU = TELE_OFF_U;
             offV = TELE_OFF_V;
-        } else if (z > 2.05f && z < 2.60f) {
-            // Smooth cubic ease-in-out pre-scale ramp during 1x -> 2.6x glide so magnification stays continuous
-            float k = smoothstep(2.05f, 2.52f, z);
+        } else if (z > 2.02f) {
+            // Sprint 20 Section 5: Smooth cubic ramp 2.02x -> 2.28x and HOLD 1.11x across 2.28x..2.60x+
+            // Eliminates BOTH the 11% bounce-back cliff at z=2.60f (while Wide waits for Tele) AND
+            // the 5% T->W scale jump at z=2.30f during 2.6x -> 2.0x zoom-out!
+            float k = smoothstep(2.02f, 2.28f, z);
             parallaxScale = 1.0f + (TELE_PARALLAX_SCALE - 1.0f) * k;
         }
 

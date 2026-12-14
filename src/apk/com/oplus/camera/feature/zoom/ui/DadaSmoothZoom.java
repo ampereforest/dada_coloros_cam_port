@@ -4,6 +4,7 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.lang.reflect.Field;
@@ -242,13 +243,40 @@ public final class DadaSmoothZoom {
             anim.setInterpolator(EASE_INTERPOLATOR);
             overrideDurationScale(anim);
 
-            final double startRatio = start;
+            // Sprint 20 Section 5: Eliminate 120Hz (~8ms) CamX setRepeatingRequest queue flood
+            // (+250ms backlog & CHISAT OFE drops on 2x <-> 2.6x physical Wide<->Tele handoff!).
+            // Pace HAL dispatches to CamX's real 30fps cadence (~30ms) + kick partner lens wakeup
+            // immediately at t=0 (2.06x for W->T, 2.52x for T->W) while preserving monotonic glide.
+            final boolean isWideToTeleHop = (start >= 1.85f && start < 2.45f && target >= 2.50f);
+            final boolean isTeleToWideHop = (start >= 2.45f && target <= 2.15f && target >= 1.85f);
+            final long minStepIntervalMs = (isWideToTeleHop || isTeleToWideHop) ? 30L : 26L;
+            final double startRatio = isWideToTeleHop
+                    ? Math.max((double) start, 2.06d)
+                    : (isTeleToWideHop ? Math.min((double) start, 2.52d) : (double) start);
             final double ratioFactor = target / startRatio;
+            final long[] lastDispatchMs = new long[] { 0L };
+            final float[] lastSentRatio = new float[] { -1f };
             anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
                 @Override
                 public void onAnimationUpdate(ValueAnimator a) {
                     float eased = ((Float) a.getAnimatedValue()).floatValue();
-                    float ratio = (float) (startRatio * Math.pow(ratioFactor, eased));
+                    long now = SystemClock.uptimeMillis();
+                    boolean isFirst = (lastDispatchMs[0] == 0L);
+                    boolean isFinal = (eased >= 0.998f);
+                    if (!isFirst && !isFinal && (now - lastDispatchMs[0]) < minStepIntervalMs) {
+                        return;
+                    }
+                    float ratio = isFinal ? target : (float) (startRatio * Math.pow(ratioFactor, eased));
+                    // Enforce strict monotonicity so HAL never receives a jitter/backward delta
+                    if (lastSentRatio[0] > 0f) {
+                        if (target > startRatio && ratio < lastSentRatio[0]) ratio = lastSentRatio[0];
+                        else if (target < startRatio && ratio > lastSentRatio[0]) ratio = lastSentRatio[0];
+                        if (!isFinal && Math.abs(ratio - lastSentRatio[0]) < 0.004f) {
+                            return;
+                        }
+                    }
+                    lastDispatchMs[0] = now;
+                    lastSentRatio[0] = ratio;
                     sActiveRatios.put(uiManager, Float.valueOf(ratio));
                     try {
                         sQMethod.invoke(uiManager, Float.valueOf(ratio), Float.valueOf(ratio),

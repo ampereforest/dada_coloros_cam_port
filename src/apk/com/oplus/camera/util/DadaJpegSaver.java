@@ -867,8 +867,9 @@ public final class DadaJpegSaver {
             }
             gCls.getField("X").set(yuvInfo, resDirPath);
             gCls.getField("R").setBoolean(yuvInfo, rFlag);
-            gCls.getField("A").set(yuvInfo, "Xiaomi 15");
-            gCls.getField("B").set(yuvInfo, "Xiaomi 15");
+            String devName = DadaCustomDeviceName.getEffectiveDeviceName(appCtx);
+            gCls.getField("A").set(yuvInfo, devName);
+            gCls.getField("B").set(yuvInfo, devName);
             gCls.getField("J0").set(yuvInfo, src);
 
             // Compute native image ratio type via com.adobe.internal.xmp.impl.e.h(w, h)
@@ -1186,7 +1187,7 @@ public final class DadaJpegSaver {
      */
     private static void applySoftLightInPlace(Bitmap bmp, float strength) {
         if (bmp == null || strength <= 0.01f) return;
-        final float sl = Math.max(0f, Math.min(1f, strength));
+        final float sl = Math.max(0f, Math.min(1.25f, strength));
         final int w = bmp.getWidth();
         final int h = bmp.getHeight();
         if (w < 64 || h < 64) return;
@@ -1198,28 +1199,37 @@ public final class DadaJpegSaver {
             small.getPixels(px, 0, sw, 0, 0, sw, sh);
             small.recycle();
 
-            // Extract smoothstep highlight bright-pass (luma 0.45..0.96 -> 115..245)
+            // Sprint 20 Section 4: 1:1 optical parity with DadaPreviewStyle 12-tap Pro-Mist shader
+            // Extract per-pixel smoothstep highlight bright-pass (luma 0.42..0.90) + full-color soft-focus copy
             float[] hr = new float[sw * sh];
             float[] hg = new float[sw * sh];
             float[] hb = new float[sw * sh];
+            float[] srOrig = new float[sw * sh];
+            float[] sgOrig = new float[sw * sh];
+            float[] sbOrig = new float[sw * sh];
             for (int i = 0; i < px.length; i++) {
                 int c = px[i];
                 float r = ((c >> 16) & 0xff) / 255.0f;
                 float g = ((c >> 8) & 0xff) / 255.0f;
                 float b = (c & 0xff) / 255.0f;
+                srOrig[i] = r;
+                sgOrig[i] = g;
+                sbOrig[i] = b;
                 float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                float t = (y - 0.45f) / 0.51f;
+                float t = (y - 0.42f) / 0.48f;
                 if (t < 0f) t = 0f; else if (t > 1f) t = 1f;
                 float hl = t * t * (3f - 2f * t);
                 hr[i] = r * hl * 1.06f;
                 hg[i] = g * hl * 1.02f;
                 hb[i] = b * hl * 0.96f;
             }
-            // 3 separable box-blur passes (radius=7 at 1/8 scale ~= 56px full-res optical Pro-Mist halo)
+            // 3 separable box-blur passes (Gaussian approx) with spread scaled dynamically by Weak/Medium/Strong
             float[] tmpR = new float[sw * sh];
             float[] tmpG = new float[sw * sh];
             float[] tmpB = new float[sw * sh];
-            int rad = Math.max(4, Math.min(10, sw / 55));
+            float spreadScale = 0.68f + 0.74f * Math.min(1f, sl / 1.18f);
+            int baseRad = Math.max(4, Math.min(12, sw / 52));
+            int rad = Math.max(3, Math.min(16, Math.round(baseRad * spreadScale)));
             for (int pass = 0; pass < 3; pass++) {
                 // Horizontal
                 for (int y = 0; y < sh; y++) {
@@ -1261,10 +1271,16 @@ public final class DadaJpegSaver {
                 }
             }
 
-            // Stream full-res rows with bilinear bloom lookup + screen blend + dreamy veil
+            // Stream full-res rows with bilinear bloom lookup + optical soft-focus micro-diffusion + dreamy veil
             int[] row = new int[w];
             float scaleX = (float) (sw - 1) / Math.max(1, w - 1);
             float scaleY = (float) (sh - 1) / Math.max(1, h - 1);
+            float softMix = Math.min(0.24f, 0.14f * sl * sl);
+            float keep = 1.0f - 0.09f * sl;
+            float veilR = 0.036f * sl * sl;
+            float veilG = 0.032f * sl * sl;
+            float veilB = 0.028f * sl * sl;
+            float bloomGain = 0.98f * sl;
             for (int y = 0; y < h; y++) {
                 bmp.getPixels(row, 0, w, 0, y, w, 1);
                 float fy = y * scaleY;
@@ -1282,15 +1298,25 @@ public final class DadaJpegSaver {
                     float w10 = dx * (1f - dy);
                     float w01 = (1f - dx) * dy;
                     float w11 = dx * dy;
-                    float br = Math.min(0.78f, (hr[ro0 + x0] * w00 + hr[ro0 + x1] * w10 + hr[ro1 + x0] * w01 + hr[ro1 + x1] * w11) * (0.62f * sl));
-                    float bg = Math.min(0.78f, (hg[ro0 + x0] * w00 + hg[ro0 + x1] * w10 + hg[ro1 + x0] * w01 + hg[ro1 + x1] * w11) * (0.62f * sl));
-                    float bb = Math.min(0.78f, (hb[ro0 + x0] * w00 + hb[ro0 + x1] * w10 + hb[ro1 + x0] * w01 + hb[ro1 + x1] * w11) * (0.62f * sl));
+                    float br = Math.min(0.90f, (hr[ro0 + x0] * w00 + hr[ro0 + x1] * w10 + hr[ro1 + x0] * w01 + hr[ro1 + x1] * w11) * bloomGain);
+                    float bg = Math.min(0.90f, (hg[ro0 + x0] * w00 + hg[ro0 + x1] * w10 + hg[ro1 + x0] * w01 + hg[ro1 + x1] * w11) * bloomGain);
+                    float bb = Math.min(0.90f, (hb[ro0 + x0] * w00 + hb[ro0 + x1] * w10 + hb[ro1 + x0] * w01 + hb[ro1 + x1] * w11) * bloomGain);
 
                     int c = row[x];
-                    float keep = 1.0f - 0.08f * sl;
-                    float vr = Math.min(1f, (((c >> 16) & 0xff) / 255.0f) * keep + 0.036f * sl);
-                    float vg = Math.min(1f, (((c >> 8) & 0xff) / 255.0f) * keep + 0.032f * sl);
-                    float vb = Math.min(1f, ((c & 0xff) / 255.0f) * keep + 0.030f * sl);
+                    float cr = ((c >> 16) & 0xff) / 255.0f;
+                    float cg = ((c >> 8) & 0xff) / 255.0f;
+                    float cb = (c & 0xff) / 255.0f;
+                    if (softMix > 0.005f) {
+                        float srSoft = srOrig[ro0 + x0] * w00 + srOrig[ro0 + x1] * w10 + srOrig[ro1 + x0] * w01 + srOrig[ro1 + x1] * w11;
+                        float sgSoft = sgOrig[ro0 + x0] * w00 + sgOrig[ro0 + x1] * w10 + sgOrig[ro1 + x0] * w01 + sgOrig[ro1 + x1] * w11;
+                        float sbSoft = sbOrig[ro0 + x0] * w00 + sbOrig[ro0 + x1] * w10 + sbOrig[ro1 + x0] * w01 + sbOrig[ro1 + x1] * w11;
+                        cr += (srSoft - cr) * softMix;
+                        cg += (sgSoft - cg) * softMix;
+                        cb += (sbSoft - cb) * softMix;
+                    }
+                    float vr = Math.min(1f, cr * keep + veilR);
+                    float vg = Math.min(1f, cg * keep + veilG);
+                    float vb = Math.min(1f, cb * keep + veilB);
 
                     float or = 1f - (1f - vr) * (1f - br);
                     float og = 1f - (1f - vg) * (1f - bg);
@@ -1302,7 +1328,8 @@ public final class DadaJpegSaver {
                 }
                 bmp.setPixels(row, 0, w, 0, y, w, 1);
             }
-            Log.i(TAG, "applySoftLightInPlace: applied Pro-Mist highlight diffusion bloom to " + w + "x" + h);
+            Log.i(TAG, "applySoftLightInPlace: applied Pro-Mist bloom (sl="
+                    + String.format(Locale.US, "%.2f", sl) + ", rad=" + rad + ") to " + w + "x" + h);
         } catch (Throwable t) {
             Log.w(TAG, "applySoftLightInPlace err: " + t);
         }
