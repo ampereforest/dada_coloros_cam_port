@@ -26,6 +26,7 @@ public final class DadaZoomAnimator {
     private static Handler sAnimHandler;
     private static Runnable sPendingStep;
     private static volatile boolean sAnimating = false;
+    private static volatile boolean sExternalSmoothZoom = false;
 
     private static volatile float sStartRatio = 1.0f;
     private static volatile float sCurrentRatio = 1.0f;
@@ -44,6 +45,18 @@ public final class DadaZoomAnimator {
 
     public static boolean isAnimating() {
         return sAnimating;
+    }
+
+    /**
+     * Coordinated with DadaSmoothZoom (OFlow Photo-mode Bezier-log handoff, credit @naten_e_mire):
+     * while external UI-driven 120Hz smooth zoom is active, pass every zoom step straight to HAL
+     * without double-easing. Video/Master/Portrait remain driven by DadaZoomAnimator untouched.
+     */
+    public static void setExternalSmoothZoomActive(boolean active) {
+        sExternalSmoothZoom = active;
+        if (active) {
+            cancel();
+        }
     }
 
     /**
@@ -109,6 +122,15 @@ public final class DadaZoomAnimator {
         long now = SystemClock.uptimeMillis();
         long dtReq = now - sLastRequestMs;
         sLastRequestMs = now;
+
+        // Pass 120Hz OFlow Photo-mode smooth zoom frames directly to HAL (zero double-easing)
+        if (sExternalSmoothZoom) {
+            cancel();
+            sCurrentRatio = target;
+            sTargetRatio = target;
+            sLastHalRatio = target;
+            return target;
+        }
 
         // Ignore duplicate/trailing AE/AF/UI requests for the exact same in-flight target
         if (sAnimating && sActiveCam == cam && Math.abs(target - sTargetRatio) < 0.002f) {

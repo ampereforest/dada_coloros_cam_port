@@ -24,6 +24,7 @@ public final class DadaCameraConfig {
     private static final HashMap<String, String> W_OVERRIDES = new HashMap<>();
     private static final HashMap<String, String> Y_OVERRIDES = new HashMap<>();
     public static volatile boolean sIsMasterModeActive = false;
+    public static volatile boolean sIsVideoModeActive = false;
     private static volatile Object sLastDecisionResult = null;
     private static volatile java.lang.ref.WeakReference<Object> sActiveCaptureProcRef = null;
     private static volatile java.lang.ref.WeakReference<Object> sActiveCaptureInfoRef = null;
@@ -149,6 +150,15 @@ public final class DadaCameraConfig {
         W_OVERRIDES.put("com.oplus.feature.video.1080p60fps.tele.support", "true");
         W_OVERRIDES.put("com.oplus.feature.video.720p60fps.tele.support", "true");
         W_OVERRIDES.put("com.oplus.feature.video.4k60fps.ultrawide.support", "true");
+        // Video SAT 60fps & 4K60 seamless lens switching (unlocks 0.6x ultrawide during 1080p60/4K60 recording)
+        W_OVERRIDES.put("com.oplus.feature.video.sat.support", "true");
+        W_OVERRIDES.put("com.oplus.feature.video.sat.mask", "7");
+        W_OVERRIDES.put("com.oplus.feature.sat.60fps.hide.ultra.wide.icon", "false");
+        W_OVERRIDES.put("com.oplus.feature.sat.hide.ultra.wide.icon", "false");
+        W_OVERRIDES.put("com.oplus.ultra.wide.4K.or.60fps.support", "true");
+        W_OVERRIDES.put("com.oplus.video.sat.60fps.main.zoom.range", "0.6,10.0");
+        W_OVERRIDES.put("com.oplus.feature.video.super.eis.sat.support", "true");
+        W_OVERRIDES.put("com.oplus.camera.video.60fps.super.eis.force_nonsat", "false");
         W_OVERRIDES.put("com.oplus.feature.master.video.24fps.support", "true");
         W_OVERRIDES.put("com.oplus.feature.master.video.8k.support", "true");
         // Front selfie video: 720p30/60, 1080p30/60, 4K30/60
@@ -269,6 +279,36 @@ public final class DadaCameraConfig {
     }
 
     /**
+     * Hooked at exit of CommonVideoMode (module/a.E7):
+     * Keeps rear Video (720p/1080p/4K @ 30fps & 60fps) in unified Camera 0 SAT mode so
+     * ZoomUIManager.C0() preserves mCameraMinZoomValue=0.6f and never disables 0.6x during recording.
+     * Leaves Front camera, 8K, and 120fps untouched.
+     */
+    public static void fixVideoSatZoomConfig(Object cfg) {
+        if (cfg == null) return;
+        try {
+            Class<?> cls = cfg.getClass();
+            boolean front = cls.getField("C").getBoolean(cfg);
+            boolean sat = cls.getField("e").getBoolean(cfg);
+            boolean m = cls.getField("m").getBoolean(cfg);
+            boolean n = cls.getField("n").getBoolean(cfg);
+            boolean hideUw = cls.getField("K").getBoolean(cfg);
+            float fps = cls.getField("H0").getFloat(cfg);
+            String size = (String) cls.getField("I0").get(cfg);
+            if (!front && !"video_size_8k".equals(size) && fps <= 60.5f) {
+                cls.getField("e").setBoolean(cfg, true);
+                cls.getField("m").setBoolean(cfg, false);
+                cls.getField("n").setBoolean(cfg, false);
+                cls.getField("K").setBoolean(cfg, false);
+                Log.i("DadaCameraConfig", "fixVideoSatZoomConfig: unlocked rear SAT 0.6x (size="
+                        + size + " fps=" + fps + " prev sat=" + sat + " m=" + m + " n=" + n + " K=" + hideUw + ")");
+            }
+        } catch (Throwable t) {
+            Log.w("DadaCameraConfig", "fixVideoSatZoomConfig err: " + t);
+        }
+    }
+
+    /**
      * Hooked into j9/a.e(mode, camId, algo): unlocks native Portrait bokeh blur slider,
      * portrait filters, and retouch/beauty controls without requiring OPPO dual-cam APS table entries.
      */
@@ -302,6 +342,7 @@ public final class DadaCameraConfig {
             fMode.setAccessible(true);
             String mode = (String) fMode.get(protoCfg);
             sIsMasterModeActive = ("professional_mode".equals(mode) || "master_mode".equals(mode));
+            sIsVideoModeActive = (mode != null && (mode.contains("video") || mode.contains("Video") || "movie_mode".equals(mode)));
             if ("portrait_mode".equals(mode)) {
                 out.add("com.oplus.camera.feature.zoom");
                 out.add("com.oplus.camera.feature.portrait.blur");

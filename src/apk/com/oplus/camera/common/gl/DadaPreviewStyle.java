@@ -152,8 +152,17 @@ public final class DadaPreviewStyle {
     private static volatile int sMasterVignette = 0;
     private static volatile boolean sMasterModeFieldInit = false;
     private static Field sMasterModeField = null;
+    private static volatile boolean sVideoModeFieldInit = false;
+    private static Field sVideoModeField = null;
     private static volatile boolean sDataKeyNameFieldInit = false;
     private static Field sDataKeyNameField = null;
+
+    // v9.9 Sprint 19 Section 7: Photo-mode Effects 2D toning pad (Tonality/Saturation) + Style intensity + Soft light
+    // Strictly isolated from Master mode's 8 fine-tune sliders (sMaster*).
+    private static volatile int sPhotoStyleIntensity = 100;
+    private static volatile int sPhotoTonality = 0;
+    private static volatile int sPhotoSaturation = 0;
+    private static volatile int sPhotoSoftLight = 0;
 
     public static boolean isMasterModeActive() {
         if (!sMasterModeFieldInit) {
@@ -168,6 +177,24 @@ public final class DadaPreviewStyle {
         if (sMasterModeField != null) {
             try {
                 return sMasterModeField.getBoolean(null);
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    public static boolean isVideoModeActive() {
+        if (!sVideoModeFieldInit) {
+            sVideoModeFieldInit = true;
+            try {
+                Class<?> cls = Class.forName("com.oplus.camera.configure.DadaCameraConfig");
+                Field f = cls.getField("sIsVideoModeActive");
+                f.setAccessible(true);
+                sVideoModeField = f;
+            } catch (Throwable ignored) {}
+        }
+        if (sVideoModeField != null) {
+            try {
+                return sVideoModeField.getBoolean(null);
             } catch (Throwable ignored) {}
         }
         return false;
@@ -267,11 +294,100 @@ public final class DadaPreviewStyle {
         };
     }
 
+    /**
+     * Hooked into Photo mode PaletteContrastController (Lbg/y;->a & c):
+     * Live 2D toning pad Tonality (-100..+100), Reset (0), and per-filter restore.
+     */
+    public static void onPhotoPaletteTonality(int val) {
+        int clamped = clampInt(val, -100, 100);
+        if (sPhotoTonality != clamped) {
+            sPhotoTonality = clamped;
+            Log.i(TAG, "onPhotoPaletteTonality: tonality=" + clamped
+                    + " [int=" + sPhotoStyleIntensity + " sat=" + sPhotoSaturation + " sl=" + sPhotoSoftLight + "]");
+        }
+    }
+
+    /**
+     * Hooked into Photo mode PaletteSaturationController (Lbg/a0;->a & c):
+     * Live 2D toning pad Saturation (-100..+100), Reset (0), and per-filter restore.
+     */
+    public static void onPhotoPaletteSaturation(int val) {
+        int clamped = clampInt(val, -100, 100);
+        if (sPhotoSaturation != clamped) {
+            sPhotoSaturation = clamped;
+            Log.i(TAG, "onPhotoPaletteSaturation: sat=" + clamped
+                    + " [int=" + sPhotoStyleIntensity + " tonality=" + sPhotoTonality + " sl=" + sPhotoSoftLight + "]");
+        }
+    }
+
+    /**
+     * Hooked into Photo mode PaletteFilterIntensityController (Lbg/z;->a):
+     * Live Style intensity slider (0..100), Reset (100), and per-filter restore.
+     */
+    public static void onPhotoStyleIntensity(int val) {
+        int clamped = clampInt(val, 0, 100);
+        if (sPhotoStyleIntensity != clamped) {
+            sPhotoStyleIntensity = clamped;
+            Log.i(TAG, "onPhotoStyleIntensity: intensity=" + clamped
+                    + " [tonality=" + sPhotoTonality + " sat=" + sPhotoSaturation + " sl=" + sPhotoSoftLight + "]");
+        }
+    }
+
+    /**
+     * Hooked into FilterPresenter (Lbg/v;->j5):
+     * Syncs Photo mode Soft Light level (0..3) and Style intensity (0..100) on filter/softlight updates.
+     */
+    public static void onPhotoFilterUpdate(String softLightType, int intensity) {
+        int slIdx = resolveSoftLightIndex(softLightType);
+        boolean changed = (slIdx != sPhotoSoftLight);
+        sPhotoSoftLight = slIdx;
+        if (intensity >= 0 && intensity <= 100) {
+            if (intensity != sPhotoStyleIntensity) changed = true;
+            sPhotoStyleIntensity = intensity;
+        }
+        if (changed) {
+            Log.i(TAG, "onPhotoFilterUpdate: softLight=" + softLightType + "(" + slIdx + ")"
+                    + " intensity=" + sPhotoStyleIntensity
+                    + " [tonality=" + sPhotoTonality + " sat=" + sPhotoSaturation + "]");
+        }
+    }
+
+    private static int resolveSoftLightIndex(String type) {
+        if (type == null || type.isEmpty() || "default".equalsIgnoreCase(type)) return 0;
+        try {
+            Class<?> cls = Class.forName("com.oplus.camera.filter.FilterHelper$SoftLightMapping");
+            Object res = cls.getMethod("getUiIndexByType", String.class).invoke(null, type);
+            if (res instanceof Integer) {
+                return clampInt(((Integer) res).intValue(), 0, 3);
+            }
+        } catch (Throwable ignored) {}
+        String tl = type.toLowerCase(Locale.US);
+        if (tl.contains("roumei")) return 1;
+        if (tl.contains("menglong")) return 2;
+        if (tl.contains("menghuan")) return 3;
+        return 0;
+    }
+
+    /**
+     * Snapshot for DadaJpegSaver when NOT in Master or Video mode.
+     * Matches getMasterEffectParams() 8-slot layout: [intensity, softLight, tonality, saturation, 0, 0, 0, 0].
+     */
+    public static int[] getPhotoEffectParams() {
+        if (isMasterModeActive() || isVideoModeActive()) return null;
+        return new int[] {
+                sPhotoStyleIntensity, sPhotoSoftLight, sPhotoTonality, sPhotoSaturation,
+                0, 0, 0, 0
+        };
+    }
+
     public static float getEffectiveSoftLightLevel() {
         float lvl = isSoftLightEnabled() ? 1.0f : 0.0f;
         if (isMasterModeActive()) {
             float ml = mapMasterSoftLightLevel(sMasterSoftLight);
             if (ml > lvl) lvl = ml;
+        } else if (!isVideoModeActive()) {
+            float pl = mapMasterSoftLightLevel(sPhotoSoftLight);
+            if (pl > lvl) lvl = pl;
         }
         return lvl;
     }
@@ -1837,6 +1953,7 @@ public final class DadaPreviewStyle {
         }
         if (locs.length > 6) {
             boolean masterOn = isMasterModeActive();
+            boolean photoEffectOn = !masterOn && !isVideoModeActive();
             if (locs[5] >= 0) {
                 if (masterOn) {
                     GLES20.glUniform4f(locs[5],
@@ -1844,6 +1961,12 @@ public final class DadaPreviewStyle {
                             sMasterContrast / 100.0f,
                             sMasterSaturation / 100.0f,
                             sMasterColdWarm / 100.0f);
+                } else if (photoEffectOn) {
+                    GLES20.glUniform4f(locs[5],
+                            sPhotoStyleIntensity / 100.0f,
+                            sPhotoTonality / 100.0f,
+                            sPhotoSaturation / 100.0f,
+                            0.0f);
                 } else {
                     GLES20.glUniform4f(locs[5], 1.0f, 0.0f, 0.0f, 0.0f);
                 }

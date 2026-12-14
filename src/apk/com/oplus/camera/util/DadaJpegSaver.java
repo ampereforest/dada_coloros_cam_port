@@ -281,7 +281,9 @@ public final class DadaJpegSaver {
             boolean softLightOn = (softLightLvl > 0.01f);
             boolean macroOn = readMacroModeActive();
             int[] masterParams = readMasterEffectParams();
-            boolean hasMasterTuning = hasActiveMasterTuning(masterParams);
+            int[] photoParams = (masterParams == null) ? readPhotoEffectParams() : null;
+            int[] effectParams = (masterParams != null) ? masterParams : photoParams;
+            boolean hasEffectTuning = hasActiveMasterTuning(effectParams);
 
             byte[] finalBytes = jpeg;
             int finalExifOrient = toExifOrientation(orientation);
@@ -290,7 +292,7 @@ public final class DadaJpegSaver {
             String finalFilterApplied = "default";
             boolean isTeleOptical = (!front && z >= 2.50f && rawMax < 8000);
             boolean applyStyle = ("0".equals(dualStyle) || "1".equals(dualStyle) || "2".equals(dualStyle));
-            if (ownedBmp != null || applyStyle || watermarkOn || softLightOn || macroOn || hasMasterTuning || isTeleOptical || front || nightMode) {
+            if (ownedBmp != null || applyStyle || watermarkOn || softLightOn || macroOn || hasEffectTuning || isTeleOptical || front || nightMode) {
                 Bitmap work = ownedBmp;
                 if (work == null) {
                     BitmapFactory.Options decOpts = new BitmapFactory.Options();
@@ -355,9 +357,9 @@ public final class DadaJpegSaver {
 
                     // In-place 64-row strip Hasselblad style (<5 MB peak extra RAM even at 50MP!)
                     // Skip legacy 3x3 unsharp when ispEnhanced=true (libdada_isp.so already ran Guided Filter clarity!)
-                    float masterIntensity01 = (masterParams != null) ? (Math.max(0, Math.min(100, masterParams[0])) / 100.0f) : 1.0f;
+                    float effectIntensity01 = (effectParams != null) ? (Math.max(0, Math.min(100, effectParams[0])) / 100.0f) : 1.0f;
                     boolean hasFilterOrLut = hasActiveFilterOrLut();
-                    float dualStyleBlend = (!hasFilterOrLut && masterParams != null) ? masterIntensity01 : 1.0f;
+                    float dualStyleBlend = (!hasFilterOrLut && effectParams != null) ? effectIntensity01 : 1.0f;
                     if (nightMode) {
                         applyNightEnhanceInPlace(work);
                     } else if (applyStyle) {
@@ -365,11 +367,11 @@ public final class DadaJpegSaver {
                     }
 
                     // Composable 1:1 3D LUT / Film / Hasselblad / B&W Filter grading (matches DadaPreviewStyle live shader)
-                    finalFilterApplied = applyActiveFilterInPlace(work, masterIntensity01);
+                    finalFilterApplied = applyActiveFilterInPlace(work, effectIntensity01);
 
-                    // Section 5A: Master Mode fine-tuning parameters (Tonality, Saturation, Cold/Warm, Cyan/Magenta, Sharpness, Vignette)
-                    if (hasMasterTuning) {
-                        applyMasterEffectParamsInPlace(work, masterParams);
+                    // Master Mode (8 params) OR Photo Mode Effects 2D toning pad (Tonality, Saturation)
+                    if (hasEffectTuning) {
+                        applyMasterEffectParamsInPlace(work, effectParams);
                     }
 
                     // Macro shot micro-detail luminance sharpening (skipped when ispEnhanced=true: native ISP already applies macro clarity)
@@ -480,7 +482,9 @@ public final class DadaJpegSaver {
                     + " master=" + (masterParams != null
                             ? (masterParams[0] + "," + masterParams[1] + "," + masterParams[2] + "," + masterParams[3]
                                + "," + masterParams[4] + "," + masterParams[5] + "," + masterParams[6] + "," + masterParams[7])
-                            : "off")
+                            : (photoParams != null
+                               ? ("photo:" + photoParams[0] + "," + photoParams[1] + "," + photoParams[2] + "," + photoParams[3])
+                               : "off"))
                     + " night=" + nightMode + " front=" + front + " exifOrient=" + finalExifOrient
                     + " wm=" + watermarkOn + " wmTemplate=" + wmStyleApplied
                     + " iso=" + iso + " exp=" + formatShutter(exposureNs));
@@ -987,6 +991,17 @@ public final class DadaJpegSaver {
         try {
             Class<?> ps = Class.forName("com.oplus.camera.common.gl.DadaPreviewStyle");
             Object v = ps.getMethod("getMasterEffectParams").invoke(null);
+            if (v instanceof int[] && ((int[]) v).length >= 8) {
+                return (int[]) v;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static int[] readPhotoEffectParams() {
+        try {
+            Class<?> ps = Class.forName("com.oplus.camera.common.gl.DadaPreviewStyle");
+            Object v = ps.getMethod("getPhotoEffectParams").invoke(null);
             if (v instanceof int[] && ((int[]) v).length >= 8) {
                 return (int[]) v;
             }

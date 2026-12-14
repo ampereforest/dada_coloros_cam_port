@@ -1612,8 +1612,56 @@ def patch_opluscamera_apk():
 
     invoke-static {p1}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->setActiveFilter(Ljava/lang/String;)V"""
     assert old_bgv in bgvtxt, "classes4/bg/v.smali updateFilterParam :cond_94 anchor not found!"
-    bgv.write_text(bgvtxt.replace(old_bgv, new_bgv, 1), encoding="utf-8")
-    print("  [OK] Hooked DadaPreviewStyle.setActiveFilter into classes4/bg/v.smali updateFilterParam()")
+    bgvtxt = bgvtxt.replace(old_bgv, new_bgv, 1)
+    # v9.9 Sprint 19 Section 7: Also sync Photo-mode Soft Light & Style intensity in bg/v.j5()
+    ws_ln_bgv = r"(?:\s*\.line \d+\s*|\s*)*"
+    pat_bgv_sl = re.compile(
+        r'(:cond_b5' + ws_ln_bgv + r'move-object v0, v3' + ws_ln_bgv + r':goto_b6)',
+        re.S,
+    )
+    bgvtxt, n_bgv_sl = pat_bgv_sl.subn(
+        r'\1\n\n    invoke-static {v0, p3}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onPhotoFilterUpdate(Ljava/lang/String;I)V',
+        bgvtxt,
+        count=1,
+    )
+    assert n_bgv_sl == 1, f"classes4/bg/v.smali :cond_b5/:goto_b6 softLight anchor count={n_bgv_sl}"
+    bgv.write_text(bgvtxt, encoding="utf-8")
+    print("  [OK] Hooked DadaPreviewStyle.setActiveFilter + onPhotoFilterUpdate into classes4/bg/v.smali")
+
+    # 4f1a. v9.9 Sprint 19 Section 7: Hook Photo-mode Effects 2D toning pad (Tonality bg/y, Saturation bg/a0)
+    #       and Style intensity slider (bg/z) — strictly isolated from Master mode (ff/p$b & if/e1)!
+    bgy = apk_dir / "classes4/bg/y.smali"
+    bgy_txt = bgy.read_text(encoding="utf-8")
+    old_bgy_a = ".method public final a(I)V\n    .registers 4\n"
+    new_bgy_a = ".method public final a(I)V\n    .registers 4\n\n    invoke-static {p1}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onPhotoPaletteTonality(I)V\n"
+    assert bgy_txt.count(old_bgy_a) == 1, f"classes4/bg/y.smali a(I)V count={bgy_txt.count(old_bgy_a)}"
+    bgy_txt = bgy_txt.replace(old_bgy_a, new_bgy_a, 1)
+    old_bgy_c = ".method public final c(Ljava/lang/String;II)V\n    .registers 6\n"
+    new_bgy_c = ".method public final c(Ljava/lang/String;II)V\n    .registers 6\n\n    invoke-static {p2}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onPhotoPaletteTonality(I)V\n"
+    assert bgy_txt.count(old_bgy_c) == 1, f"classes4/bg/y.smali c(String;II)V count={bgy_txt.count(old_bgy_c)}"
+    bgy_txt = bgy_txt.replace(old_bgy_c, new_bgy_c, 1)
+    bgy.write_text(bgy_txt, encoding="utf-8")
+
+    bga0 = apk_dir / "classes4/bg/a0.smali"
+    bga0_txt = bga0.read_text(encoding="utf-8")
+    old_bga0_a = ".method public final a(I)V\n    .registers 4\n"
+    new_bga0_a = ".method public final a(I)V\n    .registers 4\n\n    invoke-static {p1}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onPhotoPaletteSaturation(I)V\n"
+    assert bga0_txt.count(old_bga0_a) == 1, f"classes4/bg/a0.smali a(I)V count={bga0_txt.count(old_bga0_a)}"
+    bga0_txt = bga0_txt.replace(old_bga0_a, new_bga0_a, 1)
+    old_bga0_c = ".method public final c(Ljava/lang/String;II)V\n    .registers 6\n"
+    new_bga0_c = ".method public final c(Ljava/lang/String;II)V\n    .registers 6\n\n    invoke-static {p2}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onPhotoPaletteSaturation(I)V\n"
+    assert bga0_txt.count(old_bga0_c) == 1, f"classes4/bg/a0.smali c(String;II)V count={bga0_txt.count(old_bga0_c)}"
+    bga0_txt = bga0_txt.replace(old_bga0_c, new_bga0_c, 1)
+    bga0.write_text(bga0_txt, encoding="utf-8")
+
+    bgz = apk_dir / "classes4/bg/z.smali"
+    bgz_txt = bgz.read_text(encoding="utf-8")
+    old_bgz_a = ".method public final a(I)V\n    .registers 4\n"
+    new_bgz_a = ".method public final a(I)V\n    .registers 4\n\n    invoke-static {p1}, Lcom/oplus/camera/common/gl/DadaPreviewStyle;->onPhotoStyleIntensity(I)V\n"
+    assert bgz_txt.count(old_bgz_a) == 1, f"classes4/bg/z.smali a(I)V count={bgz_txt.count(old_bgz_a)}"
+    bgz_txt = bgz_txt.replace(old_bgz_a, new_bgz_a, 1)
+    bgz.write_text(bgz_txt, encoding="utf-8")
+    print("  [OK] Hooked Photo-mode Effects 2D toning pad & Style intensity (bg/y + bg/a0 + bg/z, Master isolated)")
 
     # 4f1b. v9.7 Sprint 4 Section 5A: Hook CaptureParamPresenter$b (classes4/ff/p$b.smali) ->
     # DadaPreviewStyle.onMasterEffectParamChanged(int val, Object dataKey) for ALL 8 Master fine-tuning controls + Reset
@@ -2482,6 +2530,100 @@ def patch_opluscamera_apk():
     assert hgi_txt.count(old_hgi_l1) == 1, f"hg/i0.L1 onCheckForCapture anchor count={hgi_txt.count(old_hgi_l1)}"
     hgi_f.write_text(hgi_txt.replace(old_hgi_l1, new_hgi_l1, 1), encoding="utf-8")
     print("  [OK] Bypassed BaseMode CF_AF_STATE_CHECK + CF_WAIT_FALLBACK + FocusExposurePresenter wait-for-AF (0 shaky-hand shutter drops!)")
+
+    # 4o. v9.9 Sprint 19 Section 5: Rootless native Photo-mode smooth zoom handoff (credit: @naten_e_mire)
+    zoom_ui_dir = apk_dir / "classes7/com/oplus/camera/feature/zoom/ui"
+    for old_sz in zoom_ui_dir.glob("DadaSmoothZoom*.smali"):
+        old_sz.unlink()
+    compile_java_to_smali(WORK / "src/DadaSmoothZoom.java", apk_dir / "classes7", "smoothzoom")
+
+    # Hook ZoomUIManager (m2.a0(FZ)Z -> DadaSmoothZoom.interceptZoomClick with a0_orig fallback)
+    m2_f = zoom_ui_dir / "m2.smali"
+    m2_txt = m2_f.read_text(encoding="utf-8")
+    old_m2_a0 = ".method public final a0(FZ)Z\n    .registers 13\n"
+    new_m2_a0 = """.method public final a0(FZ)Z
+    .registers 4
+
+    invoke-static {p0, p1, p2}, Lcom/oplus/camera/feature/zoom/ui/DadaSmoothZoom;->interceptZoomClick(Ljava/lang/Object;FZ)Z
+
+    move-result v0
+
+    if-eqz v0, :cond_dada_sz_orig
+
+    return v0
+
+    :cond_dada_sz_orig
+    invoke-direct {p0, p1, p2}, Lcom/oplus/camera/feature/zoom/ui/m2;->a0_orig(FZ)Z
+
+    move-result v0
+
+    return v0
+.end method
+
+.method private final a0_orig(FZ)Z
+    .registers 13
+"""
+    assert m2_txt.count(old_m2_a0) == 1, f"m2.smali a0(FZ)Z anchor count={m2_txt.count(old_m2_a0)}"
+    m2_f.write_text(m2_txt.replace(old_m2_a0, new_m2_a0, 1), encoding="utf-8")
+
+    # Hook ZoomAnimatorUtil (w.a(FFZZ)V): bump .registers 10->12 to preserve target(p1->v5) & start(p2->v6)
+    # across the w.c==null branch (which clobbers p1/p2), then invoke DadaSmoothZoom.prepareAnimUtil before w.c.start()!
+    w_f = zoom_ui_dir / "w.smali"
+    w_txt = w_f.read_text(encoding="utf-8")
+    old_w_hdr = ".method public final a(FFZZ)V\n    .registers 10\n"
+    new_w_hdr = """.method public final a(FFZZ)V
+    .registers 12
+
+    move v5, p1
+
+    move v6, p2
+"""
+    assert w_txt.count(old_w_hdr) == 1, f"w.smali a(FFZZ)V header anchor count={w_txt.count(old_w_hdr)}"
+    w_txt = w_txt.replace(old_w_hdr, new_w_hdr, 1)
+
+    old_w_start = """    :goto_1b8
+    if-eqz v2, :cond_1bf
+
+    .line 442
+    .line 443
+    iget-object p0, p0, Lcom/oplus/camera/feature/zoom/ui/w;->c:Landroid/animation/ValueAnimator;
+
+    .line 444
+    .line 445
+    invoke-virtual {p0}, Landroid/animation/ValueAnimator;->start()V"""
+    new_w_start = """    :goto_1b8
+    if-eqz v2, :cond_1bf
+
+    invoke-static {p0, v6, v5}, Lcom/oplus/camera/feature/zoom/ui/DadaSmoothZoom;->prepareAnimUtil(Ljava/lang/Object;FF)V
+
+    .line 442
+    .line 443
+    iget-object p0, p0, Lcom/oplus/camera/feature/zoom/ui/w;->c:Landroid/animation/ValueAnimator;
+
+    .line 444
+    .line 445
+    invoke-virtual {p0}, Landroid/animation/ValueAnimator;->start()V"""
+    assert w_txt.count(old_w_start) == 1, f"w.smali :goto_1b8 start anchor count={w_txt.count(old_w_start)}"
+    w_txt = w_txt.replace(old_w_start, new_w_start, 1)
+    w_f.write_text(w_txt, encoding="utf-8")
+    print("  [OK] Compiled DadaSmoothZoom & hooked m2.a0 + w.a (OFlow Photo-mode smooth zoom, credit: @naten_e_mire)")
+
+    # 4p. v9.9 Sprint 19 Section 6: Keep rear Video (720p/1080p/4K <=60fps) in unified Camera 0 SAT mode
+    # so ZoomUIManager.C0() preserves mCameraMinZoomValue=0.6f and never locks out 0.6x during recording!
+    moda = apk_dir / "classes7/com/oplus/camera/module/a.smali"
+    moda_txt = moda.read_text(encoding="utf-8")
+    pat_moda = re.compile(
+        r'(iput-boolean v9, v1, Ldb/c;->y0:Z' + ws_ln + r':cond_4a6' + ws_ln + r')(return-object v1)',
+        re.S,
+    )
+    moda_txt, n_moda = pat_moda.subn(
+        r'\1invoke-static {v1}, Lcom/oplus/camera/configure/DadaCameraConfig;->fixVideoSatZoomConfig(Ljava/lang/Object;)V\n\n    \2',
+        moda_txt,
+        count=1,
+    )
+    assert n_moda == 1, f"module/a.smali E7() :cond_4a6 anchor count={n_moda}"
+    moda.write_text(moda_txt, encoding="utf-8")
+    print("  [OK] Hooked DadaCameraConfig.fixVideoSatZoomConfig into classes7/com/oplus/camera/module/a.smali E7() (1080p60 0.6x SAT)")
 
     # 5. Reassemble classes.dex, classes2.dex, classes3.dex, classes4.dex, classes7.dex and repack OplusCamera.apk
     for dex in ("classes", "classes2", "classes3", "classes4", "classes7"):
