@@ -1,9 +1,12 @@
 package com.oplus.camera.util;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.res.AssetManager;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.ImageFormat;
+import android.graphics.Paint;
 import android.media.Image;
 import android.os.Handler;
 import android.os.Looper;
@@ -34,6 +37,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class DadaIspEngine {
     private static final String TAG = "DadaIspEngine";
+    private static final String PREF_FILE = "dada_cam_prefs";
+    private static final String PREF_EXTRA_PROCESSING = "extra_processing_enabled";
+    private static volatile Boolean sExtraProcessingCached = null;
     private static final long FRAME_TIMEOUT_MS = 1800L;
     private static final long ARM_EXPIRE_MS = 5500L;
     private static final long OWNED_TS_TTL_MS = 28000L;
@@ -134,6 +140,69 @@ public final class DadaIspEngine {
 
     public static boolean isAvailable() {
         return sNativeLoaded;
+    }
+
+    /**
+     * Sprint 23 Sections 4 & 5: Dual-mode "Extra processing" toggle (persisted, default OFF).
+     * - OFF (default): Natural & text-safe pipeline (multi-frame HDR+ NEON + Guided Filter + FidelityFX CAS,
+     *   0% Real-ESRGAN glyph hallucination, faster capture, cooler thermals).
+     * - ON: Controlled lighter Vulkan AI detail enhancement (blended with optical NEON on <4.5x so edges stay clean).
+     */
+    public static boolean isExtraProcessingEnabled(Context ctx) {
+        Boolean cached = sExtraProcessingCached;
+        if (cached != null) return cached.booleanValue();
+        Context c = (ctx != null) ? ctx : sAppCtx;
+        if (c == null) return false;
+        try {
+            Context app = c.getApplicationContext() != null ? c.getApplicationContext() : c;
+            SharedPreferences sp = app.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE);
+            boolean val = sp.getBoolean(PREF_EXTRA_PROCESSING, false);
+            sExtraProcessingCached = Boolean.valueOf(val);
+            return val;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static void setExtraProcessingEnabled(Context ctx, boolean enabled) {
+        sExtraProcessingCached = Boolean.valueOf(enabled);
+        Context c = (ctx != null) ? ctx : sAppCtx;
+        if (c != null) {
+            try {
+                Context app = c.getApplicationContext() != null ? c.getApplicationContext() : c;
+                app.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                        .edit().putBoolean(PREF_EXTRA_PROCESSING, enabled).apply();
+            } catch (Throwable t) {
+                Log.w(TAG, "setExtraProcessingEnabled persist err: " + t);
+            }
+        }
+        Log.i(TAG, "Extra processing -> " + (enabled ? "ON (controlled AI)" : "OFF (natural text-safe)"));
+    }
+
+    private static Bitmap applyCleanSuperZoomCrop(Bitmap src, float zoomRatio) {
+        if (src == null || src.isRecycled() || zoomRatio <= 10.05f) return src;
+        float extraZoom = Math.max(1.0f, Math.min(3.0f, zoomRatio / 10.0f));
+        int w = src.getWidth();
+        int h = src.getHeight();
+        int cw = Math.max(64, Math.round(w / extraZoom));
+        int ch = Math.max(64, Math.round(h / extraZoom));
+        int cx = Math.max(0, (w - cw) / 2);
+        int cy = Math.max(0, (h - ch) / 2);
+        if (cw >= w && ch >= h) return src;
+        Bitmap cropped = null;
+        try {
+            cropped = Bitmap.createBitmap(src, cx, cy, cw, ch);
+            Bitmap scaled = Bitmap.createScaledBitmap(cropped, w, h, true);
+            if (scaled != null && scaled != src) {
+                src.recycle();
+                return scaled;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "applyCleanSuperZoomCrop err", t);
+        } finally {
+            if (cropped != null && !cropped.isRecycled()) cropped.recycle();
+        }
+        return src;
     }
 
     public static void setProcessingListener(ProcessingListener listener) {
@@ -566,23 +635,48 @@ public final class DadaIspEngine {
                             Log.w(TAG, "TeleWB[sid=" + sid + "] err", wt);
                         }
                     }
+                    boolean extraProc = isExtraProcessingEnabled(ctx);
                     boolean ncnnRan = false;
                     int ncnnMs = 0;
-                    if (sNcnnLoaded && ctx != null) {
+                    if (extraProc && sNcnnLoaded && ctx != null) {
+                        Bitmap preAiCopy = null;
                         try {
+                            // On <4.5x (0.6x..2.6x), retain 53% crisp optical NEON pixels after Vulkan AI
+                            // so fine text/edges stay sharp & undistorted while shadows/textures gain AI polish.
+                            if (zoomRatio < 4.50f) {
+                                try {
+                                    preAiCopy = outBmp.copy(Bitmap.Config.ARGB_8888, false);
+                                } catch (OutOfMemoryError ignored) {
+                                    preAiCopy = null;
+                                }
+                            }
                             int[] ncnnStats = new int[4];
                             ncnnRan = nativeEnhanceBitmapVulkan(
                                     ctx.getAssets(), outBmp, isoVal, zoomRatio, macroFlag, ncnnStats);
                             ncnnMs = ncnnStats[3];
+                            if (ncnnRan && preAiCopy != null) {
+                                Canvas blendCanvas = new Canvas(outBmp);
+                                Paint blendPaint = new Paint();
+                                blendPaint.setAlpha(135); // ~53% optical NEON + ~47% Vulkan AI delta
+                                blendCanvas.drawBitmap(preAiCopy, 0f, 0f, blendPaint);
+                            }
                         } catch (Throwable nt) {
                             Log.w(TAG, "VulkanAI[sid=" + sid + "] err — keeping NEON output", nt);
+                        } finally {
+                            if (preAiCopy != null && !preAiCopy.isRecycled()) {
+                                preAiCopy.recycle();
+                            }
                         }
+                    } else if (!extraProc && zoomRatio > 10.05f) {
+                        // Preserve 10.1x..30x WYSIWYG framing cleanly without Real-ESRGAN when OFF
+                        outBmp = applyCleanSuperZoomCrop(outBmp, zoomRatio);
                     }
-                    // v9.7 Sprint 6 Section 2: Disable post-SR Landweber PSF+CAS on >=4.5x (5x/10x/30x)
-                    // so dark keycaps & shadows stay silky clean (0.6x / 1x / 2x / 2.6x remain 100% untouched!)
-                    if (zoomRatio < 4.50f && (zoomRatio >= 1.80f || (zoomRatio >= 0.95f && isoVal >= 500))) {
+                    // Optical PSF deconvolution + AMD FidelityFX CAS (0% flat-wall noise via Sobel gate + 3x3 anti-halo):
+                    // When Extra processing is OFF, also apply the gentle 1-iter 1x daylight pass so small text is razor-crisp.
+                    if (zoomRatio < 4.50f && (zoomRatio >= 1.80f || (zoomRatio >= 0.95f && (isoVal >= 500 || !extraProc)))) {
                         try {
-                            nativeRestoreTeleClarity(outBmp, isoVal, zoomRatio, macroFlag, isIszActive);
+                            int clarIso = (!extraProc && zoomRatio < 1.80f && isoVal < 500) ? 500 : isoVal;
+                            nativeRestoreTeleClarity(outBmp, clarIso, zoomRatio, macroFlag, isIszActive);
                         } catch (Throwable ct) {
                             Log.w(TAG, "TeleClarity[sid=" + sid + "] err", ct);
                         }
@@ -592,7 +686,8 @@ public final class DadaIspEngine {
                     Log.i(TAG, "MergeReady[sid=" + sid + "]: " + w + "x" + h
                             + " frames=" + stats[0] + " ref=" + stats[1]
                             + " align=" + stats[2] + "ms merge=" + stats[3] + "ms clarity=" + stats[4]
-                            + "ms ncnnVk=" + ncnnRan + "(" + ncnnMs + "ms)"
+                            + "ms extraProc=" + extraProc
+                            + " ncnnVk=" + ncnnRan + "(" + ncnnMs + "ms)"
                             + " finalSig=" + String.format(java.util.Locale.US, "%.2f", stats[5] / 100.0f)
                             + " orient=" + orient + " totalMs=" + dt);
                     DadaJpegSaver.saveProcessedBitmap(ctx, outBmp, orient, firstTs, true);

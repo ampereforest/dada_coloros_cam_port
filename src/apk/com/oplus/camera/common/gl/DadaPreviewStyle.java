@@ -2545,6 +2545,7 @@ public final class DadaPreviewStyle {
     private static Drawable loadNativeDrawerIcon(Context ctx, int arrayId, int fallbackDrawableId, boolean active) {
         if (ctx == null) return null;
         if (fallbackDrawableId == ICON_MIKU_NOTE) return DadaMikuTheme.noteDrawable(ctx);
+        if (fallbackDrawableId == ICON_EXTRA_PROC) return sparkleDrawable(ctx);
         if (arrayId != 0) {
             TypedArray ta = null;
             try {
@@ -2575,8 +2576,108 @@ public final class DadaPreviewStyle {
     // OFF = native color_menu_grey_bg glass + rim/shadow pass). Inserted as a passive background layer.
     private static final String TAG_NATIVE_BMI = "dada_native_bmi_v98";
     private static final int ICON_MIKU_NOTE = -0x4D1C0;   // sentinel: Path-drawn filled single note
+    private static final int ICON_EXTRA_PROC = -0x4D1C1;  // sentinel: Path-drawn 4-sparkle cluster (sparkle-example.png)
     private static volatile Constructor<?> sBmiCtor = null;
     private static volatile boolean sBmiFailed = false;
+
+    /**
+     * Sprint 23 Section 5: Crisp vector 4-sparkle cluster matching sparkle-example.png 1:1.
+     * Filled white Path in 24x24 space honoring setColorFilter(fgColor, SRC_IN) identically to native drawer icons.
+     */
+    private static Drawable sparkleDrawable(Context ctx) {
+        final float dp = ctx.getResources().getDisplayMetrics().density;
+        return new Drawable() {
+            private final android.graphics.Paint mPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Path mUnit = buildSparklePath();
+            private final android.graphics.Path mScaled = new android.graphics.Path();
+            private final android.graphics.Matrix mM = new android.graphics.Matrix();
+
+            { mPaint.setStyle(android.graphics.Paint.Style.FILL); mPaint.setColor(0xFFFFFFFF); }
+
+            @Override
+            public void draw(android.graphics.Canvas canvas) {
+                Rect b = getBounds();
+                float s = Math.min(b.width(), b.height()) / 24f;
+                mM.setScale(s, s);
+                mM.postTranslate(b.left + (b.width() - 24f * s) / 2f, b.top + (b.height() - 24f * s) / 2f);
+                mUnit.transform(mM, mScaled);
+                canvas.drawPath(mScaled, mPaint);
+            }
+
+            @Override public void setAlpha(int alpha) { mPaint.setAlpha(alpha); invalidateSelf(); }
+            @Override public void setColorFilter(android.graphics.ColorFilter cf) { mPaint.setColorFilter(cf); invalidateSelf(); }
+            @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+            @Override public int getIntrinsicWidth() { return Math.round(24f * dp); }
+            @Override public int getIntrinsicHeight() { return Math.round(24f * dp); }
+        };
+    }
+
+    private static void addRoundedFourPointStar(android.graphics.Path p, float cx, float cy, float r, float tipFrac, float waistFrac) {
+        float rt = r * tipFrac;
+        float w = r * waistFrac;
+        android.graphics.RectF oval = new android.graphics.RectF();
+        // Top tip (centered at (cx, cy - (r - rt)), arc -152deg to -28deg)
+        oval.set(cx - rt, cy - r, cx + rt, cy - r + 2f * rt);
+        p.arcTo(oval, -152f, 124f, true);
+        // Concave NE curve to Right tip (-62deg to +62deg)
+        p.quadTo(cx + w, cy - w, cx + r - 0.53f * rt, cy - 0.88f * rt);
+        oval.set(cx + r - 2f * rt, cy - rt, cx + r, cy + rt);
+        p.arcTo(oval, -62f, 124f, false);
+        // Concave SE curve to Bottom tip (+28deg to +152deg)
+        p.quadTo(cx + w, cy + w, cx + 0.88f * rt, cy + r - 0.53f * rt);
+        oval.set(cx - rt, cy + r - 2f * rt, cx + rt, cy + r);
+        p.arcTo(oval, 28f, 124f, false);
+        // Concave SW curve to Left tip (+118deg to +242deg)
+        p.quadTo(cx - w, cy + w, cx - r + 0.53f * rt, cy + 0.88f * rt);
+        oval.set(cx - r, cy - rt, cx - r + 2f * rt, cy + rt);
+        p.arcTo(oval, 118f, 124f, false);
+        // Concave NW curve back to Top tip
+        p.quadTo(cx - w, cy - w, cx - 0.88f * rt, cy - r + 0.53f * rt);
+        p.close();
+    }
+
+    private static android.graphics.Path buildSparklePath() {
+        android.graphics.Path p = new android.graphics.Path();
+        p.setFillType(android.graphics.Path.FillType.WINDING);
+        // Exact 4-star layout measured from sparkle-example.png normalized into 24x24dp:
+        addRoundedFourPointStar(p, 4.75f, 4.75f, 3.25f, 0.21f, 0.28f);   // Small top-left
+        addRoundedFourPointStar(p, 17.28f, 6.72f, 5.22f, 0.16f, 0.26f);  // Medium top-right
+        addRoundedFourPointStar(p, 8.03f, 15.97f, 6.53f, 0.14f, 0.24f);  // Large bottom-left
+        addRoundedFourPointStar(p, 19.25f, 19.25f, 3.25f, 0.21f, 0.28f); // Small bottom-right
+        return p;
+    }
+
+    private static boolean readExtraProcessing(Context ctx) {
+        try {
+            Class<?> isp = Class.forName("com.oplus.camera.util.DadaIspEngine");
+            Object v = isp.getMethod("isExtraProcessingEnabled", Context.class).invoke(null, ctx);
+            if (v instanceof Boolean) return ((Boolean) v).booleanValue();
+        } catch (Throwable ignored) {}
+        if (ctx != null) {
+            try {
+                return ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                        .getBoolean("extra_processing_enabled", false);
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private static void writeExtraProcessing(Context ctx, boolean enabled) {
+        try {
+            Class<?> isp = Class.forName("com.oplus.camera.util.DadaIspEngine");
+            isp.getMethod("setExtraProcessingEnabled", Context.class, boolean.class)
+                    .invoke(null, ctx, Boolean.valueOf(enabled));
+            return;
+        } catch (Throwable t) {
+            Log.w(TAG, "writeExtraProcessing reflection err: " + t);
+        }
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+                        .edit().putBoolean("extra_processing_enabled", enabled).apply();
+            } catch (Throwable ignored) {}
+        }
+    }
 
     private static View ensureNativeCircleLayer(FrameLayout circle, Context ctx) {
         if (circle == null || ctx == null) return null;
@@ -3321,11 +3422,37 @@ public final class DadaPreviewStyle {
                     }, null, null, null);
             mikuRef[0] = mikuTile;
 
+            // Sprint 23 Section 5: "Extra processing" toggle in Row 2 Col 3 (bottom-right slot next to Miku)
+            final ImageView[] epIconRef = new ImageView[1];
+            final TextView[] epBadgeRef = new TextView[1];
+            final FrameLayout[] epCircleRef = new FrameLayout[1];
+            final View[] epTileRef = new View[1];
+            final long[] epLastMs = new long[] { 0L };
+            final View extraProcTile = buildDrawerFeatureTile(ctx, d, circleSz, circleTopM, sample, sampleTv,
+                    "extra_processing", "Extra processing", 0, ICON_EXTRA_PROC, "\u2728",
+                    readExtraProcessing(appCtx), new Runnable() {
+                        @Override
+                        public void run() {
+                            long now = SystemClock.uptimeMillis();
+                            if (now - epLastMs[0] < 160L) return;
+                            epLastMs[0] = now;
+                            boolean next = !readExtraProcessing(appCtx);
+                            writeExtraProcessing(appCtx, next);
+                            styleFeatureCircle(epCircleRef[0], epIconRef[0], epBadgeRef[0], epTileRef[0], ctx, d,
+                                    "Extra processing", 0, ICON_EXTRA_PROC, "\u2728", next);
+                            if (epTileRef[0] != null) {
+                                epTileRef[0].performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                            }
+                            Log.i(TAG, "Extra processing drawer toggle tapped -> " + (next ? "ON" : "OFF"));
+                        }
+                    }, epIconRef, epBadgeRef, epCircleRef);
+            epTileRef[0] = extraProcTile;
+
             // Assemble final ordered GridLayout matching OPPO Find X9/X10 00:06 exact layout:
             // Row 0: Aspect ratio | Soft light | Action mode | Macro shot
             // Row 1: Auto HDR     | Timer      | Interval shooting | Watermark
-            // Row 2: Settings     | Viewfinder FPS
-            java.util.ArrayList<View> ordered = new java.util.ArrayList<View>(baseCount + 6);
+            // Row 2: Settings     | Viewfinder FPS | Miku | Extra processing
+            java.util.ArrayList<View> ordered = new java.util.ArrayList<View>(baseCount + 7);
             if (hasAspectRatio) {
                 View aspectV = null, settingsV = null;
                 java.util.ArrayList<View> middleNative = new java.util.ArrayList<View>();
@@ -3350,10 +3477,12 @@ public final class DadaPreviewStyle {
                 if (settingsV != null) ordered.add(settingsV);
                 ordered.add(tile);
                 ordered.add(mikuTile);
+                ordered.add(extraProcTile);
             } else {
                 ordered.addAll(nativeViews);
                 ordered.add(tile);
                 ordered.add(mikuTile);
+                ordered.add(extraProcTile);
             }
 
             grid.removeAllViews();
