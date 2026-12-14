@@ -806,42 +806,37 @@ public final class DadaCameraEnhancer {
     }
 
     /**
-     * Calibrated Tele (phys=4, s5kjn5_tele3x_i) Video hardware TonemapCurve:
-     * Anchors s5kjn5's lifted opMode=0 black pedestal (zero milky LOG haze), restores crisp
-     * sRGB midtone contrast & highlight roll-off, and keeps 1080p60/4K60 locked at 60.0 fps
-     * with EnableAutoHDR=0 (matching phys=2 Wide 1x/2x 1:1 in preview & recorded MP4s).
+     * Calibrated Tele (phys=4, s5kjn5_tele3x_i) Video hardware TonemapCurve (Resection 1):
+     * 32-pt Spectra Rec.709/Video curve derived directly from live lit OplusCamera 1x & MiuiCamera 2.6x
+     * hardware curves (anchors crisp blacks with zero LOG washout and zero lifted shadows), with a
+     * subtle smooth per-channel neutral WB trim (r=y^1.016, g=y, b=y^0.982, pinned 0->0 and 1->1) so
+     * S5KJN5 2.6x matches OVX9000 1x/2x neutral white balance with zero yellowish cast at locked 60.0 fps.
      */
+    private static final float[] TELE_VID_Y = {
+        0.0000f, 0.0980f, 0.1940f, 0.2850f, 0.3670f, 0.4360f, 0.4810f, 0.5240f,
+        0.5590f, 0.5950f, 0.6270f, 0.6580f, 0.6860f, 0.7120f, 0.7390f, 0.7620f,
+        0.7830f, 0.8040f, 0.8250f, 0.8430f, 0.8610f, 0.8790f, 0.8950f, 0.9100f,
+        0.9220f, 0.9330f, 0.9440f, 0.9550f, 0.9650f, 0.9750f, 0.9860f, 1.0000f
+    };
+
     public static TonemapCurve getTeleVideoCurve() {
         TonemapCurve c = sTeleVideoCurve;
         if (c != null) return c;
-        final int n = 33;
+        final int n = TELE_VID_Y.length;
         float[] r = new float[n * 2];
         float[] g = new float[n * 2];
         float[] b = new float[n * 2];
         for (int i = 0; i < n; i++) {
-            double x = (double) i / (double) (n - 1);
-            float y;
-            if (x <= 0.0) {
-                y = 0.0f;
-            } else if (x >= 1.0) {
-                y = 1.0f;
-            } else {
-                double srgb = (x <= 0.0031308) ? (12.92 * x) : (1.055 * Math.pow(x, 1.0 / 2.4) - 0.055);
-                // Strip s5kjn5 lifted black pedestal cleanly (+14..18 luma haze) while matching phys=2 mids & contrast
-                double u = (srgb - 0.080) / 0.885;
-                if (u < 0.0) u = 0.0;
-                if (u > 1.0) u = 1.0;
-                u = Math.pow(u, 0.78);
-                double s = u * u * (3.0 - 2.0 * u);
-                double out = 0.66 * u + 0.34 * s;
-                y = (float) Math.max(0.0, Math.min(1.0, out));
-            }
-            r[i * 2] = (float) x;
-            g[i * 2] = (float) x;
-            b[i * 2] = (float) x;
-            r[i * 2 + 1] = y;
-            g[i * 2 + 1] = y;
-            b[i * 2 + 1] = y;
+            float x = (float) i / (float) (n - 1);
+            double yg = TELE_VID_Y[i];
+            float yr = (yg <= 0.0 || yg >= 1.0) ? (float) yg : (float) Math.max(0.0, Math.min(1.0, Math.pow(yg, 1.016)));
+            float yb = (yg <= 0.0 || yg >= 1.0) ? (float) yg : (float) Math.max(0.0, Math.min(1.0, Math.pow(yg, 0.982)));
+            r[i * 2] = x;
+            g[i * 2] = x;
+            b[i * 2] = x;
+            r[i * 2 + 1] = yr;
+            g[i * 2 + 1] = (float) yg;
+            b[i * 2 + 1] = yb;
         }
         c = new TonemapCurve(r, g, b);
         sTeleVideoCurve = c;
@@ -1266,20 +1261,26 @@ public final class DadaCameraEnhancer {
                 int userEv = resolveUserEvSteps(builder);
                 safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 0);
                 if (isTeleVideo) {
-                    // ISO-adaptive Tele AE parity keyed to pre-switch Wide ISO as well as Tele ISO:
-                    // at 2x->2.6x tap, sLastIso is still Wide's ISO (~100 daylight, ~600 indoor, ~3200 dim).
+                    // Resection 1 calibrated Tele (phys=4 S5KJN5) Video parity at LOCKED 60.0 fps:
+                    // - Lit / normal scenes (effIso < 4500): use_saturation=5 (native Spectra CCM [263,209,251]/128,
+                    //   ZERO oversaturation & ZERO warm/yellow amplification!) and AE=+0 (matches Wide 1x/2x & MiuiCamera).
+                    // - Dim / very dark scenes (effIso >= 4500 / >= 6500): gentle saturation recovery (6 / 7) ONLY to
+                    //   offset Spectra high-ISO CCM roll-off + modest AE (+2 / +4).
+                    // - Neutral contrast.level=5 & LTM (20,20,55) matching Wide 1x/2x 1:1 + exact Spectra 32-pt
+                    //   getTeleVideoCurve() with smooth neutral WB balance (r=y^1.016, g=y, b=y^0.982).
                     int curIso = DadaTelemetry.sLastIso;
                     int effIso = DadaTelemetry.sIsTeleActive ? curIso : (curIso * 2);
-                    int teleBaseAe = (effIso >= 3000) ? 6 : ((effIso >= 900) ? 3 : 0);
+                    int teleBaseAe = (effIso >= 7000) ? 4 : ((effIso >= 4500) ? 2 : 0);
+                    int teleSat = (effIso >= 6500) ? 7 : ((effIso >= 4500) ? 6 : 5);
                     int teleAe = Math.max(-24, Math.min(24, teleBaseAe + userEv));
                     builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(teleAe));
                     builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
                     builder.set(CaptureRequest.TONEMAP_CURVE, getTeleVideoCurve());
-                    safeSetInt(builder, KEY_QCOM_SATURATION, 9);
-                    safeSetInt(builder, KEY_QCOM_CONTRAST, 7);
-                    safeSetFloat(builder, KEY_LTM_CONTRAST, 24.0f);
-                    safeSetFloat(builder, KEY_LTM_DARK_BOOST, 28.0f);
-                    safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 52.0f);
+                    safeSetInt(builder, KEY_QCOM_SATURATION, teleSat);
+                    safeSetInt(builder, KEY_QCOM_CONTRAST, 5);
+                    safeSetFloat(builder, KEY_LTM_CONTRAST, 20.0f);
+                    safeSetFloat(builder, KEY_LTM_DARK_BOOST, 20.0f);
+                    safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 55.0f);
                 } else {
                     builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(userEv));
                     builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
