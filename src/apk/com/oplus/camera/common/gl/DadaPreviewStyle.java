@@ -2110,6 +2110,11 @@ public final class DadaPreviewStyle {
     private static volatile boolean sLoggedTsSync = false;
     private static volatile boolean sLoggedTsMiss = false;
     private static volatile boolean sLastTeleState = false;
+    private static volatile long sLastTeleFlipMs = 0L;
+    private static volatile long sLastSmoothMs = 0L;
+    private static volatile float sSmoothedParallax = 1.0f;
+    private static volatile float sSmoothedOffU = 0.0f;
+    private static volatile float sSmoothedOffV = 0.0f;
     private static final float[] sTsLookupOut = new float[4];
     private static final float[] sParallaxMat = new float[16];
     private static final float[] sOutMat = new float[16];
@@ -2264,29 +2269,59 @@ public final class DadaPreviewStyle {
             return mat;
         }
 
+        // Sprint 21: Debounce 1-frame out-of-order stale Tele/Wide flips during physical lens switch
+        long nowMs = android.os.SystemClock.uptimeMillis();
         if (teleActive != sLastTeleState) {
-            sLastTeleState = teleActive;
-            Log.i(TAG, "adjustTextureMatrix: teleActive=" + teleActive
-                    + " resZoom=" + resZoom + " reqZoom=" + reqZoom + " dispZoom=" + dispZoom);
+            boolean likelyStaleBounce = false;
+            if ((nowMs - sLastTeleFlipMs) < 180L) {
+                if (teleActive && reqZoom < 2.40f) likelyStaleBounce = true;
+                else if (!teleActive && reqZoom >= 2.55f) likelyStaleBounce = true;
+            }
+            if (likelyStaleBounce) {
+                teleActive = sLastTeleState;
+            } else {
+                sLastTeleState = teleActive;
+                sLastTeleFlipMs = nowMs;
+                Log.i(TAG, "adjustTextureMatrix: teleActive=" + teleActive
+                        + " resZoom=" + resZoom + " reqZoom=" + reqZoom + " dispZoom=" + dispZoom);
+            }
         }
 
         float z = gpuZoomActive ? dispZoom : ((resZoom > 0.5f) ? resZoom : reqZoom);
-        float parallaxScale = 1.0f;
-        float offU = 0.0f;
-        float offV = 0.0f;
+        float targetParallax = 1.0f;
+        float targetOffU = 0.0f;
+        float targetOffV = 0.0f;
 
         if (teleActive) {
-            // Hardware Tele ("4") frame is live: engage full calibrated optical parallax alignment
-            parallaxScale = TELE_PARALLAX_SCALE;
-            offU = TELE_OFF_U;
-            offV = TELE_OFF_V;
+            targetParallax = TELE_PARALLAX_SCALE;
+            targetOffU = TELE_OFF_U;
+            targetOffV = TELE_OFF_V;
         } else if (z > 2.02f) {
-            // Sprint 20 Section 5: Smooth cubic ramp 2.02x -> 2.28x and HOLD 1.11x across 2.28x..2.60x+
-            // Eliminates BOTH the 11% bounce-back cliff at z=2.60f (while Wide waits for Tele) AND
-            // the 5% T->W scale jump at z=2.30f during 2.6x -> 2.0x zoom-out!
-            float k = smoothstep(2.02f, 2.28f, z);
-            parallaxScale = 1.0f + (TELE_PARALLAX_SCALE - 1.0f) * k;
+            float k = smoothstep(2.02f, 2.48f, z);
+            targetParallax = 1.0f + (TELE_PARALLAX_SCALE - 1.0f) * k;
+            // Pre-blend parallax center gently as Wide approaches 2.6x so Tele activation has zero UV jolt
+            float kOff = smoothstep(2.25f, 2.58f, z);
+            targetOffU = TELE_OFF_U * 0.55f * kOff;
+            targetOffV = TELE_OFF_V * 0.55f * kOff;
         }
+
+        // 120Hz exponential low-pass filter on (parallaxScale, offU, offV) (tau=42ms)
+        // eliminates any 1-frame framing jolt on physical lens switch in both Photo & Video!
+        if (sLastSmoothMs <= 0L || (nowMs - sLastSmoothMs) > 250L) {
+            sSmoothedParallax = targetParallax;
+            sSmoothedOffU = targetOffU;
+            sSmoothedOffV = targetOffV;
+        } else {
+            float dt = Math.max(1.0f, Math.min(40.0f, (float) (nowMs - sLastSmoothMs)));
+            float alpha = 1.0f - (float) Math.exp(-dt / 42.0f);
+            sSmoothedParallax += (targetParallax - sSmoothedParallax) * alpha;
+            sSmoothedOffU += (targetOffU - sSmoothedOffU) * alpha;
+            sSmoothedOffV += (targetOffV - sSmoothedOffV) * alpha;
+        }
+        sLastSmoothMs = nowMs;
+        float parallaxScale = sSmoothedParallax;
+        float offU = sSmoothedOffU;
+        float offV = sSmoothedOffV;
 
         float zoomScale = 1.0f;
         float uiZ = sUiZoomRatio;

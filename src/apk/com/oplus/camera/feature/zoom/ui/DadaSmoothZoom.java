@@ -12,26 +12,27 @@ import java.lang.reflect.Method;
 import java.util.WeakHashMap;
 
 /**
- * Rootless native Photo-mode smooth zoom handoff for OplusCamera on Xiaomi 15 (dada).
+ * Rootless native Photo + Video smooth zoom handoff for OplusCamera on Xiaomi 15 (dada).
  *
- * Credit: Original OFlow Photo-mode smooth zoom curve (Bezier(0.18, 0.0, 0.06, 1.0) +
- * logarithmic zoom mapping + adaptive 280-720ms log-distance duration) and ZoomUIManager
- * (m2.a0) / ZoomAnimatorUtil (w.a) hook architecture by @naten_e_mire
- * (yamada-oplus-zoom-handoff / OplusCameraZoomHook).
+ * Credit: Original OFlow Photo-mode smooth zoom curve & ZoomUIManager (m2.a0) /
+ * ZoomAnimatorUtil (w.a) hook architecture by @naten_e_mire (yamada-oplus-zoom-handoff).
  *
- * Ported 100% natively and rootlessly into OplusCamera.apk with zero Xposed/LSPosed
- * runtime dependencies, zero background threads, zero polling loops, and refcounted
- * coordination with DadaZoomAnimator so Video/Master/Portrait zoom stays untouched.
+ * v9.9 Sprint 21 enhancements:
+ * - Extends smooth logarithmic lens-switch handoff to BOTH Photo ("common") and Video
+ *   ("commonVideo", preview + active 1080p60/4K60 recording) with framerate-matched HAL pacing
+ *   (15ms 60Hz for Video, 28ms 30Hz for Photo).
+ * - Wide->Tele zoom-in (1x->2.6x, 2x->2.6x): crisp cubic/sine arrival curve (220-300ms) with
+ *   decisive 2.60x lock-in (eliminates the 300ms asymptotic micro-creep below 2.60x that
+ *   repeatedly reset CamX SAT's Tele switch timer and caused a 550ms late snap).
+ * - Tele->Wide zoom-out (2.6x->2x, 2.6x->1x, 2.6x->0.6x): immediate t=0 2.22x kick to trigger
+ *   CamX SAT Tele->Wide handoff on frame 0, followed by a brief wake-shoulder and silky
+ *   logarithmic glide to target (eliminates the 413ms frozen-Tele stall & sudden teleport).
+ * - Zero Xposed/LSPosed dependencies, zero background threads, zero polling loops.
  */
 public final class DadaSmoothZoom {
     private static final String TAG = "DadaSmoothZoom";
     private static final String PHOTO_MODE = "common";
-
-    private static final double BEZIER_X1 = 0.18d;
-    private static final double BEZIER_X2 = 0.06d;
-    private static final double SHORT_DURATION_S = 0.28d;
-    private static final double DEFAULT_DURATION_S = 0.50d;
-    private static final double LONG_DURATION_S = 0.72d;
+    private static final String VIDEO_MODE = "commonVideo";
 
     private static final WeakHashMap<ValueAnimator, StockSpec> sStockSpecs = new WeakHashMap<ValueAnimator, StockSpec>();
     private static final WeakHashMap<ValueAnimator, Boolean> sHookedUtilAnims = new WeakHashMap<ValueAnimator, Boolean>();
@@ -58,7 +59,7 @@ public final class DadaSmoothZoom {
     private static Method sSetExternalActiveMethod;
     private static int sExternalActiveCount = 0;
 
-    private static final OFlowEaseInterpolator EASE_INTERPOLATOR = new OFlowEaseInterpolator();
+    private static final LinearTimeInterpolator LINEAR_INTERPOLATOR = new LinearTimeInterpolator();
 
     private DadaSmoothZoom() {}
 
@@ -72,25 +73,25 @@ public final class DadaSmoothZoom {
         }
     }
 
-    private static final class OFlowLogInterpolator implements TimeInterpolator {
+    private static final class LinearTimeInterpolator implements TimeInterpolator {
+        @Override
+        public float getInterpolation(float input) {
+            return input;
+        }
+    }
+
+    private static final class DadaLogInterpolator implements TimeInterpolator {
         private final double start;
         private final double target;
 
-        OFlowLogInterpolator(double start, double target) {
+        DadaLogInterpolator(double start, double target) {
             this.start = start;
             this.target = target;
         }
 
         @Override
         public float getInterpolation(float input) {
-            return (float) photoZoomLogFraction(input, start, target);
-        }
-    }
-
-    private static final class OFlowEaseInterpolator implements TimeInterpolator {
-        @Override
-        public float getInterpolation(float input) {
-            return (float) photoZoomEase(input);
+            return (float) smoothLogFraction(input, start, target);
         }
     }
 
@@ -101,7 +102,7 @@ public final class DadaSmoothZoom {
         public void onAnimationStart(Animator animation) {
             if (animation instanceof ValueAnimator) {
                 ValueAnimator va = (ValueAnimator) animation;
-                if (va.getInterpolator() instanceof OFlowLogInterpolator) {
+                if (va.getInterpolator() instanceof DadaLogInterpolator) {
                     if (!mAcquired) {
                         mAcquired = true;
                         acquireExternal();
@@ -166,7 +167,7 @@ public final class DadaSmoothZoom {
                     sOverrideDurationScaleMethod = null;
                 }
                 sReflectInit = true;
-                Log.i(TAG, "DadaSmoothZoom native reflection initialized (credit: @naten_e_mire)");
+                Log.i(TAG, "DadaSmoothZoom Sprint21 Photo+Video reflection initialized");
             } catch (Throwable t) {
                 Log.w(TAG, "ensureReflect failed: " + t);
             }
@@ -210,16 +211,21 @@ public final class DadaSmoothZoom {
 
     /**
      * Hooked into ZoomUIManager (m2.a0(FZ)Z):
-     * Intercepts Photo-mode ("common") zoom clicks to drive a logarithmic Bezier(0.18, 0, 0.06, 1)
-     * 120Hz handoff, then commits the final target cleanly via a0_orig on completion.
-     * Returns true if intercepted; false to fall through directly to stock m2.a0_orig.
+     * Intercepts Photo ("common") and Video ("commonVideo") zoom clicks to drive a hardware-aligned
+     * monotonic logarithmic curve with immediate partner-lens triggers & decisive target lock-in.
      */
     public static boolean interceptZoomClick(final Object uiManager, final float target, final boolean fromClickView) {
         if (uiManager == null || Boolean.TRUE.equals(sBypassA0.get())) {
             return false;
         }
         ensureReflect(uiManager);
-        if (!sReflectInit || !isUiManagerPhotoMode(uiManager)) {
+        if (!sReflectInit) {
+            return false;
+        }
+        final String mode = getUiManagerMode(uiManager);
+        final boolean isPhoto = PHOTO_MODE.equals(mode);
+        final boolean isVideo = VIDEO_MODE.equals(mode);
+        if (!isPhoto && !isVideo) {
             return false;
         }
         try {
@@ -237,44 +243,98 @@ public final class DadaSmoothZoom {
                 return false;
             }
 
-            final long durMs = photoZoomDurationMs(start, target);
+            // Classify physical lens transitions on Xiaomi 15 (dada) CamX SAT:
+            // UW("3"): <1.0x | Wide("2"): 1.0x..2.55x | Tele("4"): >=2.60x
+            final boolean isWideToTele = (start < 2.50f && target >= 2.52f);
+            final boolean isTeleToWide = (start >= 2.50f && target < 2.50f);
+            final boolean isUwToHigher = (start <= 0.68f && target >= 0.95f);
+
+            final long durMs = computeDurationMs(start, target, isVideo);
+            // Frame-rate matched HAL dispatch: 18ms for 60fps Video, 28ms for 30fps Photo
+            final long minStepIntervalMs = isVideo ? 18L : 28L;
+
+            // Immediate partner-lens early wake kick at t=0:
+            // - Tele -> Wide (2.6->2.0/1.0/0.6): kick immediately to 2.22x (below 2.26x CamX T->W
+            //   threshold) so Wide wakes on frame 0 instead of stalling 400ms on frozen Tele!
+            // - UW -> Wide (0.6->1.0+): kick immediately to 0.72x so UW->Wide ramp starts crisp.
+            // - Wide -> Tele (2.0->2.6): kick to 2.08x at t=0 for immediate visual motion.
+            final double kickRatio;
+            if (isTeleToWide) {
+                kickRatio = Math.max((double) target, 2.22d);
+            } else if (isUwToHigher) {
+                kickRatio = Math.min((double) target, 0.72d);
+            } else if (isWideToTele && start >= 1.85f) {
+                kickRatio = Math.max((double) start, 2.08d);
+            } else {
+                kickRatio = (double) start;
+            }
+
+            // For multi-stop Tele->Wide (2.6->1.0 or 2.6->0.6), add a subtle 28% wake shoulder
+            // around 2.22->2.06 so Wide delivers its first live frame near ~2.1x before gliding
+            // smoothly down to 1.0x/0.6x (zero frozen Tele -> sudden 1.0x snap!).
+            final boolean useTeleOutShoulder = isTeleToWide && target < 1.85f;
+            final double shoulderEndRatio = useTeleOutShoulder ? 2.06d : kickRatio;
+            final float shoulderFrac = useTeleOutShoulder ? 0.28f : 0.0f;
+
             final ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
             anim.setDuration(durMs);
-            anim.setInterpolator(EASE_INTERPOLATOR);
+            anim.setInterpolator(LINEAR_INTERPOLATOR);
             overrideDurationScale(anim);
 
-            // Sprint 20 Section 5: Eliminate 120Hz (~8ms) CamX setRepeatingRequest queue flood
-            // (+250ms backlog & CHISAT OFE drops on 2x <-> 2.6x physical Wide<->Tele handoff!).
-            // Pace HAL dispatches to CamX's real 30fps cadence (~30ms) + kick partner lens wakeup
-            // immediately at t=0 (2.06x for W->T, 2.52x for T->W) while preserving monotonic glide.
-            final boolean isWideToTeleHop = (start >= 1.85f && start < 2.45f && target >= 2.50f);
-            final boolean isTeleToWideHop = (start >= 2.45f && target <= 2.15f && target >= 1.85f);
-            final long minStepIntervalMs = (isWideToTeleHop || isTeleToWideHop) ? 30L : 26L;
-            final double startRatio = isWideToTeleHop
-                    ? Math.max((double) start, 2.06d)
-                    : (isTeleToWideHop ? Math.min((double) start, 2.52d) : (double) start);
-            final double ratioFactor = target / startRatio;
             final long[] lastDispatchMs = new long[] { 0L };
             final float[] lastSentRatio = new float[] { -1f };
+            final boolean[] lockedTarget = new boolean[] { false };
+
             anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
                 @Override
                 public void onAnimationUpdate(ValueAnimator a) {
-                    float eased = ((Float) a.getAnimatedValue()).floatValue();
+                    if (lockedTarget[0]) {
+                        return;
+                    }
+                    float t = ((Float) a.getAnimatedValue()).floatValue();
                     long now = SystemClock.uptimeMillis();
                     boolean isFirst = (lastDispatchMs[0] == 0L);
-                    boolean isFinal = (eased >= 0.998f);
+                    boolean isFinal = (t >= 0.995f);
                     if (!isFirst && !isFinal && (now - lastDispatchMs[0]) < minStepIntervalMs) {
                         return;
                     }
-                    float ratio = isFinal ? target : (float) (startRatio * Math.pow(ratioFactor, eased));
-                    // Enforce strict monotonicity so HAL never receives a jitter/backward delta
+
+                    float ratio;
+                    if (isFinal) {
+                        ratio = target;
+                    } else if (isFirst) {
+                        ratio = (float) kickRatio;
+                    } else if (useTeleOutShoulder && t < shoulderFrac) {
+                        float u = t / shoulderFrac;
+                        ratio = (float) (kickRatio * Math.pow(shoulderEndRatio / kickRatio, u));
+                    } else {
+                        float segT = useTeleOutShoulder
+                                ? ((t - shoulderFrac) / (1.0f - shoulderFrac))
+                                : t;
+                        double segStart = useTeleOutShoulder ? shoulderEndRatio : kickRatio;
+                        double eased = crispEase(segT);
+                        ratio = (float) (segStart * Math.pow((double) target / segStart, eased));
+                    }
+
+                    // For Wide->Tele zoom-in, commit exact target (2.60x) once within 0.025x
+                    // and hold steady so CamX SAT's Tele switch timer starts immediately without reset!
+                    if (isWideToTele && ratio >= target - 0.025f) {
+                        ratio = target;
+                        lockedTarget[0] = true;
+                    } else if (isUwToHigher && target <= 1.05f && ratio >= target - 0.015f) {
+                        ratio = target;
+                        lockedTarget[0] = true;
+                    }
+
+                    // Strict monotonicity guard
                     if (lastSentRatio[0] > 0f) {
-                        if (target > startRatio && ratio < lastSentRatio[0]) ratio = lastSentRatio[0];
-                        else if (target < startRatio && ratio > lastSentRatio[0]) ratio = lastSentRatio[0];
-                        if (!isFinal && Math.abs(ratio - lastSentRatio[0]) < 0.004f) {
+                        if (target > kickRatio && ratio < lastSentRatio[0]) ratio = lastSentRatio[0];
+                        else if (target < kickRatio && ratio > lastSentRatio[0]) ratio = lastSentRatio[0];
+                        if (!isFinal && !lockedTarget[0] && Math.abs(ratio - lastSentRatio[0]) < 0.008f) {
                             return;
                         }
                     }
+
                     lastDispatchMs[0] = now;
                     lastSentRatio[0] = ratio;
                     sActiveRatios.put(uiManager, Float.valueOf(ratio));
@@ -286,6 +346,7 @@ public final class DadaSmoothZoom {
                     }
                 }
             });
+
             anim.addListener(new AnimatorListenerAdapter() {
                 private boolean mCancelled = false;
                 private boolean mAcquired = false;
@@ -337,7 +398,9 @@ public final class DadaSmoothZoom {
 
             sActiveAnimators.put(uiManager, anim);
             anim.start();
-            Log.i(TAG, "OFlow m2.a0 photo zoom: " + start + " -> " + target + " (" + durMs + "ms)");
+            Log.i(TAG, "Sprint21 m2.a0 " + mode + " zoom: " + start + " -> " + target
+                    + " (dur=" + durMs + "ms kick=" + String.format(java.util.Locale.US, "%.2f", kickRatio)
+                    + " step=" + minStepIntervalMs + "ms)");
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "interceptZoomClick err: " + t);
@@ -347,8 +410,8 @@ public final class DadaSmoothZoom {
 
     /**
      * Hooked into ZoomAnimatorUtil (w.a(FFZZ)V) immediately before w.c.start():
-     * Applies OFlow logarithmic Bezier(0.18, 0, 0.06, 1) duration & interpolator in Photo ("common")
-     * mode, and restores stock animator settings in Video/Master/Portrait modes.
+     * Applies smooth logarithmic duration & interpolator in BOTH Photo ("common") and
+     * Video ("commonVideo") modes.
      */
     public static void prepareAnimUtil(Object zoomAnimUtil, float start, float target) {
         if (zoomAnimUtil == null) return;
@@ -373,19 +436,20 @@ public final class DadaSmoothZoom {
             }
 
             StockSpec stock = sStockSpecs.get(anim);
-            if (stock == null && !(anim.getInterpolator() instanceof OFlowLogInterpolator)) {
+            if (stock == null && !(anim.getInterpolator() instanceof DadaLogInterpolator)) {
                 stock = new StockSpec(anim.getDuration(), anim.getInterpolator());
                 sStockSpecs.put(anim, stock);
             }
 
-            boolean photoMode = isUiManagerPhotoMode(uiManager);
-            if (photoMode && start > 0f && target > 0f && Math.abs(target - start) >= 0.001f) {
-                long durMs = photoZoomDurationMs(start, target);
+            String mode = getUiManagerMode(uiManager);
+            boolean supported = PHOTO_MODE.equals(mode) || VIDEO_MODE.equals(mode);
+            if (supported && start > 0f && target > 0f && Math.abs(target - start) >= 0.001f) {
+                long durMs = computeDurationMs(start, target, VIDEO_MODE.equals(mode));
                 anim.setDuration(durMs);
-                anim.setInterpolator(new OFlowLogInterpolator(start, target));
+                anim.setInterpolator(new DadaLogInterpolator(start, target));
                 overrideDurationScale(anim);
-                Log.i(TAG, "OFlow w.a photo zoom: " + start + " -> " + target + " (" + durMs + "ms)");
-            } else if (stock != null && anim.getInterpolator() instanceof OFlowLogInterpolator) {
+                Log.i(TAG, "Sprint21 w.a " + mode + " zoom: " + start + " -> " + target + " (" + durMs + "ms)");
+            } else if (stock != null && anim.getInterpolator() instanceof DadaLogInterpolator) {
                 anim.setDuration(stock.durationMs);
                 anim.setInterpolator(stock.interpolator);
             }
@@ -415,14 +479,15 @@ public final class DadaSmoothZoom {
         }
     }
 
-    private static boolean isUiManagerPhotoMode(Object uiManager) {
+    private static String getUiManagerMode(Object uiManager) {
         try {
-            if (uiManager == null) return false;
+            if (uiManager == null) return null;
             Object presenter = sPresenterField.get(uiManager);
-            if (presenter == null) return false;
-            return PHOTO_MODE.equals(sModeNameMethod.invoke(presenter));
+            if (presenter == null) return null;
+            Object res = sModeNameMethod.invoke(presenter);
+            return (res instanceof String) ? (String) res : null;
         } catch (Throwable ignored) {
-            return false;
+            return null;
         }
     }
 
@@ -434,68 +499,50 @@ public final class DadaSmoothZoom {
         }
     }
 
-    private static double cubicBezierCoord(double u, double p1, double p2) {
-        double inv = 1.0d - u;
-        double inv3 = 3.0d * inv;
-        return (inv * inv3 * u * p1) + (inv3 * u * u * p2) + (u * u * u);
+    /**
+     * Smooth, decisive ease curve without an overly long flat asymptotic tail:
+     * blends EaseOutCubic (50%) + Cosine S-curve (50%) for silky launch and clean lock-in.
+     */
+    private static double crispEase(double t) {
+        if (Double.isNaN(t) || t <= 0.0d) return 0.0d;
+        if (t >= 1.0d) return 1.0d;
+        double inv = 1.0d - t;
+        double cubicOut = 1.0d - (inv * inv * inv);
+        double sCurve = 0.5d * (1.0d - Math.cos(Math.PI * t));
+        return clamp01(0.50d * cubicOut + 0.50d * sCurve);
     }
 
-    private static double cubicBezierSlope(double u, double p1, double p2) {
-        double inv = 1.0d - u;
-        return (inv * 3.0d * inv * p1) + (inv * 6.0d * u * (p2 - p1)) + (3.0d * u * u * (1.0d - p2));
-    }
-
-    // Bezier(0.18, 0.0, 0.06, 1.0) solver ported from OFlow PhotoZoomAnimationKt (credit: @naten_e_mire)
-    private static double photoZoomEase(double progress) {
-        if (Double.isNaN(progress) || progress <= 0.0d) return 0.0d;
-        if (progress >= 1.0d) return 1.0d;
-        double u = progress;
-        double lo = 0.0d;
-        double hi = 1.0d;
-        for (int i = 0; i < 6; i++) {
-            double err = cubicBezierCoord(u, BEZIER_X1, BEZIER_X2) - progress;
-            if (Math.abs(err) < 1.0e-7d) {
-                return clamp01(cubicBezierCoord(u, 0.0d, 1.0d));
-            }
-            if (err < 0.0d) lo = u;
-            else hi = u;
-            double slope = cubicBezierSlope(u, BEZIER_X1, BEZIER_X2);
-            if (Math.abs(slope) > 1.0e-6d) {
-                u -= err / slope;
-                if (u <= lo || u >= hi) u = 0.5d * (lo + hi);
-            } else {
-                u = 0.5d * (lo + hi);
-            }
-        }
-        for (int i = 0; i < 24; i++) {
-            double err = cubicBezierCoord(u, BEZIER_X1, BEZIER_X2) - progress;
-            if (Math.abs(err) < 1.0e-7d) break;
-            if (err < 0.0d) lo = u;
-            else hi = u;
-            u = 0.5d * (lo + hi);
-        }
-        return clamp01(cubicBezierCoord(u, 0.0d, 1.0d));
-    }
-
-    private static long photoZoomDurationMs(double start, double target) {
+    private static long computeDurationMs(double start, double target, boolean isVideo) {
         double absLog = Math.abs(Math.log(target / start));
-        double seconds;
-        if (absLog <= 0.2d) {
-            seconds = SHORT_DURATION_S;
-        } else if (absLog < 0.48d) {
-            seconds = SHORT_DURATION_S + ((absLog - 0.2d) / 0.28d) * (DEFAULT_DURATION_S - SHORT_DURATION_S);
-        } else if (absLog <= 1.2d) {
-            seconds = DEFAULT_DURATION_S;
-        } else if (absLog < 2.35d) {
-            seconds = DEFAULT_DURATION_S + ((absLog - 1.2d) / 1.15d) * (LONG_DURATION_S - DEFAULT_DURATION_S);
+        boolean wideToTele = (start < 2.50d && target >= 2.52d);
+        boolean teleToWide = (start >= 2.50d && target < 2.50d);
+
+        long ms;
+        if (wideToTele) {
+            // Crisp arrival into 2.60x so CamX SAT locks Tele promptly
+            if (absLog <= 0.35d) ms = 220L;       // 2x -> 2.6x
+            else if (absLog <= 1.05d) ms = 300L;  // 1x -> 2.6x
+            else ms = 360L;                       // 0.6x -> 2.6x
+        } else if (teleToWide) {
+            // Give Wide ~110ms wake headroom then glide smoothly to target
+            if (target >= 1.85d) ms = 250L;       // 2.6x -> 2x
+            else if (target >= 0.90d) ms = 380L;  // 2.6x -> 1x
+            else ms = 420L;                       // 2.6x -> 0.6x
         } else {
-            seconds = LONG_DURATION_S;
+            // Pure same-lens or UW<->Wide hops (0.6x<->1x, 1x<->2x, etc.)
+            if (absLog <= 0.30d) ms = 240L;
+            else if (absLog <= 0.75d) ms = 290L;
+            else ms = 360L;
         }
-        return Math.max(1L, Math.round(seconds * 1000.0d));
+        // Video 60fps feels extra cinematic & smooth with ~10% slightly gentler glide
+        if (isVideo) {
+            ms = Math.round(ms * 1.08d);
+        }
+        return Math.max(120L, ms);
     }
 
-    private static double photoZoomLogFraction(double progress, double start, double target) {
-        double eased = photoZoomEase(progress);
+    private static double smoothLogFraction(double progress, double start, double target) {
+        double eased = crispEase(progress);
         if (eased <= 0.0d) return 0.0d;
         if (eased >= 1.0d) return 1.0d;
         double span = target - start;

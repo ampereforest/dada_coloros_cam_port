@@ -9,14 +9,14 @@ import android.util.Log;
  * Strictly monotonic, zero-bounce 60 Hz hardware CONTROL_ZOOM_RATIO interpolator
  * for Xiaomi 15 (dada) CamX SAT logical camera 0 across Photo (30fps & 60fps) AND Video modes.
  *
- * v9.6 Sprint 5 Pass 3:
- * - Zero GPU zoomScale = dispZoom/resZoom division (CamX stamps CaptureResult.CONTROL_ZOOM_RATIO
- *   1-2 frames ahead of BPS/IFE crop output -> GPU division caused 1-frame bounce-back on zoom-in
- *   and 1-frame 4x over-zoom on zoom-out).
- * - Pure strictly monotonic hardware CONTROL_ZOOM_RATIO easing (100% smooth in Photo 30fps,
- *   Photo 60fps, AND Video preview + recorded MP4, mathematically incapable of bouncing back!).
- * - Instant optical lens trigger at t=0 for direct cross-lens hops (2x<->2.6x, 1x<->0.6x, 2.6x->0.6x)
- *   and smart 2-phase glide for multi-stop cross-lens hops (2.6x->1x triggers 2.0x at t=0 then glides 2.0->1.0).
+ * v9.9 Sprint 21:
+ * - Removed directOpticalHop instant 0ms teleports so Video & fallback zoom switches across
+ *   0.6x <-> 1x <-> 2x <-> 2.6x ALWAYS interpolate smoothly with zero instant jump!
+ * - Tele->Wide zoom-out (start >= 2.50, target < 2.50) kicks immediately to max(target, 2.22x)
+ *   at t=0 so CamX SAT wakes Wide immediately, then eases smoothly to target.
+ * - Wide->Tele zoom-in (start < 2.50, target >= 2.52) glides smoothly and commits exact target
+ *   once within 0.025x so CamX SAT locks Tele promptly without resetting its switch timer.
+ * - Coordinates with DadaSmoothZoom (pass-through when UI smooth zoom is active).
  * - Zero extra threads, zero polling loops.
  */
 public final class DadaZoomAnimator {
@@ -33,7 +33,7 @@ public final class DadaZoomAnimator {
     private static volatile float sTargetRatio = 1.0f;
     private static volatile float sLastHalRatio = 1.0f;
     private static volatile long sStartTimeMs = 0L;
-    private static volatile long sDurationMs = 185L;
+    private static volatile long sDurationMs = 260L;
 
     private static long sNextTickMs = 0L;
     private static long sLastRequestMs = 0L;
@@ -47,11 +47,6 @@ public final class DadaZoomAnimator {
         return sAnimating;
     }
 
-    /**
-     * Coordinated with DadaSmoothZoom (OFlow Photo-mode Bezier-log handoff, credit @naten_e_mire):
-     * while external UI-driven 120Hz smooth zoom is active, pass every zoom step straight to HAL
-     * without double-easing. Video/Master/Portrait remain driven by DadaZoomAnimator untouched.
-     */
     public static void setExternalSmoothZoomActive(boolean active) {
         sExternalSmoothZoom = active;
         if (active) {
@@ -59,11 +54,6 @@ public final class DadaZoomAnimator {
         }
     }
 
-    /**
-     * Always false in Sprint 5 Pass 3: never apply unsynchronized GPU zoomScale = dispZoom/resZoom
-     * on top of CamX hardware frames. DadaPreviewStyle still keeps exact SENSOR_TIMESTAMP-synced
-     * TELE_PARALLAX_SCALE alignment for Tele ("4") frames.
-     */
     public static boolean isGpuZoomActive() {
         return false;
     }
@@ -123,7 +113,7 @@ public final class DadaZoomAnimator {
         long dtReq = now - sLastRequestMs;
         sLastRequestMs = now;
 
-        // Pass 120Hz OFlow Photo-mode smooth zoom frames directly to HAL (zero double-easing)
+        // Pass UI-driven DadaSmoothZoom frames directly to HAL (zero double-easing)
         if (sExternalSmoothZoom) {
             cancel();
             sCurrentRatio = target;
@@ -169,40 +159,31 @@ public final class DadaZoomAnimator {
             sPendingStep = null;
         }
 
-        // Direct single-hop cross-lens transitions (instant 0ms optical handoff, zero bounce):
-        // - 2.0x <-> 2.6x (Main <-> Tele)
-        // - 1.0x <-> 0.6x (Main <-> UW)
-        // - 2.6x -> 0.6x (Tele -> UW)
-        boolean directOpticalHop =
-                (cur >= 1.90f && cur < 2.50f && target >= 2.50f && target <= 2.75f)
-                || (cur >= 2.50f && target >= 1.90f && target < 2.50f)
-                || (cur <= 1.05f && cur >= 0.95f && target <= 0.65f)
-                || (cur <= 0.65f && target >= 0.95f && target <= 1.05f)
-                || (cur >= 2.50f && target <= 0.65f);
+        // Smooth hardware interpolation across ALL lens switches (0.6x <-> 1x <-> 2x <-> 2.6x):
+        // - Tele -> Wide (start >= 2.50, target < 2.50): kick to max(target, 2.22x) at t=0
+        //   to immediately wake Wide, then glide smoothly to target.
+        // - UW -> Wide (start <= 0.68, target >= 0.95): start from min(target, 0.72x) at t=0.
+        // - Wide -> Tele (start < 2.50, target >= 2.52): glide smoothly to 2.60x with decisive lock-in.
+        final boolean isTeleToWide = (cur >= 2.50f && target < 2.50f);
+        final boolean isWideToTele = (cur < 2.50f && target >= 2.52f);
+        final boolean isUwToHigher = (cur <= 0.68f && target >= 0.95f);
 
-        if (directOpticalHop) {
-            cancel();
-            sCurrentRatio = target;
-            sTargetRatio = target;
-            sLastHalRatio = target;
-            Log.i(TAG, "direct-optical " + round3(cur) + " -> " + round3(target));
-            return target;
-        }
-
-        // Multi-stop smooth monotonic hardware interpolation (60 Hz paced HAL steps):
-        // - 1x <-> 2x: pure smooth hardware curve over 185ms
-        // - 1x -> 2.6x: smooth hardware curve 1.0 -> 2.6 over 200ms (Tele hands off smoothly at ~2.5x)
-        // - 2.6x -> 1x: starts at 2.0x on tick 0 (triggers Tele->Main immediately) then eases 2.0 -> 1.0 over 185ms
-        // - 0.6x -> 2.0x/2.6x: starts at 1.0x on tick 0 (triggers UW->Main immediately) then eases 1.0 -> target
         float animStart = cur;
-        if (cur >= 2.50f && target < 1.90f) {
-            animStart = 2.0f;
-        } else if (cur <= 0.65f && target > 1.05f) {
-            animStart = 1.0f;
+        if (isTeleToWide) {
+            animStart = Math.max(target, 2.22f);
+        } else if (isUwToHigher) {
+            animStart = Math.min(target, 0.72f);
         }
 
-        float animDiff = Math.abs(target - animStart);
-        long dur = (animDiff >= 1.2f) ? 200L : ((animDiff >= 0.40f) ? 185L : 120L);
+        double absLog = Math.abs(Math.log((double) target / (double) Math.max(0.6f, cur)));
+        long dur;
+        if (isWideToTele) {
+            dur = (absLog <= 0.35d) ? 220L : ((absLog <= 1.05d) ? 290L : 340L);
+        } else if (isTeleToWide) {
+            dur = (target >= 1.85f) ? 240L : ((target >= 0.90f) ? 350L : 390L);
+        } else {
+            dur = (absLog <= 0.35d) ? 230L : ((absLog <= 0.80d) ? 280L : 340L);
+        }
 
         sActiveCam = cam;
         sCallbackHandler = cbHandler;
@@ -214,12 +195,12 @@ public final class DadaZoomAnimator {
         sNextTickMs = now + FRAME_MS;
         sStepCount = 1;
 
-        float firstHal = (animStart != cur) ? animStart : interpSmoothLog(animStart, target, 0.14f);
+        float firstHal = (animStart != cur) ? animStart : interpSmoothLog(animStart, target, 0.12f);
         sCurrentRatio = firstHal;
         sLastHalRatio = firstHal;
 
         Log.i(TAG, "start " + round3(cur) + " -> " + round3(target) + " dur=" + dur
-                + "ms firstHal=" + round3(firstHal) + " [monotonic-hw]");
+                + "ms firstHal=" + round3(firstHal) + " [smooth-hw-all]");
 
         final Runnable stepRunnable = new Runnable() {
             @Override
@@ -230,32 +211,27 @@ public final class DadaZoomAnimator {
                 long nowMs = SystemClock.uptimeMillis();
                 long elapsed = nowMs - sStartTimeMs;
                 if (elapsed >= sDurationMs) {
-                    float finalVal = sTargetRatio;
-                    Camera2Impl targetCam = sActiveCam;
-                    Handler targetCb = sCallbackHandler;
-                    boolean needFinalHal = Math.abs(sLastHalRatio - finalVal) > 0.002f;
-                    int steps = sStepCount + (needFinalHal ? 1 : 0);
-                    sCurrentRatio = finalVal;
-                    sLastHalRatio = finalVal;
-                    sAnimating = false;
-                    sPendingStep = null;
-                    if (needFinalHal) {
-                        targetCam.dadaApplyAnimatedZoom(finalVal, targetCb);
-                    }
-                    Log.i(TAG, "done target=" + round3(finalVal) + " halSteps=" + steps);
+                    finishAnim();
                     return;
                 }
                 float t = (float) elapsed / (float) sDurationMs;
                 if (t < 0.0f) t = 0.0f;
                 if (t > 1.0f) t = 1.0f;
                 float halVal = interpSmoothLog(sStartRatio, sTargetRatio, t);
-                // Enforce strict monotonicity so hardware zoom can never jitter backward by even 0.001x
+
+                // Decisive Wide->Tele target lock-in so CamX SAT doesn't reset its switch timer
+                if (isWideToTele && halVal >= sTargetRatio - 0.025f) {
+                    finishAnim();
+                    return;
+                }
+
+                // Enforce strict monotonicity
                 if (sTargetRatio > sStartRatio && halVal < sLastHalRatio) {
                     halVal = sLastHalRatio;
                 } else if (sTargetRatio < sStartRatio && halVal > sLastHalRatio) {
                     halVal = sLastHalRatio;
                 }
-                if (Math.abs(halVal - sLastHalRatio) >= 0.012f) {
+                if (Math.abs(halVal - sLastHalRatio) >= 0.010f) {
                     sCurrentRatio = halVal;
                     sLastHalRatio = halVal;
                     sStepCount++;
@@ -272,6 +248,22 @@ public final class DadaZoomAnimator {
                     }
                     sAnimHandler.postAtTime(this, sNextTickMs);
                 }
+            }
+
+            private void finishAnim() {
+                float finalVal = sTargetRatio;
+                Camera2Impl targetCam = sActiveCam;
+                Handler targetCb = sCallbackHandler;
+                boolean needFinalHal = Math.abs(sLastHalRatio - finalVal) > 0.002f;
+                int steps = sStepCount + (needFinalHal ? 1 : 0);
+                sCurrentRatio = finalVal;
+                sLastHalRatio = finalVal;
+                sAnimating = false;
+                sPendingStep = null;
+                if (needFinalHal && targetCam != null) {
+                    targetCam.dadaApplyAnimatedZoom(finalVal, targetCb);
+                }
+                Log.i(TAG, "done target=" + round3(finalVal) + " halSteps=" + steps);
             }
         };
         sPendingStep = stepRunnable;
@@ -290,7 +282,7 @@ public final class DadaZoomAnimator {
         double inv = 1.0 - td;
         double cubicOut = 1.0 - inv * inv * inv;
         double sCurve = 0.5 * (1.0 - Math.cos(Math.PI * td));
-        double eased = 0.65 * cubicOut + 0.35 * sCurve;
+        double eased = 0.50 * cubicOut + 0.50 * sCurve;
         double ratio = (double) start * Math.pow((double) end / (double) start, eased);
         return clampZoom((float) ratio);
     }

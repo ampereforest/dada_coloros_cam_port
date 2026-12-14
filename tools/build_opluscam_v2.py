@@ -2718,6 +2718,42 @@ def patch_opluscamera_apk():
     repack = apk_dir / "OplusCamera_repack.apk"
     shutil.copyfile(WORK / "live/OplusCamera.apk", repack)
     # Strip old signature files before zipalign+apksigner, preserving all non-sig META-INF/*
+    # Attenuate all 11 shutter OGG assets cleanly to 70% amplitude (-3.1 dB, volume=0.7)
+    shutter_oggs = {
+        "res/0pb.ogg", "res/f00.ogg", "res/kEx.ogg", "res/uxw.ogg",
+        "res/xuw.ogg", "res/FPo.ogg", "res/93b.ogg", "res/upT.ogg",
+        "res/_4N.ogg", "res/7UM.ogg", "res/QaF.ogg",
+    }
+    attenuated_oggs: dict[str, bytes] = {}
+    ogg_work = apk_dir / "shutter_ogg_70"
+    if ogg_work.exists():
+        shutil.rmtree(ogg_work)
+    ogg_work.mkdir(parents=True)
+    with zipfile.ZipFile(WORK / "live/OplusCamera.apk", "r") as zin_ogg:
+        for fn in sorted(shutter_oggs):
+            if fn not in zin_ogg.namelist():
+                continue
+            src_p = ogg_work / ("in_" + fn.replace("/", "_"))
+            dst_p = ogg_work / ("out_" + fn.replace("/", "_"))
+            src_p.write_bytes(zin_ogg.read(fn))
+            info = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a:0",
+                 "-show_entries", "stream=sample_rate,channels,bit_rate",
+                 "-of", "csv=p=0", str(src_p)],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip().split(",")
+            sr = info[0] if len(info) > 0 and info[0].isdigit() else "48000"
+            ch = info[1] if len(info) > 1 and info[1].isdigit() else "1"
+            br = info[2] if len(info) > 2 and info[2].isdigit() else "128000"
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(src_p),
+                 "-af", "volume=0.7", "-c:a", "libvorbis", "-ar", sr, "-ac", ch, "-b:a", br,
+                 str(dst_p)],
+                check=True,
+            )
+            attenuated_oggs[fn] = dst_p.read_bytes()
+    print(f"  [OK] Attenuated {len(attenuated_oggs)} shutter OGG assets to 70% (-3.1 dB)")
+
     lut_src = PROJECT / "tmp/v96/pmx_luts"
     if not lut_src.is_dir():
         lut_src = WORK / "dada_luts"
@@ -2736,6 +2772,10 @@ def patch_opluscamera_apk():
                 zi = zipfile.ZipInfo(fn, date_time=(2009, 1, 1, 0, 0, 0))
                 zi.compress_type = zipfile.ZIP_STORED
                 zout.writestr(zi, replace_dex[fn])
+            elif fn in attenuated_oggs:
+                zi = zipfile.ZipInfo(fn, date_time=(2009, 1, 1, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_STORED
+                zout.writestr(zi, attenuated_oggs[fn])
             else:
                 zi = zipfile.ZipInfo(fn, date_time=info.date_time)
                 zi.compress_type = info.compress_type

@@ -1232,7 +1232,10 @@ public final class DadaCameraEnhancer {
                             float uz = uCls.getField("sDadaLastZoomRatio").getFloat(null);
                             if (uz > reqZoomPro) reqZoomPro = uz;
                         } catch (Throwable ignored) {}
-                        boolean wantPreviewEis = (reqZoomPro >= 2.50f);
+                        // Sprint 21: Engage PREVIEW_STABILIZATION (HIS_Preview 1.22x EIS crop) ONLY at high tele (>=5.0x)
+                        // so 1x/2x <-> 2.6x optical lens switches have ZERO 250ms HIS init stall & ZERO 1.22x crop jump!
+                        // Hardware LENS_OPTICAL_STABILIZATION_MODE_ON stays active across all zoom levels.
+                        boolean wantPreviewEis = (reqZoomPro >= 5.00f);
                         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                                 Integer.valueOf(wantPreviewEis
                                         ? CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
@@ -1395,7 +1398,9 @@ public final class DadaCameraEnhancer {
                             float uz = uCls.getField("sDadaLastZoomRatio").getFloat(null);
                             if (uz > reqZoomNow) reqZoomNow = uz;
                         } catch (Throwable ignored) {}
-                        boolean wantPreviewEis = (!isStill && !sActive50MP && reqZoomNow >= 2.50f);
+                        // Sprint 21: Keep hardware OIS on all rear lenses, engage PREVIEW_STABILIZATION (HIS_Preview 1.22x crop)
+                        // only at high telephoto (>= 5.0x) so 1x/2x <-> 2.6x has ZERO HIS init stall & ZERO 1.22x crop jump!
+                        boolean wantPreviewEis = (!isStill && !sActive50MP && reqZoomNow >= 5.00f);
                         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                                 Integer.valueOf(wantPreviewEis
                                         ? CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
