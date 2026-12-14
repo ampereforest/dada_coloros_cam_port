@@ -198,7 +198,7 @@ public final class DadaTelemetry {
                         if (ccm != null) sLastPreviewCcm = ccm;
                         sLastPreviewWbPid = (pid != null) ? pid : "";
                     }
-                } else if (isTele) {
+                } else if (isTele && reqIntent.intValue() == CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE) {
                     RggbChannelVector sg = result.get(CaptureResult.COLOR_CORRECTION_GAINS);
                     Integer awbSt = result.get(CaptureResult.CONTROL_AWB_STATE);
                     Integer awbMd = result.get(CaptureResult.CONTROL_AWB_MODE);

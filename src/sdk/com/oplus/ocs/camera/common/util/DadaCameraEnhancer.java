@@ -82,6 +82,7 @@ public final class DadaCameraEnhancer {
     private static volatile int sTargetSlowMoFps = 0;
     private static volatile TonemapCurve sCrispVideoCurve = null;
     private static volatile TonemapCurve sCrisp60fpsCurve = null;
+    private static volatile TonemapCurve sTeleVideoCurve = null;
     private static volatile TonemapCurve sNightCurve = null;
     private static volatile TonemapCurve sStillToneCurve = null;
     private static final double STILL_LIFT_GAMMA = 0.95;
@@ -553,6 +554,10 @@ public final class DadaCameraEnhancer {
             new CaptureRequest.Key<Integer>("org.codeaurora.qcamera3.sessionParameters.enableMFNR", Integer.class);
     private static final CaptureRequest.Key<Integer> KEY_ENABLE_ISZ =
             new CaptureRequest.Key<Integer>("org.codeaurora.qcamera3.sessionParameters.EnableInsensorZoom", Integer.class);
+    private static final CaptureRequest.Key<Integer> KEY_QCOM_SATURATION =
+            new CaptureRequest.Key<Integer>("org.codeaurora.qcamera3.saturation.use_saturation", Integer.class);
+    private static final CaptureRequest.Key<Integer> KEY_QCOM_CONTRAST =
+            new CaptureRequest.Key<Integer>("org.codeaurora.qcamera3.contrast.level", Integer.class);
 
     private static void safeSetFloat(CaptureRequest.Builder b, CaptureRequest.Key<Float> k, float v) {
         try { b.set(k, Float.valueOf(v)); } catch (Throwable ignored) {}
@@ -797,6 +802,49 @@ public final class DadaCameraEnhancer {
         if (c != null) return c;
         c = buildTonemapCurve(true);
         sCrisp60fpsCurve = c;
+        return c;
+    }
+
+    /**
+     * Calibrated Tele (phys=4, s5kjn5_tele3x_i) Video hardware TonemapCurve:
+     * Anchors s5kjn5's lifted opMode=0 black pedestal (zero milky LOG haze), restores crisp
+     * sRGB midtone contrast & highlight roll-off, and keeps 1080p60/4K60 locked at 60.0 fps
+     * with EnableAutoHDR=0 (matching phys=2 Wide 1x/2x 1:1 in preview & recorded MP4s).
+     */
+    public static TonemapCurve getTeleVideoCurve() {
+        TonemapCurve c = sTeleVideoCurve;
+        if (c != null) return c;
+        final int n = 33;
+        float[] r = new float[n * 2];
+        float[] g = new float[n * 2];
+        float[] b = new float[n * 2];
+        for (int i = 0; i < n; i++) {
+            double x = (double) i / (double) (n - 1);
+            float y;
+            if (x <= 0.0) {
+                y = 0.0f;
+            } else if (x >= 1.0) {
+                y = 1.0f;
+            } else {
+                double srgb = (x <= 0.0031308) ? (12.92 * x) : (1.055 * Math.pow(x, 1.0 / 2.4) - 0.055);
+                // Strip s5kjn5 lifted black pedestal cleanly (+14..18 luma haze) while matching phys=2 mids & contrast
+                double u = (srgb - 0.080) / 0.885;
+                if (u < 0.0) u = 0.0;
+                if (u > 1.0) u = 1.0;
+                u = Math.pow(u, 0.78);
+                double s = u * u * (3.0 - 2.0 * u);
+                double out = 0.66 * u + 0.34 * s;
+                y = (float) Math.max(0.0, Math.min(1.0, out));
+            }
+            r[i * 2] = (float) x;
+            g[i * 2] = (float) x;
+            b[i * 2] = (float) x;
+            r[i * 2 + 1] = y;
+            g[i * 2 + 1] = y;
+            b[i * 2 + 1] = y;
+        }
+        c = new TonemapCurve(r, g, b);
+        sTeleVideoCurve = c;
         return c;
     }
 
@@ -1197,17 +1245,56 @@ public final class DadaCameraEnhancer {
                 builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
                 builder.set(CaptureRequest.TONEMAP_CURVE, getNightCurve());
-            } else if (is60fps) {
+            } else if (targetSlowFps >= 120) {
+                // Slow-Mo (>=120fps): keep lightweight crisp contrast curve for zero frame drops
                 builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
                 builder.set(CaptureRequest.TONEMAP_CURVE, getCrisp60fpsCurve());
+            } else if (isVideo || is60fps) {
+                // Sprint 22 Section 3: Per-lens Spectra ISP Video tone parity at LOCKED 60.0 fps (EnableAutoHDR=0).
+                // - Wide/UW (phys=2/3, 0.6x..2.4x): TONEMAP_MODE_HIGH_QUALITY + EnableAutoHDR=0 + balanced LTM.
+                // - Tele (phys=4, >=2.5x): EnableAutoHDR=0 (keeps 60.0fps locked!) + calibrated Tele contrast
+                //   TonemapCurve (anchors s5kjn5 lifted LOG black floor & restores crisp contrast/chroma)
+                //   + +3 AE (+userEv) + Spectra LTM so 1x, 2x, and 2.6x match 1:1 in preview & recorded MP4s!
+                float vidZoom = DadaTelemetry.sResultZoomRatio;
+                try {
+                    Class<?> uCls = Class.forName("com.oplus.ocs.camera.common.util.Util");
+                    float uz = uCls.getField("sDadaLastZoomRatio").getFloat(null);
+                    if (uz > 0.5f) vidZoom = Math.max(vidZoom, uz);
+                } catch (Throwable ignored) {}
+                boolean isTeleVideo = !DadaTelemetry.sIsFrontActive
+                        && (DadaTelemetry.sIsTeleActive || vidZoom >= 2.50f);
+                int userEv = resolveUserEvSteps(builder);
+                safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 0);
+                if (isTeleVideo) {
+                    // ISO-adaptive Tele AE parity keyed to pre-switch Wide ISO as well as Tele ISO:
+                    // at 2x->2.6x tap, sLastIso is still Wide's ISO (~100 daylight, ~600 indoor, ~3200 dim).
+                    int curIso = DadaTelemetry.sLastIso;
+                    int effIso = DadaTelemetry.sIsTeleActive ? curIso : (curIso * 2);
+                    int teleBaseAe = (effIso >= 3000) ? 6 : ((effIso >= 900) ? 3 : 0);
+                    int teleAe = Math.max(-24, Math.min(24, teleBaseAe + userEv));
+                    builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(teleAe));
+                    builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
+                    builder.set(CaptureRequest.TONEMAP_CURVE, getTeleVideoCurve());
+                    safeSetInt(builder, KEY_QCOM_SATURATION, 9);
+                    safeSetInt(builder, KEY_QCOM_CONTRAST, 7);
+                    safeSetFloat(builder, KEY_LTM_CONTRAST, 24.0f);
+                    safeSetFloat(builder, KEY_LTM_DARK_BOOST, 28.0f);
+                    safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 52.0f);
+                } else {
+                    builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(userEv));
+                    builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+                    builder.set(CaptureRequest.TONEMAP_CURVE, null);
+                    safeSetInt(builder, KEY_QCOM_SATURATION, 5);
+                    safeSetInt(builder, KEY_QCOM_CONTRAST, 5);
+                    safeSetFloat(builder, KEY_LTM_CONTRAST, 20.0f);
+                    safeSetFloat(builder, KEY_LTM_DARK_BOOST, 20.0f);
+                    safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 55.0f);
+                }
                 if (!sLogged60fps) {
                     sLogged60fps = true;
-                    Log.i(TAG, "onBuildRequest: applied crisp 60fps zero-haze TONEMAP_CURVE (fps=" + fpsRange + ", intent=" + intent + ")");
+                    Log.i(TAG, "onBuildRequest[V99-VideoTone]: per-lens 60fps-locked ISP (tele=" + isTeleVideo
+                            + " zoom=" + vidZoom + " fps=" + fpsRange + " intent=" + intent + ")");
                 }
-            } else if (isVideo) {
-                // 30fps Video: preserve clean zero-haze hardware ISP tonemap
-                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
-                builder.set(CaptureRequest.TONEMAP_CURVE, getCrispCurve());
             } else if (sIsProMode) {
                 // PRO/Master mode: keep RAW/RAW+ pure; enable full multi-frame + AI ISP cleanly on MASTER JPG (12.5MP)
                 float curZoom = DadaTelemetry.sResultZoomRatio;
