@@ -1841,6 +1841,7 @@ public final class DadaPreviewStyle {
                 + "uniform int uDadaSoftLight;\n"
                 + "uniform vec4 uDadaMasterA;\n" // (styleIntensity[0..1], contrast[-1..1], sat[-1..1], coldWarm[-1..1])
                 + "uniform vec4 uDadaMasterB;\n" // (cyanMagenta[-1..1], sharpness[-1..1], vignette[0..1], softLight[0..1])
+                + "uniform vec3 uDadaLensTone;\n" // Cross-lens neutral WB parity & smooth 120ms lens-flip bridge
                 + "uniform sampler2D uDadaFilterLut;\n"
                 + "vec3 dadaApplyFilter(vec3 c) {\n"
                 + "    c = clamp(c, 0.0, 1.0);\n"
@@ -1892,7 +1893,8 @@ public final class DadaPreviewStyle {
                 + "    return c;\n"
                 + "}\n"
                 + "vec3 dadaGradePreview(vec3 c, vec2 uv) {\n"
-                + "    vec3 rawC = clamp(c, 0.0, 1.0);\n"
+                + "    vec3 lt = (uDadaLensTone.g > 0.1) ? uDadaLensTone : vec3(1.0);\n"
+                + "    vec3 rawC = clamp(c * lt, 0.0, 1.0);\n"
                 + "    c = rawC;\n"
                 + "    if (uDadaDualStyle == 1) {\n"
                 + "        // Vibrant (Find X9/X10 Hasselblad Pop): crisp S-curve punch, rich jewel-like chroma volume, fresh cool-neutral clarity, zero exposure drop\n"
@@ -1998,7 +2000,8 @@ public final class DadaPreviewStyle {
                         GLES20.glGetUniformLocation(programId, "uDadaFilterLut"),
                         GLES20.glGetUniformLocation(programId, "uDadaSoftLight"),
                         GLES20.glGetUniformLocation(programId, "uDadaMasterA"),
-                        GLES20.glGetUniformLocation(programId, "uDadaMasterB")
+                        GLES20.glGetUniformLocation(programId, "uDadaMasterB"),
+                        GLES20.glGetUniformLocation(programId, "uDadaLensTone")
                 };
                 sUniformLocCache.put(programId, locs);
             }
@@ -2041,6 +2044,9 @@ public final class DadaPreviewStyle {
                     GLES20.glUniform4f(locs[6], 0.0f, 0.0f, 0.0f, slLvl);
                 }
             }
+        }
+        if (locs.length > 7 && locs[7] >= 0) {
+            updateAndUploadLensTone(locs[7]);
         }
         if (locs[1] < 0 && locs[2] < 0) return;
 
@@ -2091,17 +2097,23 @@ public final class DadaPreviewStyle {
         if (locs[2] >= 0) GLES20.glUniform1i(locs[2], sFallbackFilterId);
     }
 
-    // ---- Optical Parallax-Aligned & 120Hz GPU-Bridged Zero-Delay Smooth Zoom (Sprint 24 Final) ----
+    // ---- Optical Parallax-Aligned & 120Hz GPU-Bridged Zero-Delay Smooth Zoom (Sprint 24 Addendum) ----
     // Calibrated empirically on Xiaomi 15 (dada) logical Camera 0 via NCC frame tracking:
     //   - UW ("3", 2.16mm) -> Wide ("2", 6.55mm): UW_NATIVE_OPTICAL = 0.535f, UW_OFF_U = -0.028f, UW_OFF_V = -0.042f
-    //   - Wide ("2", 6.55mm) -> Tele ("4", 9.00mm): TELE_PARALLAX_SCALE = 1.055f, offU = -0.008f, offV = +0.020f
+    //   - Wide ("2", 6.55mm) -> Tele ("4", 9.00mm): ZERO permanent Tele crop (1.0f!); true uncropped Tele FOV
+    //     is ~2.84x in Photo/Master and ~2.60x in Video (EIS crop). Wide pre-aligns smoothly in 1x-invariant
+    //     angular UV coordinates (TELE_ANG_U, TELE_ANG_V) scaled by actualOpt, snapping to (0, 0) on Tele arrival.
+    //   - Front ("1", 0.8x <-> 1.0x): single-sensor linear optical mapping (hwZoom = uiZoom / 0.8f -> 1.00x..1.25x).
     private static final float UW_NATIVE_OPTICAL = 0.535f;
     private static final float UW_OFF_U = -0.028f;
     private static final float UW_OFF_V = -0.042f;
-    private static final float TELE_PARALLAX_SCALE = 1.055f;
-    private static final float TELE_OFF_U = -0.008f;
-    private static final float TELE_OFF_V = +0.020f;
+    private static final float TELE_NATIVE_OPTICAL_PHOTO = 2.86f;
+    private static final float TELE_NATIVE_OPTICAL_VIDEO = 3.18f;
+    private static final float TELE_ANG_U = +0.028f;
+    private static final float TELE_ANG_V_PHOTO = +0.008f;
+    private static final float TELE_ANG_V_VIDEO = -0.012f;
     private static final int ID_GL_ROOT_VIEW = 0x7f0902e2;
+    private static volatile String sLastZoomDiag = "";
 
     private static volatile boolean sReflectInit = false;
     private static Field sTeleField = null;
@@ -2110,6 +2122,7 @@ public final class DadaPreviewStyle {
     private static Field sResZoomField = null;
     private static Field sLastSensorTsField = null;
     private static Field sReqZoomField = null;
+    private static Field sIsVideoModeField = null;
     private static Method sLookupTsMethod = null;
     private static Method sGpuZoomActiveMethod = null;
     private static Method sDisplayZoomMethod = null;
@@ -2125,6 +2138,59 @@ public final class DadaPreviewStyle {
     private static volatile float sSmoothedOffU = 0.0f;
     private static volatile float sSmoothedOffV = 0.0f;
     private static volatile float sSmoothedTeleScale = 1.0f;
+    private static volatile float sToneCurR = 1.0f;
+    private static volatile float sToneCurG = 1.0f;
+    private static volatile float sToneCurB = 1.0f;
+    private static volatile long sToneLastNs = 0L;
+
+    private static void updateAndUploadLensTone(int loc) {
+        ensureParallaxReflect();
+        boolean front = false;
+        boolean uw = false;
+        boolean tele = false;
+        try {
+            if (sFrontField != null) front = sFrontField.getBoolean(null);
+            if (!front) {
+                if (sTeleField != null) tele = sTeleField.getBoolean(null);
+                if (sUwField != null) uw = sUwField.getBoolean(null);
+            }
+        } catch (Throwable ignored) {}
+        float tgtR = 1.0f, tgtG = 1.0f, tgtB = 1.0f;
+        if (!front) {
+            if (tele) {
+                if (isSdkVideoMode()) {
+                    // Paired with getTeleVideoCurve(0.978 / 1.030): exact 1:1 tone parity with Wide 1x/2x
+                    tgtR = 1.022f;
+                    tgtB = 0.972f;
+                } else {
+                    // Photo/Master Tele (S5KJN5): neutralizes measured -8.5% R / +14.8% B cool shift vs Wide 1x
+                    tgtR = 1.052f;
+                    tgtB = 0.935f;
+                }
+            } else if (uw) {
+                // UW (S5KJN1): neutralizes +3.5% blue cast vs Wide 1x (zero 1x <-> 0.6x / 2.6x <-> 0.6x tone jump)
+                tgtR = 1.018f;
+                tgtB = 0.962f;
+            }
+        }
+        long nowNs = SystemClock.elapsedRealtimeNanos();
+        long prevNs = sToneLastNs;
+        sToneLastNs = nowNs;
+        if (prevNs <= 0L || (nowNs - prevNs) > 400_000_000L) {
+            sToneCurR = tgtR;
+            sToneCurG = tgtG;
+            sToneCurB = tgtB;
+        } else {
+            double dtMs = (nowNs - prevNs) / 1_000_000.0d;
+            float alpha = (float) (1.0d - Math.exp(-dtMs / 110.0d));
+            sToneCurR += (tgtR - sToneCurR) * alpha;
+            sToneCurG += (tgtG - sToneCurG) * alpha;
+            sToneCurB += (tgtB - sToneCurB) * alpha;
+            if (Math.abs(tgtR - sToneCurR) < 0.0015f) sToneCurR = tgtR;
+            if (Math.abs(tgtB - sToneCurB) < 0.0015f) sToneCurB = tgtB;
+        }
+        GLES20.glUniform3f(loc, sToneCurR, sToneCurG, sToneCurB);
+    }
     private static final float[] sTsLookupOut = new float[5];
     private static final float[] sParallaxMat = new float[16];
     private static final float[] sOutMat = new float[16];
@@ -2156,6 +2222,7 @@ public final class DadaPreviewStyle {
     private static volatile boolean sGpuZoomActive = false;
     private static volatile boolean sGpuZoomOut = false;
     private static volatile boolean sGpuOutMoving = false;
+    private static volatile boolean sGpuFrontMode = false;
     private static volatile float sGpuStartZ = 1.0f;
     private static volatile float sGpuTargetZ = 1.0f;
     private static volatile float sGpuStartOpt = 1.0f;
@@ -2369,31 +2436,82 @@ public final class DadaPreviewStyle {
         }
     }
 
-    private static float toOpticalZoom(float nominalZ) {
-        if (nominalZ >= 1.0f) return nominalZ;
+    private static boolean isSdkVideoMode() {
+        ensureParallaxReflect();
+        if (sIsVideoModeField != null) {
+            try {
+                return sIsVideoModeField.getBoolean(null);
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private static float getTeleNativeOptical() {
+        return isSdkVideoMode() ? TELE_NATIVE_OPTICAL_VIDEO : TELE_NATIVE_OPTICAL_PHOTO;
+    }
+
+    private static float toOpticalZoom(float nominalZ, boolean front) {
+        if (front) {
+            // Front camera maps UI 0.80x -> hwZoom 1.00f, UI 1.00x -> hwZoom 1.17f (exact 1:1 with CamX resZoom!)
+            return Math.max(1.0f, 1.0f + (nominalZ - 0.80f) * 0.85f);
+        }
         if (nominalZ <= 0.60f) return UW_NATIVE_OPTICAL;
-        float t = (nominalZ - 0.60f) / 0.40f;
-        return (float) (UW_NATIVE_OPTICAL * Math.pow(1.0d / UW_NATIVE_OPTICAL, t));
+        if (nominalZ < 1.0f) {
+            float t = (nominalZ - 0.60f) / 0.40f;
+            return (float) (UW_NATIVE_OPTICAL * Math.pow(1.0d / UW_NATIVE_OPTICAL, t));
+        }
+        if (nominalZ <= 2.0f) {
+            return nominalZ;
+        }
+        float teleNative = getTeleNativeOptical();
+        if (nominalZ < 2.60f) {
+            float t = (nominalZ - 2.0f) / 0.60f;
+            return (float) (2.0d * Math.pow((double) teleNative / 2.0d, t));
+        }
+        return nominalZ * (teleNative / 2.60f);
     }
 
-    private static float fromOpticalZoom(float optZ) {
-        if (optZ >= 1.0f) return optZ;
+    private static float fromOpticalZoom(float optZ, boolean front) {
+        if (front) {
+            return Math.max(0.80f, 0.80f + (optZ - 1.0f) / 0.85f);
+        }
         if (optZ <= UW_NATIVE_OPTICAL) return 0.60f;
-        double frac = Math.log(optZ / UW_NATIVE_OPTICAL) / Math.log(1.0d / UW_NATIVE_OPTICAL);
-        return (float) (0.60d + 0.40d * Math.max(0.0d, Math.min(1.0d, frac)));
+        if (optZ < 1.0f) {
+            double frac = Math.log(optZ / UW_NATIVE_OPTICAL) / Math.log(1.0d / UW_NATIVE_OPTICAL);
+            return (float) (0.60d + 0.40d * Math.max(0.0d, Math.min(1.0d, frac)));
+        }
+        if (optZ <= 2.0f) {
+            return optZ;
+        }
+        float teleNative = getTeleNativeOptical();
+        if (optZ < teleNative) {
+            double frac = Math.log(optZ / 2.0d) / Math.log((double) teleNative / 2.0d);
+            return (float) (2.0d + 0.60d * Math.max(0.0d, Math.min(1.0d, frac)));
+        }
+        return optZ * (2.60f / teleNative);
     }
 
-    private static float computeActualOpticalZoom(float resZoom, boolean uwActive, boolean teleActive) {
+    private static float computeActualOpticalZoom(float resZoom, boolean uwActive, boolean teleActive, boolean front) {
+        if (front) {
+            return Math.max(1.00f, resZoom);
+        }
+        float teleNative = getTeleNativeOptical();
+        if (teleActive) {
+            // Physical Tele ("4") native FOV matches teleNative at resZoom=2.60f (zero landing scale snap!)
+            float scaled = resZoom * (teleNative / 2.60f);
+            return Math.max(teleNative, scaled);
+        }
+        if (resZoom >= 2.50f) {
+            // CamX SAT delivers 2-3 transition frames at resZoom=2.60 before ACTIVE_PHYSICAL_ID flips "4":
+            // those frames are ALREADY SAT-aligned/zoomed to teleNative, so treat actualOpt=teleNative (sc=1.00, zero spike!)
+            return teleNative * (resZoom / 2.60f);
+        }
         if (uwActive) {
             // UW ("3"): native 0.60x = 0.535x Wide (div=1.121); at resZoom=1.00 CamX crops 1.727x -> div=1.092
             float r = Math.max(0.60f, resZoom);
             float t = Math.max(0.0f, Math.min(1.0f, (r - 0.60f) / 0.40f));
             float uwDiv = 1.121f - 0.029f * t;
             return r / uwDiv;
-        }
-        if (teleActive) {
-            // Physical Tele ("4") CANNOT render wider than 2.60x even if CaptureResult echoes target < 2.60 during SAT handoff!
-            return Math.max(2.60f, resZoom);
         }
         // Physical Wide ("2") CANNOT render wider than 1.00x even if CaptureResult echoes 0.60 during SAT handoff!
         return Math.max(1.00f, resZoom);
@@ -2409,6 +2527,7 @@ public final class DadaPreviewStyle {
     public static void cancelGpuZoom() {
         sGpuZoomGen++;
         sGpuZoomActive = false;
+        sGpuFrontMode = false;
         setGl120HzZoomMode(false, false);
     }
 
@@ -2416,28 +2535,33 @@ public final class DadaPreviewStyle {
         sGpuZoomActive = false;
         setGl120HzZoomMode(false, false);
         long totalMs = Math.max(1L, (nowNs - sGpuStartNs) / 1_000_000L);
-        Log.i(TAG, "gpuZoomDone[" + dir + "]: " + String.format(Locale.US, "%.2f->%.2f", sGpuStartZ, sGpuTargetZ)
+        Log.i(TAG, "gpuZoomDone[" + dir + (sGpuFrontMode ? ",front" : "") + "]: "
+                + String.format(Locale.US, "%.2f->%.2f", sGpuStartZ, sGpuTargetZ)
                 + " oesDraws=" + sGpuOesDraws + " skip2d=" + sGpuSkip2d
                 + " durMs=" + totalMs + " fps=" + String.format(Locale.US, "%.1f", sGpuOesDraws * 1000.0 / totalMs)
                 + " savedV1=" + sSavedF1V1 + "ms");
     }
 
     /**
-     * Sprint 24 Iter 3: Instant t=0ms true-120Hz Choreographer-driven GPU smooth zoom controller.
-     * Unlocks mn.f1.v1=0L (zero 33ms sleep) & interrupts sleeping PreviewGLThread for 0ms tap delay;
-     * restores 100% stock 30fps idle immediately upon settle (0% idle cost).
+     * Sprint 24 Addendum: Instant t=0ms true-120Hz Choreographer-driven GPU smooth zoom controller
+     * across Rear (Photo/Video/Master) AND Front (Selfie Photo/Video) cameras.
      */
     public static void startGpuZoom(float startZ, float targetZ, long durMs) {
+        startGpuZoom(startZ, targetZ, durMs, false);
+    }
+
+    public static void startGpuZoom(float startZ, float targetZ, long durMs, boolean isFront) {
         if (startZ < 0.55f || targetZ < 0.55f || Math.abs(targetZ - startZ) < 0.005f) {
             return;
         }
         final int gen = ++sGpuZoomGen;
         long nowNs = SystemClock.elapsedRealtimeNanos();
-        long durNanos = Math.max(140L, durMs) * 1_000_000L;
+        long durNanos = Math.max(130L, durMs) * 1_000_000L;
+        sGpuFrontMode = isFront;
         sGpuStartZ = startZ;
         sGpuTargetZ = targetZ;
-        sGpuStartOpt = toOpticalZoom(startZ);
-        sGpuTargetOpt = toOpticalZoom(targetZ);
+        sGpuStartOpt = toOpticalZoom(startZ, isFront);
+        sGpuTargetOpt = toOpticalZoom(targetZ, isFront);
         sGpuZoomOut = (sGpuTargetOpt < sGpuStartOpt);
         sGpuOutMoving = false;
         sGpuStartNs = nowNs;
@@ -2454,31 +2578,49 @@ public final class DadaPreviewStyle {
         setGl120HzZoomMode(true, true);
         requestPreviewRender();
 
-        try {
-            final Choreographer choreo = Choreographer.getInstance();
-            choreo.postFrameCallback(new Choreographer.FrameCallback() {
-                @Override
-                public void doFrame(long frameTimeNanos) {
-                    if (!sGpuZoomActive || sGpuZoomGen != gen) {
-                        return;
-                    }
-                    long curNs = SystemClock.elapsedRealtimeNanos();
-                    if (curNs >= sGpuMaxEndNs) {
-                        finishGpuZoom("cap", curNs);
-                        requestPreviewRender();
-                        return;
-                    }
-                    requestPreviewRender();
-                    choreo.postFrameCallback(this);
+        Runnable armChoreo = new Runnable() {
+            @Override
+            public void run() {
+                if (!sGpuZoomActive || sGpuZoomGen != gen) {
+                    return;
                 }
-            });
-        } catch (Throwable t) {
-            Log.w(TAG, "startGpuZoom Choreographer err: " + t);
+                try {
+                    final Choreographer choreo = Choreographer.getInstance();
+                    choreo.postFrameCallback(new Choreographer.FrameCallback() {
+                        @Override
+                        public void doFrame(long frameTimeNanos) {
+                            if (!sGpuZoomActive || sGpuZoomGen != gen) {
+                                return;
+                            }
+                            long curNs = SystemClock.elapsedRealtimeNanos();
+                            if (curNs >= sGpuMaxEndNs) {
+                                finishGpuZoom("cap", curNs);
+                                requestPreviewRender();
+                                return;
+                            }
+                            requestPreviewRender();
+                            choreo.postFrameCallback(this);
+                        }
+                    });
+                } catch (Throwable t) {
+                    Log.w(TAG, "startGpuZoom Choreographer err: " + t);
+                }
+            }
+        };
+        if (android.os.Looper.myLooper() != null) {
+            armChoreo.run();
+        } else {
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(armChoreo);
         }
     }
 
-    private static float evalGpuDisplayOpticalZoom(float actualOpt, boolean uwActive, boolean teleActive) {
+    private static float evalGpuDisplayOpticalZoom(float actualOpt, boolean uwActive, boolean teleActive, boolean front) {
         if (!sGpuZoomActive) {
+            return -1.0f;
+        }
+        if (front != sGpuFrontMode) {
+            // Camera flipped mid-animation -> abort stale GPU zoom cleanly
+            cancelGpuZoom();
             return -1.0f;
         }
         long nowNs = SystemClock.elapsedRealtimeNanos();
@@ -2492,7 +2634,7 @@ public final class DadaPreviewStyle {
         final long durNs = sGpuDurNs;
 
         if (!sGpuZoomOut) {
-            // ZOOM-IN: Instant t=0ms launch with smooth power-2.2 easeOut in unified optical space
+            // ZOOM-IN: Instant t=0ms launch with smooth power-2.25 easeOut in unified optical space
             double elapsedNs = (double) Math.max(0L, nowNs - sGpuStartNs);
             double t = elapsedNs / (double) durNs;
             float dispOpt;
@@ -2500,8 +2642,10 @@ public final class DadaPreviewStyle {
                 dispOpt = targetOpt;
                 boolean optReady = (actualOpt >= targetOpt * 0.96f);
                 boolean lensReady = true;
-                if (sGpuTargetZ >= 0.98f && sGpuStartZ < 0.70f && uwActive) lensReady = false;
-                if (sGpuTargetZ >= 2.55f && !teleActive) lensReady = false;
+                if (!front) {
+                    if (sGpuTargetZ >= 0.98f && sGpuStartZ < 0.70f && uwActive) lensReady = false;
+                    if (sGpuTargetZ >= 2.55f && !teleActive) lensReady = false;
+                }
                 if ((optReady && lensReady) || elapsedNs >= (double) durNs + 340_000_000.0d) {
                     finishGpuZoom("in", nowNs);
                 }
@@ -2514,12 +2658,12 @@ public final class DadaPreviewStyle {
                 dispOpt = actualOpt;
             }
             sLastDispOpt = dispOpt;
-            sLastDispZoom = fromOpticalZoom(dispOpt);
+            sLastDispZoom = fromOpticalZoom(dispOpt, front);
             return dispOpt;
         } else {
             // ZOOM-OUT: Hold exact startOpt while waiting on narrower physical lens (ZERO bogus zoom-in!),
             // then the exact ms wider physical lens arrives (actualOpt < startOpt), glide smoothly at 120Hz
-            // from startOpt -> targetOpt in durNs with power-2.2 easeOut!
+            // from startOpt -> targetOpt in durNs with power-2.25 easeOut!
             if (!sGpuOutMoving) {
                 if (actualOpt < startOpt * 0.985f) {
                     sGpuOutMoving = true;
@@ -2548,7 +2692,7 @@ public final class DadaPreviewStyle {
                 dispOpt = actualOpt;
             }
             sLastDispOpt = dispOpt;
-            sLastDispZoom = fromOpticalZoom(dispOpt);
+            sLastDispZoom = fromOpticalZoom(dispOpt, front);
             return dispOpt;
         }
     }
@@ -2610,6 +2754,10 @@ public final class DadaPreviewStyle {
         try {
             Class<?> util = Class.forName("com.oplus.ocs.camera.common.util.Util");
             sReqZoomField = util.getField("sDadaLastZoomRatio");
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> enh = Class.forName("com.oplus.ocs.camera.common.util.DadaCameraEnhancer");
+            sIsVideoModeField = enh.getField("sIsVideoMode");
         } catch (Throwable ignored) {}
         try {
             Class<?> za = Class.forName("com.oplus.ocs.camera.producer.device.DadaZoomAnimator");
@@ -2694,33 +2842,34 @@ public final class DadaPreviewStyle {
         float reqZoom = 1.0f;
         boolean gpuZoomActive = false;
         float dispZoom = 1.0f;
+        int tsKind = 0;
+        long dbgGlTs = sBoundGlFrameTs;
+        long dbgCamTs = 0L;
         try {
-            long glTs = sBoundGlFrameTs;
+            long glTs = dbgGlTs;
             boolean usedTs = false;
             if (sLookupTsMethod != null && glTs > 0L) {
                 sTsLookupOut[4] = 0.0f;
                 Object mk = sLookupTsMethod.invoke(null, Long.valueOf(glTs), sTsLookupOut);
                 if (mk instanceof Integer) {
                     int kind = ((Integer) mk).intValue();
+                    tsKind = kind;
                     resZoom = sTsLookupOut[0];
                     teleActive = sTsLookupOut[1] > 0.5f;
                     front = sTsLookupOut[2] > 0.5f;
                     uwActive = sTsLookupOut[4] > 0.5f;
                     usedTs = true;
+                    if (sLastSensorTsField != null) dbgCamTs = sLastSensorTsField.getLong(null);
                     if (!sLoggedTsSync && kind > 0) {
                         sLoggedTsSync = true;
-                        long camTs = (sLastSensorTsField != null) ? sLastSensorTsField.getLong(null) : 0L;
                         Log.i(TAG, "adjustTextureMatrix: SENSOR_TIMESTAMP sync active (kind=" + kind
-                                + " glTs=" + glTs + " camTs=" + camTs
-                                + " pipeLagMs=" + ((camTs - glTs) / 1000000L)
+                                + " glTs=" + glTs + " camTs=" + dbgCamTs
+                                + " pipeLagMs=" + ((dbgCamTs - glTs) / 1000000L)
                                 + " resZoom=" + resZoom + " uw=" + uwActive + ")");
-                    } else if (!sLoggedTsMiss && kind == 0 && sLastSensorTsField != null) {
-                        long camTs = sLastSensorTsField.getLong(null);
-                        if (camTs > 0L) {
-                            sLoggedTsMiss = true;
-                            Log.w(TAG, "adjustTextureMatrix: SENSOR_TIMESTAMP miss (glTs=" + glTs
-                                    + " camTs=" + camTs + " deltaMs=" + ((camTs - glTs) / 1000000L) + ")");
-                        }
+                    } else if (!sLoggedTsMiss && kind == 0 && dbgCamTs > 0L) {
+                        sLoggedTsMiss = true;
+                        Log.w(TAG, "adjustTextureMatrix: SENSOR_TIMESTAMP miss (glTs=" + glTs
+                                + " camTs=" + dbgCamTs + " deltaMs=" + ((dbgCamTs - glTs) / 1000000L) + ")");
                     }
                 }
             }
@@ -2733,8 +2882,29 @@ public final class DadaPreviewStyle {
             if (sReqZoomField != null) reqZoom = sReqZoomField.getFloat(null);
         } catch (Throwable ignored) {}
 
+        // Front camera: clean single-sensor 120Hz GPU smooth zoom (0.8x <-> 1.0x -> hwZoom 1.00x <-> 1.25x, zero parallax!)
         if (front) {
-            return mat;
+            float actualOptF = computeActualOpticalZoom(resZoom, false, false, true);
+            float gpuDispOptF = evalGpuDisplayOpticalZoom(actualOptF, false, false, true);
+            if (gpuDispOptF <= 0.45f) {
+                sLastDispOpt = actualOptF;
+                sLastDispZoom = fromOpticalZoom(actualOptF, true);
+                return mat;
+            }
+            float frontScale = (actualOptF >= 0.50f && gpuDispOptF > actualOptF * 1.001f)
+                    ? Math.min(3.5f, gpuDispOptF / actualOptF)
+                    : 1.0f;
+            if (frontScale <= 1.0005f) {
+                return mat;
+            }
+            float invS = 1.0f / frontScale;
+            Matrix.setIdentityM(sParallaxMat, 0);
+            sParallaxMat[0] = invS;
+            sParallaxMat[5] = invS;
+            sParallaxMat[12] = 0.5f * (1.0f - invS);
+            sParallaxMat[13] = 0.5f * (1.0f - invS);
+            Matrix.multiplyMM(sOutMat, 0, mat, 0, sParallaxMat, 0);
+            return sOutMat;
         }
 
         // Debounce 1-frame out-of-order stale physical lens flips during switch
@@ -2771,68 +2941,44 @@ public final class DadaPreviewStyle {
 
         // Convert (physLens, resZoom) into true physical magnification in unified Wide-1x optical units!
         // Prevents bogus zoom-in when HAL echoes target < physical native FOV (e.g. Wide echoing 0.6x or Tele echoing 1.0x).
-        float actualOpt = computeActualOpticalZoom(resZoom, uwActive, teleActive);
+        float actualOpt = computeActualOpticalZoom(resZoom, uwActive, teleActive, false);
 
-        // Evaluate Sprint 24 Iter 3 120Hz GPU smooth zoom ratio in unified optical space
-        float gpuDispOpt = evalGpuDisplayOpticalZoom(actualOpt, uwActive, teleActive);
+        // Evaluate Sprint 24 Addendum 120Hz GPU smooth zoom ratio in unified optical space
+        float gpuDispOpt = evalGpuDisplayOpticalZoom(actualOpt, uwActive, teleActive, false);
         if (gpuDispOpt > 0.45f) {
             gpuZoomActive = true;
             dispZoom = gpuDispOpt;
         } else {
             sLastDispOpt = actualOpt;
-            sLastDispZoom = fromOpticalZoom(actualOpt);
+            sLastDispZoom = fromOpticalZoom(actualOpt, false);
         }
 
         float zOpt = gpuZoomActive ? dispZoom : actualOpt;
+        boolean vidMode = isSdkVideoMode();
+        float teleNative = vidMode ? TELE_NATIVE_OPTICAL_VIDEO : TELE_NATIVE_OPTICAL_PHOTO;
+        float teleAngV = vidMode ? TELE_ANG_V_VIDEO : TELE_ANG_V_PHOTO;
 
-        // Parallax scale & optical center offset for Tele ("4") only (UW optical ratio is already exact in actualOpt!)
-        float targetTeleScale = 1.0f;
-        float targetOffU = 0.0f;
-        float targetOffV = 0.0f;
-
-        if (teleActive) {
-            // On Tele zoom-out before Wide wakes, gently relax Tele's 1.055x margin at t=0ms for instant pullback feel!
-            if (gpuZoomActive && sGpuZoomOut && !sGpuOutMoving) {
-                float wFrac = (float) Math.min(1.0d, (double) Math.max(0L, SystemClock.elapsedRealtimeNanos() - sGpuStartNs) / 160_000_000.0d);
-                targetTeleScale = TELE_PARALLAX_SCALE - (TELE_PARALLAX_SCALE - 1.0f) * wFrac;
-            } else {
-                targetTeleScale = TELE_PARALLAX_SCALE;
-            }
-            targetOffU = TELE_OFF_U;
-            targetOffV = TELE_OFF_V;
-        } else if (!uwActive && zOpt > 2.02f) {
-            float k = smoothstep(2.02f, 2.54f, zOpt);
-            targetTeleScale = 1.0f + (TELE_PARALLAX_SCALE - 1.0f) * k;
-            float kOff = smoothstep(2.18f, 2.58f, zOpt);
-            targetOffU = TELE_OFF_U * 0.70f * kOff;
-            targetOffV = TELE_OFF_V * 0.70f * kOff;
-        }
-
-        // Snap offsets instantaneously on physical lens flip (zero post-switch sliding!); smooth gently within same lens.
-        if (lensFlipped || sLastSmoothMs <= 0L || (nowMs - sLastSmoothMs) > 250L) {
-            sSmoothedTeleScale = targetTeleScale;
-            sSmoothedOffU = targetOffU;
-            sSmoothedOffV = targetOffV;
-        } else {
-            float dt = Math.max(1.0f, Math.min(40.0f, (float) (nowMs - sLastSmoothMs)));
-            float alpha = 1.0f - (float) Math.exp(-dt / 22.0f);
-            sSmoothedTeleScale += (targetTeleScale - sSmoothedTeleScale) * alpha;
-            sSmoothedOffU += (targetOffU - sSmoothedOffU) * alpha;
-            sSmoothedOffV += (targetOffV - sSmoothedOffV) * alpha;
-        }
-        sLastSmoothMs = nowMs;
-        float parallaxScale = uwActive ? 1.0f : sSmoothedTeleScale;
-        float offU;
-        float offV;
-        if (uwActive) {
-            // Exact UW->Wide physical lens offset ramp (0 at 0.6x, full (+0.017, +0.036) by 0.98x, instantaneous 0 on Wide flip!)
-            float kUw = smoothstep(0.58f, 0.98f, zOpt);
+        // Optical parallax pre-alignment (ZERO permanent crop on Tele: parallaxScale is always 1.0f!).
+        // - On UW ("3"): ramps from (0,0) at 0.6x -> (UW_OFF_U, UW_OFF_V) at 0.98x, relaxing smoothly above 1.15x
+        //   so direct Tele 2.6x -> UW 0.6x zoom-outs don't bias sideways before UW widens!
+        // - On Wide ("2") approaching Tele ("4"): ramps smoothly from (0,0) at 2.00x -> (TELE_ANG_U, teleAngV) * actualOpt
+        //   at teleNative, snapping cleanly to (0,0) the exact frame Tele ("4") arrives -> ZERO scale/shift landing jump!
+        float offU = 0.0f;
+        float offV = 0.0f;
+        if (uwActive && resZoom < 2.50f) {
+            float kUw = smoothstep(0.58f, 0.98f, zOpt) * (1.0f - smoothstep(1.15f, 1.80f, zOpt));
             offU = UW_OFF_U * kUw;
             offV = UW_OFF_V * kUw;
-        } else {
-            offU = sSmoothedOffU;
-            offV = sSmoothedOffV;
+        } else if (!teleActive && resZoom < 2.50f && zOpt > 2.00f) {
+            // Only pre-shift Wide while resZoom < 2.50 (once CamX sends resZoom>=2.50 SAT-aligned or Tele flips, off=0!)
+            float kTele = smoothstep(2.00f, teleNative, zOpt);
+            offU = TELE_ANG_U * actualOpt * kTele;
+            offV = teleAngV * actualOpt * kTele;
         }
+        sSmoothedTeleScale = 1.0f;
+        sSmoothedOffU = offU;
+        sSmoothedOffV = offV;
+        sLastSmoothMs = nowMs;
 
         float zoomScale = 1.0f;
         float uiZ = sUiZoomRatio;
@@ -2842,10 +2988,25 @@ public final class DadaPreviewStyle {
             zoomScale = Math.min(3.0f, effSuperZ / 10.0f);
         } else if (gpuZoomActive && dispZoom >= 0.45f && actualOpt >= 0.45f && dispZoom > actualOpt * 1.001f) {
             zoomScale = dispZoom / actualOpt;
-            if (zoomScale > 4.95f) zoomScale = 4.95f;
+            if (zoomScale > 5.80f) zoomScale = 5.80f;
         }
 
-        float scale = parallaxScale * zoomScale;
+        if (gpuZoomActive) {
+            String dsig = "k=" + tsKind + " t=" + (teleActive ? 1 : 0) + " u=" + (uwActive ? 1 : 0)
+                    + " rz=" + String.format(Locale.US, "%.2f", resZoom);
+            if (!dsig.equals(sLastZoomDiag)) {
+                sLastZoomDiag = dsig;
+                Log.i(TAG, "zoomDiag: " + dsig + " lagMs=" + ((dbgCamTs - dbgGlTs) / 1000000L)
+                        + " act=" + String.format(Locale.US, "%.2f", actualOpt)
+                        + " disp=" + String.format(Locale.US, "%.2f", dispZoom)
+                        + " sc=" + String.format(Locale.US, "%.2f", zoomScale)
+                        + " off=(" + String.format(Locale.US, "%.3f,%.3f", offU, offV) + ")");
+            }
+        } else {
+            sLastZoomDiag = "";
+        }
+
+        float scale = zoomScale;
         if (scale <= 1.0005f) {
             return mat;
         }

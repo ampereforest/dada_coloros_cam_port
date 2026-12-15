@@ -39,6 +39,8 @@ public final class DadaSmoothZoom {
     private static final String TAG = "DadaSmoothZoom";
     private static final String PHOTO_MODE = "common";
     private static final String VIDEO_MODE = "commonVideo";
+    private static final String MASTER_MODE = "professional";
+    private static final String MASTER_VIDEO_MODE = "masterVideo";
 
     private static final WeakHashMap<ValueAnimator, StockSpec> sStockSpecs = new WeakHashMap<ValueAnimator, StockSpec>();
     private static final WeakHashMap<ValueAnimator, Boolean> sHookedUtilAnims = new WeakHashMap<ValueAnimator, Boolean>();
@@ -58,12 +60,15 @@ public final class DadaSmoothZoom {
     private static Field sPresenterField;
     private static Field sCurrentZoomField;
     private static Method sModeNameMethod;
+    private static Method sIsFrontMethod;
+    private static Method sIsRecordingMethod;
+    private static Method sIsRecAltMethod;
     private static Method sA0Method;
     private static Method sQMethod;
     private static Method sOverrideDurationScaleMethod;
     private static volatile boolean sExtInit = false;
     private static Method sSetExternalActiveMethod;
-    private static Field sVideoRecField;
+    private static Field sFrontActiveField;
     private static int sExternalActiveCount = 0;
 
     private static final LinearTimeInterpolator LINEAR_INTERPOLATOR = new LinearTimeInterpolator();
@@ -161,6 +166,9 @@ public final class DadaSmoothZoom {
                 sCurrentZoomField.setAccessible(true);
 
                 sModeNameMethod = findMethod(presenterClass, "k");
+                try { sIsFrontMethod = findMethod(presenterClass, "t1"); } catch (Throwable ignored) { sIsFrontMethod = null; }
+                try { sIsRecordingMethod = findMethod(presenterClass, "a"); } catch (Throwable ignored) { sIsRecordingMethod = null; }
+                try { sIsRecAltMethod = findMethod(presenterClass, "x1"); } catch (Throwable ignored) { sIsRecAltMethod = null; }
                 sA0Method = uiManagerClass.getDeclaredMethod("a0", float.class, boolean.class);
                 sA0Method.setAccessible(true);
                 sQMethod = uiManagerClass.getDeclaredMethod(
@@ -194,19 +202,56 @@ public final class DadaSmoothZoom {
         }
         try {
             Class<?> tel = Class.forName("com.oplus.ocs.camera.common.util.DadaTelemetry");
-            sVideoRecField = tel.getField("sIsVideoRecording");
+            sFrontActiveField = tel.getField("sIsFrontActive");
         } catch (Throwable ignored) {}
     }
 
-    private static boolean isActiveVideoRecording(boolean isVideoMode) {
-        if (!isVideoMode) return false;
-        ensureExternalLinks();
-        if (sVideoRecField != null) {
+    private static boolean isFrontCamera(Object uiManager) {
+        if (uiManager != null && sIsFrontMethod != null) {
             try {
-                return sVideoRecField.getBoolean(null);
+                Object presenter = sPresenterField.get(uiManager);
+                if (presenter != null) {
+                    Object res = sIsFrontMethod.invoke(presenter);
+                    if (res instanceof Boolean) {
+                        return ((Boolean) res).booleanValue();
+                    }
+                }
             } catch (Throwable ignored) {}
         }
-        return true; // safe fallback when in Video mode
+        ensureExternalLinks();
+        if (sFrontActiveField != null) {
+            try {
+                return sFrontActiveField.getBoolean(null);
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private static boolean isActiveVideoRecording(Object uiManager, boolean isVideoMode) {
+        if (!isVideoMode) return false;
+        if (uiManager != null && sIsRecordingMethod != null) {
+            try {
+                Object presenter = sPresenterField.get(uiManager);
+                if (presenter != null) {
+                    Object res = sIsRecordingMethod.invoke(presenter);
+                    if (res instanceof Boolean) {
+                        return ((Boolean) res).booleanValue();
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private static boolean isModeSupported(String mode) {
+        return PHOTO_MODE.equals(mode)
+                || VIDEO_MODE.equals(mode)
+                || MASTER_MODE.equals(mode)
+                || MASTER_VIDEO_MODE.equals(mode);
+    }
+
+    private static boolean isVideoModeName(String mode) {
+        return VIDEO_MODE.equals(mode) || MASTER_VIDEO_MODE.equals(mode);
     }
 
     private static synchronized void acquireExternal() {
@@ -247,11 +292,11 @@ public final class DadaSmoothZoom {
             return false;
         }
         final String mode = getUiManagerMode(uiManager);
-        final boolean isPhoto = PHOTO_MODE.equals(mode);
-        final boolean isVideo = VIDEO_MODE.equals(mode);
-        if (!isPhoto && !isVideo) {
+        if (!isModeSupported(mode)) {
             return false;
         }
+        final boolean isVideo = isVideoModeName(mode);
+        final boolean isFront = isFrontCamera(uiManager);
         try {
             ValueAnimator prevAnim = sActiveAnimators.remove(uiManager);
             if (prevAnim != null && prevAnim.isRunning()) {
@@ -272,44 +317,40 @@ public final class DadaSmoothZoom {
                 return false;
             }
 
-            final boolean isVideoRec = isActiveVideoRecording(isVideo);
+            final boolean isVideoRec = isActiveVideoRecording(uiManager, isVideo);
             final boolean isZoomOut = (target < start);
-            final boolean isWideToTele = (start < 2.50f && target >= 2.52f);
-            final boolean isTeleToWide = (start >= 2.50f && target < 2.50f);
-            final boolean isUwToHigher = (start <= 0.68f && target >= 0.95f);
+            final boolean isWideToTele = (!isFront && start < 2.50f && target >= 2.52f);
+            final boolean isTeleToWide = (!isFront && start >= 2.50f && target < 2.50f);
+            final boolean isUwToHigher = (!isFront && start <= 0.68f && target >= 0.95f);
 
-            final long durMs = computeDurationMs(start, target, isVideoRec);
+            final long durMs = computeDurationMs(start, target, isVideoRec, isFront);
             final long minStepIntervalMs = 16L; // 60Hz HAL dispatch cap
 
             // 1. Start 120 Hz GPU smooth zoom IMMEDIATELY at t=0ms (0ms tap delay!)
-            //    When NOT actively recording video, GPU handles smooth 120Hz un-crop on zoom-out
-            //    and bridges every 8.3ms VSYNC on zoom-in!
+            //    Works across Rear Photo, Idle Rear Video, Master, Front Photo, and Idle Front Video!
             if (!isVideoRec) {
-                DadaPreviewStyle.startGpuZoom(start, target, durMs);
+                DadaPreviewStyle.startGpuZoom(start, target, durMs, isFront);
             } else {
                 DadaPreviewStyle.cancelGpuZoom();
             }
 
-            // 2. Photo / Idle Video Preview FAST 120Hz GPU-BRIDGED PATH (both Zoom-OUT and Zoom-IN):
-            //    Eliminates CamX intermediate-step CaptureResult/HardwareBuffer pipeline skew!
-            //    - Zoom-OUT: send target at t=0ms so wider lens wakes immediately while GPU un-crops at 120Hz.
-            //    - Zoom-IN from UW (0.6x -> 1x/2x/2.6x): send 1.00f at t=0ms (wakes uncropped Wide 1x!), then commit target.
-            //    - Zoom-IN on Wide (1x -> 2x/2.6x, 2x -> 2.6x): hold uncropped Wide while GPU glides at 120Hz, then commit target
-            //      early enough (t=0.25 for Tele, t=0.80 for Wide 2x) so hardware lands cleanly RIGHT at GPU end!
+            // 2. Non-Recording FAST 120Hz GPU-BRIDGED PATH (Rear Photo/Video/Master + Front Photo/Video):
             if (!isVideoRec) {
                 final ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
                 anim.setDuration(durMs);
                 anim.setInterpolator(LINEAR_INTERPOLATOR);
                 overrideDurationScale(anim);
 
-                final boolean needPreWide = (!isZoomOut && isUwToHigher && target > 1.05f);
+                final boolean needPreWide = (!isFront && !isZoomOut && isUwToHigher && target > 1.05f);
                 final float commitFrac;
                 if (isZoomOut) {
                     commitFrac = 0.0f;
+                } else if (isFront) {
+                    commitFrac = 0.72f; // Front 0.8x -> 1.0x: glide 120Hz on full uncropped 1.0x HW, then lock 1.25x HW!
                 } else if (isUwToHigher && target <= 1.05f) {
                     commitFrac = 0.0f;  // 0.6x -> 1.0x: wake Wide immediately at t=0ms!
                 } else if (isWideToTele) {
-                    commitFrac = isUwToHigher ? 0.45f : 0.25f; // Wake Tele early so it lands right as 120Hz GPU finishes!
+                    commitFrac = isUwToHigher ? 0.35f : 0.12f; // Wake Tele early so it lands cleanly as 120Hz GPU finishes!
                 } else {
                     commitFrac = 0.78f; // 0.6x/1x -> 2x: let 120Hz GPU glide cleanly on 1.0x Wide, then lock 2.0x ISZ!
                 }
@@ -383,7 +424,8 @@ public final class DadaSmoothZoom {
 
                 sActiveAnimators.put(uiManager, anim);
                 anim.start();
-                Log.i(TAG, "Sprint24 m2.a0 " + mode + (isZoomOut ? " zoom-out[120Hz-GPU]: " : " zoom-in[120Hz-GPU]: ")
+                Log.i(TAG, "Sprint24 m2.a0 " + mode + (isFront ? "[FRONT]" : "")
+                        + (isZoomOut ? " zoom-out[120Hz-GPU]: " : " zoom-in[120Hz-GPU]: ")
                         + String.format(Locale.US, "%.2f->%.2f", start, target)
                         + " (dur=" + durMs + "ms preWide=" + needPreWide + " commitAt=" + commitFrac + ")");
                 return true;
@@ -549,6 +591,68 @@ public final class DadaSmoothZoom {
     }
 
     /**
+     * Hooked into FrontCameraZoomManager (n.a(F)V) right before ThreadManager.m(n$b) starts n.i:
+     * - Idle Front Photo & Idle Front Video: fires instant 120 Hz GPU smooth zoom (0.8x <-> 1.0x)
+     *   and wakes HAL immediately on zoom-out (0ms) or smoothly on zoom-in (120ms).
+     * - Active Recording Front Video: enforces smooth 220ms HW zoom curve (overrides stock 0ms snap!).
+     */
+    public static void prepareFrontZoom(Object frontZoomMgr, float startZoom) {
+        if (frontZoomMgr == null) return;
+        ensureReflect(frontZoomMgr);
+        try {
+            Class<?> cls = frontZoomMgr.getClass();
+            Field fTarget = cls.getDeclaredField("f");
+            fTarget.setAccessible(true);
+            float targetZoom = fTarget.getFloat(frontZoomMgr);
+            Field fAnim = cls.getDeclaredField("i");
+            fAnim.setAccessible(true);
+            Object animObj = fAnim.get(frontZoomMgr);
+            if (!(animObj instanceof ValueAnimator)) return;
+            ValueAnimator anim = (ValueAnimator) animObj;
+
+            String mode = "";
+            boolean isRec = false;
+            try {
+                Field fPres = cls.getDeclaredField("j");
+                fPres.setAccessible(true);
+                Object pres = fPres.get(frontZoomMgr);
+                if (pres != null) {
+                    Method mk = findMethod(pres.getClass(), "k");
+                    Object mv = mk.invoke(pres);
+                    if (mv instanceof String) mode = (String) mv;
+                    if (isVideoModeName(mode)) {
+                        Method ma = findMethod(pres.getClass(), "a");
+                        Object rv = ma.invoke(pres);
+                        if (rv instanceof Boolean) isRec = ((Boolean) rv).booleanValue();
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            if (startZoom < 0.55f || targetZoom < 0.55f || Math.abs(targetZoom - startZoom) < 0.005f) {
+                return;
+            }
+            boolean isZoomOut = (targetZoom < startZoom);
+            long durMs = computeDurationMs(startZoom, targetZoom, isRec, true);
+            if (!isRec) {
+                DadaPreviewStyle.startGpuZoom(startZoom, targetZoom, durMs, true);
+                anim.setDuration(isZoomOut ? 0L : 115L);
+                anim.setInterpolator(new DadaLogInterpolator(startZoom, targetZoom));
+                overrideDurationScale(anim);
+            } else {
+                DadaPreviewStyle.cancelGpuZoom();
+                anim.setDuration(durMs);
+                anim.setInterpolator(new DadaLogInterpolator(startZoom, targetZoom));
+                overrideDurationScale(anim);
+            }
+            Log.i(TAG, "Sprint24 FrontZoom " + mode + (isRec ? "[REC-HW]" : "[120Hz-GPU]") + ": "
+                    + String.format(Locale.US, "%.2f->%.2f", startZoom, targetZoom)
+                    + " (dur=" + durMs + "ms animDur=" + anim.getDuration() + "ms)");
+        } catch (Throwable t) {
+            Log.w(TAG, "prepareFrontZoom err: " + t);
+        }
+    }
+
+    /**
      * Hooked into ZoomAnimatorUtil (w.a(FFZZ)V) immediately before w.c.start():
      * Also arms 120 Hz GPU smooth zoom for any click/button transitions dispatched through w.a!
      */
@@ -581,18 +685,20 @@ public final class DadaSmoothZoom {
             }
 
             String mode = getUiManagerMode(uiManager);
-            boolean isVideo = VIDEO_MODE.equals(mode);
-            boolean supported = PHOTO_MODE.equals(mode) || isVideo;
+            boolean isVideo = isVideoModeName(mode);
+            boolean isFront = isFrontCamera(uiManager);
+            boolean supported = isModeSupported(mode);
             if (supported && start > 0f && target > 0f && Math.abs(target - start) >= 0.001f) {
-                boolean isRec = isActiveVideoRecording(isVideo);
-                long durMs = computeDurationMs(start, target, isRec);
+                boolean isRec = isActiveVideoRecording(uiManager, isVideo);
+                long durMs = computeDurationMs(start, target, isRec, isFront);
                 if (!isRec && Math.abs(target - start) >= 0.08f) {
-                    DadaPreviewStyle.startGpuZoom(start, target, durMs);
+                    DadaPreviewStyle.startGpuZoom(start, target, durMs, isFront);
                 }
                 anim.setDuration(durMs);
                 anim.setInterpolator(new DadaLogInterpolator(start, target));
                 overrideDurationScale(anim);
-                Log.i(TAG, "Sprint24 w.a " + mode + " zoom: " + start + " -> " + target + " (" + durMs + "ms)");
+                Log.i(TAG, "Sprint24 w.a " + mode + (isFront ? "[FRONT]" : "") + (isRec ? "[REC]" : "[GPU]")
+                        + " zoom: " + start + " -> " + target + " (" + durMs + "ms)");
             } else if (stock != null && anim.getInterpolator() instanceof DadaLogInterpolator) {
                 anim.setDuration(stock.durationMs);
                 anim.setInterpolator(stock.interpolator);
@@ -660,7 +766,10 @@ public final class DadaSmoothZoom {
         return clamp01(0.50d * cubicOut + 0.50d * sCurve);
     }
 
-    private static long computeDurationMs(double start, double target, boolean isVideoRec) {
+    private static long computeDurationMs(double start, double target, boolean isVideoRec, boolean isFront) {
+        if (isFront) {
+            return isVideoRec ? 220L : 185L;
+        }
         double absLog = Math.abs(Math.log(target / start));
         long ms;
         if (isVideoRec) {

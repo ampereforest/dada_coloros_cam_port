@@ -83,6 +83,11 @@ public final class DadaCameraEnhancer {
     private static volatile TonemapCurve sCrispVideoCurve = null;
     private static volatile TonemapCurve sCrisp60fpsCurve = null;
     private static volatile TonemapCurve sTeleVideoCurve = null;
+    private static volatile TonemapCurve sTeleVideoCurveDim = null;
+    private static volatile int sLastTeleVideoAe = 0;
+    private static volatile int sLastUwVideoAe = 0;
+    private static volatile boolean sWasTeleVideo = false;
+    private static volatile String sLastVideoSig = "";
     private static volatile TonemapCurve sNightCurve = null;
     private static volatile TonemapCurve sStillToneCurve = null;
     private static final double STILL_LIFT_GAMMA = 0.95;
@@ -650,6 +655,7 @@ public final class DadaCameraEnhancer {
      */
     public static int sanitizeSessionOpMode(Object sessionEntity, int opMode, Map<?, ?> outputMap) {
         String modeName = "";
+        String sessionCamType = "";
         try {
             if (sessionEntity != null) {
                 Object apsTag = sessionEntity.getClass().getMethod("getApsTag").invoke(sessionEntity);
@@ -657,6 +663,17 @@ public final class DadaCameraEnhancer {
                     Field f = apsTag.getClass().getField("mModeName");
                     Object mv = f.get(apsTag);
                     if (mv != null) modeName = String.valueOf(mv);
+                    try {
+                        Field cf = apsTag.getClass().getField("mCameraType");
+                        Object cv = cf.get(apsTag);
+                        if (cv != null) sessionCamType = String.valueOf(cv);
+                    } catch (Throwable ignored) {}
+                }
+                if (sessionCamType.isEmpty()) {
+                    try {
+                        Object ct = sessionEntity.getClass().getMethod("getCameraType").invoke(sessionEntity);
+                        if (ct != null) sessionCamType = String.valueOf(ct);
+                    } catch (Throwable ignored) {}
                 }
             }
         } catch (Throwable ignored) {}
@@ -671,8 +688,34 @@ public final class DadaCameraEnhancer {
             }
         }
         DadaTelemetry.clearRing();
+        boolean isFrontSession = sessionCamType.contains("front");
+        if (!isFrontSession && outputMap != null) {
+            try {
+                for (Object key : outputMap.keySet()) {
+                    if (key == null) continue;
+                    Object ct = key.getClass().getMethod("getCameraType").invoke(key);
+                    if (ct != null && String.valueOf(ct).contains("front")) {
+                        isFrontSession = true;
+                        sessionCamType = String.valueOf(ct);
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        // CRITICAL: Sync DadaTelemetry.sIsFrontActive BEFORE sessionParameters CaptureRequest is built!
+        // Prevents rear-only ISZ/OIS/FPS session params from being injected into Camera 1 (ChiX -38 crash!).
+        DadaTelemetry.sIsFrontActive = isFrontSession;
+        if (isFrontSession) {
+            DadaTelemetry.sIsTeleActive = false;
+            DadaTelemetry.sIsUwActive = false;
+            DadaTelemetry.sActivePhysicalId = "1";
+        }
         sCurrentAeTier = 0;
         sLastAppliedAe = 0;
+        sLastTeleVideoAe = 0;
+        sLastUwVideoAe = 0;
+        sWasTeleVideo = false;
+        sLastVideoSig = "";
         sActiveUserEv = 0;
         synchronized (sBuilderUserEv) {
             sBuilderUserEv.clear();
@@ -684,19 +727,54 @@ public final class DadaCameraEnhancer {
         boolean has8000Surface = false;
         if (outputMap != null) {
             try {
-                for (Object key : outputMap.keySet()) {
+                // Strip unsupported RAW10 DOL stream (format=37 / picture_dol) on front camera
+                // which fails Xiaomi 15 Camera 1 CamX CreateUsecaseObject (-38)!
+                java.util.Iterator<?> it = outputMap.keySet().iterator();
+                while (it.hasNext()) {
+                    Object key = it.next();
                     if (key == null) continue;
-                    Object szObj = key.getClass().getMethod("getSize").invoke(key);
-                    if (szObj instanceof Size) {
-                        Size sz = (Size) szObj;
-                        int mx = Math.max(sz.getWidth(), sz.getHeight());
-                        if (mx >= HI_RES_MIN_WIDTH) {
-                            has8000Surface = true;
-                        }
-                        if (mx >= 3840 && mx < HI_RES_MIN_WIDTH) {
-                            has4kSurface = true;
-                        }
+                    String camType = "";
+                    String usage = "";
+                    int kfmt = -1;
+                    try {
+                        Object ct = key.getClass().getMethod("getCameraType").invoke(key);
+                        if (ct != null) camType = String.valueOf(ct);
+                    } catch (Throwable ignored) {}
+                    try {
+                        Object us = key.getClass().getMethod("getSurfaceUsage").invoke(key);
+                        if (us != null) usage = String.valueOf(us);
+                    } catch (Throwable ignored) {}
+                    try {
+                        Object fo = key.getClass().getMethod("getFormat").invoke(key);
+                        if (fo instanceof Integer) kfmt = ((Integer) fo).intValue();
+                    } catch (Throwable ignored) {}
+                    if (camType.contains("front") && (kfmt == ImageFormat.RAW10 || usage.contains("picture_dol") || usage.contains("raw10_dol"))) {
+                        Log.i(TAG, "sanitizeSessionOpMode: stripped unsupported front RAW10/DOL stream camType="
+                                + camType + " fmt=" + kfmt + " usage=" + usage);
+                        it.remove();
+                        continue;
                     }
+                    try {
+                        Object szObj = null;
+                        try {
+                            szObj = key.getClass().getMethod("getAppSurfaceSize").invoke(key);
+                        } catch (Throwable ignored) {}
+                        if (szObj == null) {
+                            try {
+                                szObj = key.getClass().getMethod("getHalSurfaceSize").invoke(key);
+                            } catch (Throwable ignored) {}
+                        }
+                        if (szObj instanceof Size) {
+                            Size sz = (Size) szObj;
+                            int mx = Math.max(sz.getWidth(), sz.getHeight());
+                            if (mx >= HI_RES_MIN_WIDTH) {
+                                has8000Surface = true;
+                            }
+                            if (mx >= 3840 && mx < HI_RES_MIN_WIDTH) {
+                                has4kSurface = true;
+                            }
+                        }
+                    } catch (Throwable ignored) {}
                 }
             } catch (Throwable ignored) {}
         }
@@ -747,15 +825,14 @@ public final class DadaCameraEnhancer {
 
     /**
      * Hooked into Camera2Impl.setZoomRatio() for front camera:
-     * Maps UI 0.8x -> hwZoom 1.0f (full uncropped 3264x2448 wide selfie FOV)
-     * and UI 1.0x -> hwZoom 1.25f (cropped portrait selfie FOV).
+     * OplusCamera already maps UI 0.8x -> 1.00f (full uncropped OV32B40 wide FOV) and
+     * UI 1.0x -> 1.17f (com.oplus.original.zoomRatio), so pass through clamped [1.0f, 10.0f]
+     * without double-dividing by 0.8f (1:1 match with DadaPreviewStyle front optical space!).
      */
     public static float mapFrontZoomRatio(float uiZoom) {
-        if (uiZoom <= 0.0f) return 1.0f;
-        float hw = uiZoom / 0.8f;
-        if (hw < 1.0f) hw = 1.0f;
-        if (hw > 10.0f) hw = 10.0f;
-        return hw;
+        if (uiZoom <= 1.0f) return 1.0f;
+        if (uiZoom > 10.0f) return 10.0f;
+        return uiZoom;
     }
 
     public static TonemapCurve getCrispCurve() {
@@ -820,7 +897,11 @@ public final class DadaCameraEnhancer {
     };
 
     public static TonemapCurve getTeleVideoCurve() {
-        TonemapCurve c = sTeleVideoCurve;
+        return getTeleVideoCurve(false);
+    }
+
+    public static TonemapCurve getTeleVideoCurve(boolean dimScene) {
+        TonemapCurve c = dimScene ? sTeleVideoCurveDim : sTeleVideoCurve;
         if (c != null) return c;
         final int n = TELE_VID_Y.length;
         float[] r = new float[n * 2];
@@ -829,8 +910,15 @@ public final class DadaCameraEnhancer {
         for (int i = 0; i < n; i++) {
             float x = (float) i / (float) (n - 1);
             double yg = TELE_VID_Y[i];
-            float yr = (yg <= 0.0 || yg >= 1.0) ? (float) yg : (float) Math.max(0.0, Math.min(1.0, Math.pow(yg, 1.016)));
-            float yb = (yg <= 0.0 || yg >= 1.0) ? (float) yg : (float) Math.max(0.0, Math.min(1.0, Math.pow(yg, 0.982)));
+            if (dimScene && yg > 0.0 && yg < 1.0) {
+                // Smooth low-light midtone lift compensating missing Spectra ADRC under CONTRAST_CURVE
+                // while keeping deep shadows (yg < 0.18) anchored crisp (zero LOG washout!)
+                double lift = Math.pow(yg, 0.88);
+                double w = Math.min(1.0, yg / 0.18);
+                yg = Math.max(0.0, Math.min(1.0, yg * (1.0 - w) + lift * w));
+            }
+            float yr = (yg <= 0.0 || yg >= 1.0) ? (float) yg : (float) Math.max(0.0, Math.min(1.0, Math.pow(yg, 0.978)));
+            float yb = (yg <= 0.0 || yg >= 1.0) ? (float) yg : (float) Math.max(0.0, Math.min(1.0, Math.pow(yg, 1.030)));
             r[i * 2] = x;
             g[i * 2] = x;
             b[i * 2] = x;
@@ -839,7 +927,11 @@ public final class DadaCameraEnhancer {
             b[i * 2 + 1] = yb;
         }
         c = new TonemapCurve(r, g, b);
-        sTeleVideoCurve = c;
+        if (dimScene) {
+            sTeleVideoCurveDim = c;
+        } else {
+            sTeleVideoCurve = c;
+        }
         return c;
     }
 
@@ -1258,30 +1350,124 @@ public final class DadaCameraEnhancer {
                 } catch (Throwable ignored) {}
                 boolean isTeleVideo = !DadaTelemetry.sIsFrontActive
                         && (DadaTelemetry.sIsTeleActive || vidZoom >= 2.50f);
+                boolean isUwVideo = !DadaTelemetry.sIsFrontActive && !isTeleVideo
+                        && (DadaTelemetry.sIsUwActive || vidZoom <= 0.72f);
                 int userEv = resolveUserEvSteps(builder);
+                if (DadaTelemetry.sIsFrontActive) {
+                    // Front Camera 1 (OV32B40): keep stock CamX sessionParameters untouched (avoid ChiX -38!)
+                    sWasTeleVideo = false;
+                    sLastTeleVideoAe = 0;
+                    sLastUwVideoAe = 0;
+                    builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(userEv));
+                    builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+                    builder.set(CaptureRequest.TONEMAP_CURVE, null);
+                } else {
                 safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 0);
                 if (isTeleVideo) {
-                    // Resection 1 calibrated Tele (phys=4 S5KJN5) Video parity at LOCKED 60.0 fps:
-                    // - Lit / normal scenes (effIso < 4500): use_saturation=5 (native Spectra CCM [263,209,251]/128,
-                    //   ZERO oversaturation & ZERO warm/yellow amplification!) and AE=+0 (matches Wide 1x/2x & MiuiCamera).
-                    // - Dim / very dark scenes (effIso >= 4500 / >= 6500): gentle saturation recovery (6 / 7) ONLY to
-                    //   offset Spectra high-ISO CCM roll-off + modest AE (+2 / +4).
-                    // - Neutral contrast.level=5 & LTM (20,20,55) matching Wide 1x/2x 1:1 + exact Spectra 32-pt
-                    //   getTeleVideoCurve() with smooth neutral WB balance (r=y^1.016, g=y, b=y^0.982).
-                    int curIso = DadaTelemetry.sLastIso;
+                    // Sprint 24 Addendum Resection 1B: Lens-invariant physical EV100 Tele (phys=4 S5KJN5) Video parity
+                    // at LOCKED 60.0 fps (EnableAutoHDR=0). Matches Wide 1x/2x brightness & neutral WB 1:1 in BOTH
+                    // bright/lit scenes AND dim/dark rooms (fixing -63% underexposure without LOG washout or oversaturation!).
+                    sLastUwVideoAe = 0;
+                    double expSec = Math.max(1e-6, DadaTelemetry.sLastExposureNs / 1.0e9);
+                    double ap = Math.max(1.0, DadaTelemetry.sLastAperture);
+                    int curIso = Math.max(50, DadaTelemetry.sLastIso);
                     int effIso = DadaTelemetry.sIsTeleActive ? curIso : (curIso * 2);
-                    int teleBaseAe = (effIso >= 7000) ? 4 : ((effIso >= 4500) ? 2 : 0);
-                    int teleSat = (effIso >= 6500) ? 7 : ((effIso >= 4500) ? 6 : 5);
+                    double ev100 = Math.log((ap * ap) / expSec) / Math.log(2.0)
+                            - Math.log(curIso / 100.0) / Math.log(2.0);
+                    if (DadaTelemetry.sIsTeleActive && sLastTeleVideoAe > 0) {
+                        ev100 += (sLastTeleVideoAe / 6.0);
+                    }
+                    int teleBaseAe;
+                    int teleSat;
+                    float darkBoost;
+                    boolean dimCurve;
+                    if (ev100 >= 6.0) {
+                        teleBaseAe = 0;
+                        teleSat = 5;
+                        darkBoost = 20.0f;
+                        dimCurve = false;
+                    } else if (ev100 >= 4.2) {
+                        teleBaseAe = 1;
+                        teleSat = 5;
+                        darkBoost = 22.0f;
+                        dimCurve = false;
+                    } else if (ev100 >= 2.6) {
+                        teleBaseAe = 4;
+                        teleSat = 6;
+                        darkBoost = 28.0f;
+                        dimCurve = true;
+                    } else {
+                        teleBaseAe = 7;
+                        teleSat = (effIso >= 6500) ? 7 : 6;
+                        darkBoost = 38.0f;
+                        dimCurve = true;
+                    }
                     int teleAe = Math.max(-24, Math.min(24, teleBaseAe + userEv));
+                    sLastTeleVideoAe = teleBaseAe;
                     builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(teleAe));
                     builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
-                    builder.set(CaptureRequest.TONEMAP_CURVE, getTeleVideoCurve());
+                    builder.set(CaptureRequest.TONEMAP_CURVE, getTeleVideoCurve(dimCurve));
                     safeSetInt(builder, KEY_QCOM_SATURATION, teleSat);
                     safeSetInt(builder, KEY_QCOM_CONTRAST, 5);
                     safeSetFloat(builder, KEY_LTM_CONTRAST, 20.0f);
-                    safeSetFloat(builder, KEY_LTM_DARK_BOOST, 20.0f);
+                    safeSetFloat(builder, KEY_LTM_DARK_BOOST, darkBoost);
                     safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 55.0f);
+
+                    // One-shot post-switch settle refresh (420ms) strictly on Wide -> Tele entry (zero loops!)
+                    if (!sWasTeleVideo) {
+                        sWasTeleVideo = true;
+                        WeakReference<Handler> hr = sActiveHandlerRef;
+                        Handler h = (hr != null) ? hr.get() : null;
+                        if (h != null) {
+                            h.postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (sIsVideoMode && DadaTelemetry.sIsTeleActive) {
+                                        refreshActivePreview();
+                                    }
+                                }
+                            }, 420L);
+                        }
+                    }
+                    String vsig = "tele=true ae=" + teleAe + " sat=" + teleSat + " dim=" + dimCurve
+                            + " db=" + (int) darkBoost + " ev=" + (Math.round(ev100 * 10.0) / 10.0);
+                    if (!vsig.equals(sLastVideoSig)) {
+                        sLastVideoSig = vsig;
+                        Log.i(TAG, "onBuildRequest[V99-VideoTone]: " + vsig + " iso=" + curIso + " fps=" + fpsRange);
+                    }
+                } else if (isUwVideo) {
+                    // UW (phys=3 S5KJN1 f/2.2) Video 60fps parity: eliminates -44% darkening vs Wide f/1.62!
+                    sWasTeleVideo = false;
+                    sLastTeleVideoAe = 0;
+                    double expSec = Math.max(1e-6, DadaTelemetry.sLastExposureNs / 1.0e9);
+                    double ap = Math.max(1.0, DadaTelemetry.sLastAperture);
+                    int curIso = Math.max(50, DadaTelemetry.sLastIso);
+                    double ev100 = Math.log((ap * ap) / expSec) / Math.log(2.0)
+                            - Math.log(curIso / 100.0) / Math.log(2.0);
+                    if (DadaTelemetry.sIsUwActive && sLastUwVideoAe > 0) {
+                        ev100 += (sLastUwVideoAe / 6.0);
+                    }
+                    int uwBaseAe = (ev100 < 2.6) ? 5 : ((ev100 < 4.2) ? 3 : ((ev100 < 5.8) ? 1 : 0));
+                    float uwDb = (ev100 < 4.2) ? 30.0f : 22.0f;
+                    int uwAe = Math.max(-24, Math.min(24, uwBaseAe + userEv));
+                    sLastUwVideoAe = uwBaseAe;
+                    builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(uwAe));
+                    builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+                    builder.set(CaptureRequest.TONEMAP_CURVE, null);
+                    safeSetInt(builder, KEY_QCOM_SATURATION, 5);
+                    safeSetInt(builder, KEY_QCOM_CONTRAST, 5);
+                    safeSetFloat(builder, KEY_LTM_CONTRAST, 20.0f);
+                    safeSetFloat(builder, KEY_LTM_DARK_BOOST, uwDb);
+                    safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 55.0f);
+                    String vsig = "uw=true ae=" + uwAe + " db=" + (int) uwDb + " ev=" + (Math.round(ev100 * 10.0) / 10.0);
+                    if (!vsig.equals(sLastVideoSig)) {
+                        sLastVideoSig = vsig;
+                        Log.i(TAG, "onBuildRequest[V99-VideoTone]: " + vsig + " iso=" + curIso + " fps=" + fpsRange);
+                    }
                 } else {
+                    sWasTeleVideo = false;
+                    sLastTeleVideoAe = 0;
+                    sLastUwVideoAe = 0;
                     builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, Integer.valueOf(userEv));
                     builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
                     builder.set(CaptureRequest.TONEMAP_CURVE, null);
@@ -1290,11 +1476,12 @@ public final class DadaCameraEnhancer {
                     safeSetFloat(builder, KEY_LTM_CONTRAST, 20.0f);
                     safeSetFloat(builder, KEY_LTM_DARK_BOOST, 20.0f);
                     safeSetFloat(builder, KEY_LTM_BRIGHT_SUPPRESS, 55.0f);
+                    String vsig = "tele=false ae=" + userEv + " tm=HQ";
+                    if (!vsig.equals(sLastVideoSig)) {
+                        sLastVideoSig = vsig;
+                        Log.i(TAG, "onBuildRequest[V99-VideoTone]: " + vsig + " zoom=" + vidZoom + " fps=" + fpsRange);
+                    }
                 }
-                if (!sLogged60fps) {
-                    sLogged60fps = true;
-                    Log.i(TAG, "onBuildRequest[V99-VideoTone]: per-lens 60fps-locked ISP (tele=" + isTeleVideo
-                            + " zoom=" + vidZoom + " fps=" + fpsRange + " intent=" + intent + ")");
                 }
             } else if (sIsProMode) {
                 // PRO/Master mode: keep RAW/RAW+ pure; enable full multi-frame + AI ISP cleanly on MASTER JPG (12.5MP)
@@ -1304,7 +1491,9 @@ public final class DadaCameraEnhancer {
                 if (!isTeleStill) {
                     builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
                     builder.set(CaptureRequest.TONEMAP_CURVE, null);
-                    safeSetInt(builder, KEY_ENABLE_MFNR, sActiveRawMode > 0 ? 0 : 1);
+                    if (!DadaTelemetry.sIsFrontActive) {
+                        safeSetInt(builder, KEY_ENABLE_MFNR, sActiveRawMode > 0 ? 0 : 1);
+                    }
                     if (!sActive50MP && !DadaTelemetry.sIsFrontActive && sActiveRawMode == 0) {
                         safeSetInt(builder, KEY_ENABLE_ISZ, 1);
                     }
@@ -1436,7 +1625,9 @@ public final class DadaCameraEnhancer {
                 boolean isTeleStill = isStill && !DadaTelemetry.sIsFrontActive
                         && (DadaTelemetry.sIsTeleActive || curZoom >= 2.50f);
                 if (!DadaTelemetry.sIsFrontActive && curZoom >= 1.85f && curZoom < 2.50f && !use60Preview) {
-                    baseAe = Math.min(9, baseAe + 4);
+                    // Keep 2x preview tone/exposure smooth with 1x and 2.6x (zero +4 -> -4 brightness jump!);
+                    // preserve crisp still exposure on STILL_CAPTURE.
+                    baseAe = Math.min(9, baseAe + (isStill ? 3 : 1));
                 } else if (isTeleStill && curZoom < 5.0f && !use60Preview) {
                     // 2.6x Tele (TeleClean stock tonemap/HDR): +2 AE lift matches MiuiCamera luma (~102) with pure hardware color!
                     baseAe = Math.min(7, baseAe + 2);
@@ -1508,7 +1699,7 @@ public final class DadaCameraEnhancer {
                     safeSetInt(builder, KEY_ENABLE_ISZ, 1);
                 }
 
-                if (!isTeleStill) {
+                if (!isTeleStill && !DadaTelemetry.sIsFrontActive) {
                     if (autoHdr) {
                         safeSetInt(builder, KEY_ENABLE_AUTO_HDR, 1);
                         safeSetFloat(builder, KEY_LTM_DARK_BOOST, darkBoost);

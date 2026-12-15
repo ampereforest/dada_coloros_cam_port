@@ -41,9 +41,10 @@ def build_sdk_jar(repo_root: Path, base_jar: Path, out_jar: Path, android_jar: P
     for d in (cls_dir, dex_dir, new_sm):
         d.mkdir(parents=True, exist_ok=True)
 
-    # Compile DadaTelemetry.java cleanly (DadaZoomAnimator references Camera2Impl stub; only DadaTelemetry changed in SDK!)
+    # Compile DadaTelemetry.java & DadaCameraEnhancer.java cleanly into SDK jar
     tel_java = sdk_src / "com/oplus/ocs/camera/common/util/DadaTelemetry.java"
-    run(["javac", "--release", "17", "-cp", str(android_jar), "-d", cls_dir, tel_java])
+    enh_java = sdk_src / "com/oplus/ocs/camera/common/util/DadaCameraEnhancer.java"
+    run(["javac", "--release", "17", "-cp", str(android_jar), "-d", cls_dir, tel_java, enh_java])
     run([d8, "--min-api", "34", "--lib", android_jar, "--output", dex_dir, *sorted(cls_dir.rglob("*.class"))])
     run([baksmali, "d", dex_dir / "classes.dex", "-o", new_sm])
 
@@ -54,10 +55,11 @@ def build_sdk_jar(repo_root: Path, base_jar: Path, out_jar: Path, android_jar: P
     run([baksmali, "d", raw_dex, "-o", sm_dir])
 
     dst = sm_dir / "com/oplus/ocs/camera/common/util"
-    for old in list(dst.glob("DadaTelemetry*.smali")):
-        old.unlink()
-    for sf in (new_sm / "com/oplus/ocs/camera/common/util").glob("DadaTelemetry*.smali"):
-        shutil.copy2(sf, dst / sf.name)
+    for prefix in ("DadaTelemetry", "DadaCameraEnhancer"):
+        for old in list(dst.glob(f"{prefix}*.smali")):
+            old.unlink()
+        for sf in (new_sm / "com/oplus/ocs/camera/common/util").glob(f"{prefix}*.smali"):
+            shutil.copy2(sf, dst / sf.name)
 
     out_dex = work / "sdk_out_classes.dex"
     run([smali, "a", "--api", "35", sm_dir, "-o", out_dex])
@@ -99,6 +101,7 @@ def build_apk(repo_root: Path, base_apk: Path, out_apk: Path, android_jar: Path,
     target_map = {
         "Lcom/oplus/camera/common/gl/DadaPreviewStyle;": ("com/oplus/camera/common/gl", "DadaPreviewStyle"),
         "Lcom/oplus/camera/feature/zoom/ui/DadaSmoothZoom;": ("com/oplus/camera/feature/zoom/ui", "DadaSmoothZoom"),
+        "Lpe/d;": ("pe", "__FACE_BEAUTY_BYPASS__"),
     }
     dex_to_targets: dict[str, list[tuple[str, str]]] = {}
     with zipfile.ZipFile(base_apk, "r") as zf:
@@ -122,12 +125,51 @@ def build_apk(repo_root: Path, base_apk: Path, out_apk: Path, android_jar: Path,
             sm_dir = work / f"sm_{dn.replace('.dex', '')}"
             run([baksmali, "d", raw_p, "-o", sm_dir])
             for rel, prefix in items:
+                if prefix == "__FACE_BEAUTY_BYPASS__":
+                    # Bypass broken OPPO FaceSlenderTexturePreview (libFaceBeautyJni.so absent on Xiaomi 15)
+                    # so Front Photo renders live uncorrupted OES preview instead of a black FBO!
+                    fb_smali = sm_dir / "pe/d.smali"
+                    ft = fb_smali.read_text(encoding="utf-8")
+                    fb_sig = ".method public final canProcess()Z\n    .registers 6\n\n    .line 1\n    iget-object v0, p0, Lpe/d;->d:Lcom/oplus/camera/common/gl/t0;"
+                    if fb_sig in ft:
+                        ft = ft.replace(
+                            fb_sig,
+                            ".method public final canProcess()Z\n    .registers 6\n\n    const/4 v0, 0x0\n\n    return v0\n\n    .line 1\n    iget-object v0, p0, Lpe/d;->d:Lcom/oplus/camera/common/gl/t0;",
+                            1,
+                        )
+                        fb_smali.write_text(ft, encoding="utf-8")
+                        print("  Patched FaceSlenderTexturePreview (Lpe/d;->canProcess) -> false (Front Photo live preview fix)")
+                    continue
                 dst = sm_dir / rel
                 dst.mkdir(parents=True, exist_ok=True)
                 for old in list(dst.glob(f"{prefix}*.smali")):
                     old.unlink()
                 for sf in (new_sm / rel).glob(f"{prefix}*.smali"):
                     shutil.copy2(sf, dst / sf.name)
+            # Hook FrontCameraZoomManager (n.a(F)V) cleanly for 1D Front Photo & 1E Front Video 120Hz smooth zoom
+            n_smali = sm_dir / "com/oplus/camera/feature/zoom/ui/n.smali"
+            if n_smali.exists():
+                nt = n_smali.read_text(encoding="utf-8")
+                if "prepareFrontZoom" not in nt:
+                    m_sig = ".method public final a(F)V\n    .registers 7"
+                    assert m_sig in nt, "Expected FrontCameraZoomManager.a(F)V signature not found"
+                    nt = nt.replace(m_sig, ".method public final a(F)V\n    .registers 8", 1)
+                    save_anchor = "    :cond_20\n    iget-object v0, p0, Lcom/oplus/camera/feature/zoom/ui/n;->e:Landroid/os/ConditionVariable;"
+                    assert save_anchor in nt, "Expected :cond_20 anchor in n.smali"
+                    nt = nt.replace(
+                        save_anchor,
+                        "    :cond_20\n    move v5, p1\n\n    iget-object v0, p0, Lcom/oplus/camera/feature/zoom/ui/n;->e:Landroid/os/ConditionVariable;",
+                        1,
+                    )
+                    hook_anchor = "    new-instance p1, Lcom/oplus/camera/feature/zoom/ui/n$b;"
+                    assert hook_anchor in nt, "Expected n$b anchor in n.smali"
+                    nt = nt.replace(
+                        hook_anchor,
+                        "    invoke-static {p0, v5}, Lcom/oplus/camera/feature/zoom/ui/DadaSmoothZoom;->prepareFrontZoom(Ljava/lang/Object;F)V\n\n    " + hook_anchor.lstrip(),
+                        1,
+                    )
+                    n_smali.write_text(nt, encoding="utf-8")
+                    print("  Hooked FrontCameraZoomManager (n.a(F)V) -> DadaSmoothZoom.prepareFrontZoom()")
             out_dex = work / f"new_{dn}"
             run([smali, "a", "--api", "35", sm_dir, "-o", out_dex])
             replacements[dn] = out_dex.read_bytes()
