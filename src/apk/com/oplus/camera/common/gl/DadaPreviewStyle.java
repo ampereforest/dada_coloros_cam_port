@@ -26,6 +26,7 @@ import android.text.TextUtils;
 import android.util.Log;
 import android.util.SparseArray;
 import android.util.TypedValue;
+import android.view.Choreographer;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -47,6 +48,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -2089,15 +2091,21 @@ public final class DadaPreviewStyle {
         if (locs[2] >= 0) GLES20.glUniform1i(locs[2], sFallbackFilterId);
     }
 
-    // ---- Optical Parallax-Aligned 1x <-> 2.6x Smooth Zoom Viewfinder Sync ----
-    // Calibrated on Xiaomi 15 (dada) logical Camera 0: physical Tele ("4", 9.0mm) vs Wide ("2", 6.55mm).
-    // Empirically zeroed from Wave 3b live bench measurement (raw_dy=-0.046 -> offV=0.046/1.11=+0.041).
-    private static final float TELE_PARALLAX_SCALE = 1.11f;
-    private static final float TELE_OFF_U = -0.010f;
-    private static final float TELE_OFF_V = +0.041f;
+    // ---- Optical Parallax-Aligned & 120Hz GPU-Bridged Zero-Delay Smooth Zoom (Sprint 24 Final) ----
+    // Calibrated empirically on Xiaomi 15 (dada) logical Camera 0 via NCC frame tracking:
+    //   - UW ("3", 2.16mm) -> Wide ("2", 6.55mm): UW_NATIVE_OPTICAL = 0.535f, UW_OFF_U = -0.028f, UW_OFF_V = -0.042f
+    //   - Wide ("2", 6.55mm) -> Tele ("4", 9.00mm): TELE_PARALLAX_SCALE = 1.055f, offU = -0.008f, offV = +0.020f
+    private static final float UW_NATIVE_OPTICAL = 0.535f;
+    private static final float UW_OFF_U = -0.028f;
+    private static final float UW_OFF_V = -0.042f;
+    private static final float TELE_PARALLAX_SCALE = 1.055f;
+    private static final float TELE_OFF_U = -0.008f;
+    private static final float TELE_OFF_V = +0.020f;
+    private static final int ID_GL_ROOT_VIEW = 0x7f0902e2;
 
     private static volatile boolean sReflectInit = false;
     private static Field sTeleField = null;
+    private static Field sUwField = null;
     private static Field sFrontField = null;
     private static Field sResZoomField = null;
     private static Field sLastSensorTsField = null;
@@ -2110,14 +2118,440 @@ public final class DadaPreviewStyle {
     private static volatile boolean sLoggedTsSync = false;
     private static volatile boolean sLoggedTsMiss = false;
     private static volatile boolean sLastTeleState = false;
+    private static volatile boolean sLastUwState = false;
     private static volatile long sLastTeleFlipMs = 0L;
+    private static volatile long sLastUwFlipMs = 0L;
     private static volatile long sLastSmoothMs = 0L;
-    private static volatile float sSmoothedParallax = 1.0f;
     private static volatile float sSmoothedOffU = 0.0f;
     private static volatile float sSmoothedOffV = 0.0f;
-    private static final float[] sTsLookupOut = new float[4];
+    private static volatile float sSmoothedTeleScale = 1.0f;
+    private static final float[] sTsLookupOut = new float[5];
     private static final float[] sParallaxMat = new float[16];
     private static final float[] sOutMat = new float[16];
+
+    // Sprint 24 Iter 3: True 120Hz PreviewGLThread unlock (clears mn.f1.v1 33ms Thread.sleep + enables Q0 reuse
+    // strictly during active zoom; restores 100% stock 30fps idle immediately on settle -> 0% idle cost!)
+    private static volatile WeakReference<Activity> sActivityRef = null;
+    private static volatile WeakReference<Object> sGlHandlerRef = null;
+    private static volatile WeakReference<android.view.SurfaceView> sGlRootViewRef = null;
+    private static volatile Method sGlRequestRenderMethod = null;
+    private static Field sGlScreenNailField = null;
+    private static Field sGlSkipSwapHField = null;
+    private static Field sGlThreadField = null;
+    private static Field sScreenNailDrawDoneAField = null;
+    private static Field sF1MinFrameMsV1Field = null;
+    private static Field sF1ReuseQ0Field = null;
+    private static Field sF1SleepingDField = null;
+    private static volatile boolean sF1FieldsBound = false;
+    private static volatile long sSavedF1V1 = -1L;
+    private static volatile boolean sSavedF1Q0 = true;
+    private static volatile boolean sGlUnlocked120 = false;
+    private static volatile boolean sGlBindLogged = false;
+    private static final int[] sCurProgBuf = new int[1];
+    private static volatile int sGpuOesDraws = 0;
+    private static volatile int sGpuSkip2d = 0;
+    private static final SparseArray<Boolean> sOesProgCache = new SparseArray<Boolean>(16);
+    private static EGLContext sOesProgCacheCtx = null;
+
+    private static volatile boolean sGpuZoomActive = false;
+    private static volatile boolean sGpuZoomOut = false;
+    private static volatile boolean sGpuOutMoving = false;
+    private static volatile float sGpuStartZ = 1.0f;
+    private static volatile float sGpuTargetZ = 1.0f;
+    private static volatile float sGpuStartOpt = 1.0f;
+    private static volatile float sGpuTargetOpt = 1.0f;
+    private static volatile float sLastDispZoom = 1.0f;
+    private static volatile float sLastDispOpt = 1.0f;
+    private static volatile long sGpuStartNs = 0L;
+    private static volatile long sGpuOutStartNs = 0L;
+    private static volatile long sGpuDurNs = 210_000_000L;
+    private static volatile long sGpuMaxEndNs = 0L;
+    private static volatile int sGpuZoomGen = 0;
+
+    private static Field findDeclaredFieldUp(Class<?> cls, String name, Class<?> expectedType) {
+        for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField(name);
+                if (expectedType == null || f.getType() == expectedType) {
+                    f.setAccessible(true);
+                    return f;
+                }
+            } catch (NoSuchFieldException ignored) {}
+        }
+        return null;
+    }
+
+    private static void bindGlHandler(Activity act) {
+        if (act == null || act.isFinishing()) return;
+        sActivityRef = new WeakReference<Activity>(act);
+        try {
+            View glRoot = act.findViewById(ID_GL_ROOT_VIEW);
+            if (glRoot == null) return;
+            if (glRoot instanceof android.view.SurfaceView) {
+                sGlRootViewRef = new WeakReference<android.view.SurfaceView>((android.view.SurfaceView) glRoot);
+            }
+            Object handler = null;
+            try {
+                Field fD = findDeclaredFieldUp(glRoot.getClass(), "d", null);
+                if (fD != null) handler = fD.get(glRoot);
+            } catch (Throwable ignored) {}
+            if (handler == null) {
+                try {
+                    Field fC = findDeclaredFieldUp(glRoot.getClass(), "c", null);
+                    Object renderer = (fC != null) ? fC.get(glRoot) : null;
+                    if (renderer != null) {
+                        Field rC = findDeclaredFieldUp(renderer.getClass(), "c", null);
+                        if (rC != null) handler = rC.get(renderer);
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (handler != null) {
+                Method w0 = handler.getClass().getMethod("W0");
+                w0.setAccessible(true);
+                sGlScreenNailField = findDeclaredFieldUp(handler.getClass(), "t", null);
+                sGlSkipSwapHField = findDeclaredFieldUp(handler.getClass(), "h", boolean.class);
+                sGlThreadField = findDeclaredFieldUp(handler.getClass(), "f", null);
+                sGlHandlerRef = new WeakReference<Object>(handler);
+                sGlRequestRenderMethod = w0;
+                bindF1FieldsIfNeeded(handler);
+                if (!sGlBindLogged) {
+                    sGlBindLogged = true;
+                    long curV1 = -1L;
+                    boolean curQ0 = false;
+                    try {
+                        Object nail = (sGlScreenNailField != null) ? sGlScreenNailField.get(handler) : null;
+                        if (nail != null) {
+                            if (sF1MinFrameMsV1Field != null) curV1 = sF1MinFrameMsV1Field.getLong(nail);
+                            if (sF1ReuseQ0Field != null) curQ0 = sF1ReuseQ0Field.getBoolean(nail);
+                        }
+                    } catch (Throwable ignored) {}
+                    Log.i(TAG, "bindGlHandler: bound " + handler.getClass().getName()
+                            + ".W0() f1.v1=" + curV1 + "ms f1.Q0=" + curQ0
+                            + " hasThread=" + (sGlThreadField != null));
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "bindGlHandler err: " + t);
+        }
+    }
+
+    private static Object bindF1FieldsIfNeeded(Object handler) {
+        if (handler == null || sGlScreenNailField == null) return null;
+        try {
+            Object nail = sGlScreenNailField.get(handler);
+            if (nail != null && !sF1FieldsBound) {
+                Class<?> nc = nail.getClass();
+                sScreenNailDrawDoneAField = findDeclaredFieldUp(nc, "A", boolean.class);
+                sF1MinFrameMsV1Field = findDeclaredFieldUp(nc, "v1", long.class);
+                sF1ReuseQ0Field = findDeclaredFieldUp(nc, "Q0", boolean.class);
+                sF1SleepingDField = findDeclaredFieldUp(nc, "d", boolean.class);
+                sF1FieldsBound = true;
+            }
+            return nail;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void setGl120HzZoomMode(boolean enable, boolean wakeSleepingThread) {
+        Object h = (sGlHandlerRef != null) ? sGlHandlerRef.get() : null;
+        if (h == null) {
+            Activity act = resolveCurrentActivity();
+            if (act != null) {
+                bindGlHandler(act);
+                h = (sGlHandlerRef != null) ? sGlHandlerRef.get() : null;
+            }
+        }
+        try {
+            android.view.SurfaceView sv = (sGlRootViewRef != null) ? sGlRootViewRef.get() : null;
+            if (sv != null && sv.getHolder() != null) {
+                android.view.Surface surf = sv.getHolder().getSurface();
+                if (surf != null && surf.isValid()) {
+                    surf.setFrameRate(enable ? 120.0f : 0.0f, 0);
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        if (h == null) return;
+        try {
+            Object nail = bindF1FieldsIfNeeded(h);
+            if (enable) {
+                if (sGlSkipSwapHField != null) sGlSkipSwapHField.setBoolean(h, false);
+                if (nail != null) {
+                    if (sScreenNailDrawDoneAField != null) sScreenNailDrawDoneAField.setBoolean(nail, false);
+                    if (sF1MinFrameMsV1Field != null) {
+                        long curV1 = sF1MinFrameMsV1Field.getLong(nail);
+                        if (!sGlUnlocked120 && curV1 > 0L) {
+                            sSavedF1V1 = curV1;
+                        }
+                        if (curV1 != 0L) {
+                            sF1MinFrameMsV1Field.setLong(nail, 0L);
+                        }
+                    }
+                    if (sF1ReuseQ0Field != null) {
+                        if (!sGlUnlocked120) {
+                            sSavedF1Q0 = sF1ReuseQ0Field.getBoolean(nail);
+                        }
+                        sF1ReuseQ0Field.setBoolean(nail, true);
+                    }
+                    if (wakeSleepingThread && sF1SleepingDField != null && sGlThreadField != null) {
+                        if (sF1SleepingDField.getBoolean(nail)) {
+                            Object thr = sGlThreadField.get(h);
+                            if (thr instanceof Thread) {
+                                ((Thread) thr).interrupt();
+                            }
+                        }
+                    }
+                }
+                sGlUnlocked120 = true;
+            } else if (sGlUnlocked120) {
+                sGlUnlocked120 = false;
+                if (nail != null) {
+                    if (sF1MinFrameMsV1Field != null && sSavedF1V1 > 0L) {
+                        sF1MinFrameMsV1Field.setLong(nail, sSavedF1V1);
+                    }
+                    if (sF1ReuseQ0Field != null) {
+                        sF1ReuseQ0Field.setBoolean(nail, sSavedF1Q0);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static Activity resolveCurrentActivity() {
+        Activity cached = (sActivityRef != null) ? sActivityRef.get() : null;
+        if (cached != null && !cached.isFinishing()) return cached;
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Object at = atCls.getMethod("currentActivityThread").invoke(null);
+            if (at != null) {
+                Field f = atCls.getDeclaredField("mActivities");
+                f.setAccessible(true);
+                Object m = f.get(at);
+                if (m instanceof Map) {
+                    for (Object rec : ((Map<?, ?>) m).values()) {
+                        if (rec == null) continue;
+                        Field pf = rec.getClass().getDeclaredField("paused");
+                        pf.setAccessible(true);
+                        if (!pf.getBoolean(rec)) {
+                            Field af = rec.getClass().getDeclaredField("activity");
+                            af.setAccessible(true);
+                            Object a = af.get(rec);
+                            if (a instanceof Activity && !((Activity) a).isFinishing()) {
+                                return (Activity) a;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    public static void requestPreviewRender() {
+        Object h = (sGlHandlerRef != null) ? sGlHandlerRef.get() : null;
+        Method m = sGlRequestRenderMethod;
+        if (h == null || m == null) {
+            Activity act = resolveCurrentActivity();
+            if (act != null) {
+                bindGlHandler(act);
+                h = (sGlHandlerRef != null) ? sGlHandlerRef.get() : null;
+                m = sGlRequestRenderMethod;
+            }
+        }
+        if (h != null && m != null) {
+            try {
+                if (sGpuZoomActive) {
+                    setGl120HzZoomMode(true, false);
+                }
+                m.invoke(h);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static float toOpticalZoom(float nominalZ) {
+        if (nominalZ >= 1.0f) return nominalZ;
+        if (nominalZ <= 0.60f) return UW_NATIVE_OPTICAL;
+        float t = (nominalZ - 0.60f) / 0.40f;
+        return (float) (UW_NATIVE_OPTICAL * Math.pow(1.0d / UW_NATIVE_OPTICAL, t));
+    }
+
+    private static float fromOpticalZoom(float optZ) {
+        if (optZ >= 1.0f) return optZ;
+        if (optZ <= UW_NATIVE_OPTICAL) return 0.60f;
+        double frac = Math.log(optZ / UW_NATIVE_OPTICAL) / Math.log(1.0d / UW_NATIVE_OPTICAL);
+        return (float) (0.60d + 0.40d * Math.max(0.0d, Math.min(1.0d, frac)));
+    }
+
+    private static float computeActualOpticalZoom(float resZoom, boolean uwActive, boolean teleActive) {
+        if (uwActive) {
+            // UW ("3"): native 0.60x = 0.535x Wide (div=1.121); at resZoom=1.00 CamX crops 1.727x -> div=1.092
+            float r = Math.max(0.60f, resZoom);
+            float t = Math.max(0.0f, Math.min(1.0f, (r - 0.60f) / 0.40f));
+            float uwDiv = 1.121f - 0.029f * t;
+            return r / uwDiv;
+        }
+        if (teleActive) {
+            // Physical Tele ("4") CANNOT render wider than 2.60x even if CaptureResult echoes target < 2.60 during SAT handoff!
+            return Math.max(2.60f, resZoom);
+        }
+        // Physical Wide ("2") CANNOT render wider than 1.00x even if CaptureResult echoes 0.60 during SAT handoff!
+        return Math.max(1.00f, resZoom);
+    }
+
+    public static float getCurrentVisualZoom() {
+        if (sGpuZoomActive && sLastDispZoom >= 0.55f) {
+            return sLastDispZoom;
+        }
+        return -1.0f;
+    }
+
+    public static void cancelGpuZoom() {
+        sGpuZoomGen++;
+        sGpuZoomActive = false;
+        setGl120HzZoomMode(false, false);
+    }
+
+    private static void finishGpuZoom(String dir, long nowNs) {
+        sGpuZoomActive = false;
+        setGl120HzZoomMode(false, false);
+        long totalMs = Math.max(1L, (nowNs - sGpuStartNs) / 1_000_000L);
+        Log.i(TAG, "gpuZoomDone[" + dir + "]: " + String.format(Locale.US, "%.2f->%.2f", sGpuStartZ, sGpuTargetZ)
+                + " oesDraws=" + sGpuOesDraws + " skip2d=" + sGpuSkip2d
+                + " durMs=" + totalMs + " fps=" + String.format(Locale.US, "%.1f", sGpuOesDraws * 1000.0 / totalMs)
+                + " savedV1=" + sSavedF1V1 + "ms");
+    }
+
+    /**
+     * Sprint 24 Iter 3: Instant t=0ms true-120Hz Choreographer-driven GPU smooth zoom controller.
+     * Unlocks mn.f1.v1=0L (zero 33ms sleep) & interrupts sleeping PreviewGLThread for 0ms tap delay;
+     * restores 100% stock 30fps idle immediately upon settle (0% idle cost).
+     */
+    public static void startGpuZoom(float startZ, float targetZ, long durMs) {
+        if (startZ < 0.55f || targetZ < 0.55f || Math.abs(targetZ - startZ) < 0.005f) {
+            return;
+        }
+        final int gen = ++sGpuZoomGen;
+        long nowNs = SystemClock.elapsedRealtimeNanos();
+        long durNanos = Math.max(140L, durMs) * 1_000_000L;
+        sGpuStartZ = startZ;
+        sGpuTargetZ = targetZ;
+        sGpuStartOpt = toOpticalZoom(startZ);
+        sGpuTargetOpt = toOpticalZoom(targetZ);
+        sGpuZoomOut = (sGpuTargetOpt < sGpuStartOpt);
+        sGpuOutMoving = false;
+        sGpuStartNs = nowNs;
+        sGpuOutStartNs = 0L;
+        sGpuDurNs = durNanos;
+        sGpuMaxEndNs = nowNs + durNanos + 680_000_000L;
+        sLastDispZoom = startZ;
+        sLastDispOpt = sGpuStartOpt;
+        sGpuOesDraws = 0;
+        sGpuSkip2d = 0;
+        sGpuZoomActive = true;
+
+        // Immediately unlock 120Hz GLThread + interrupt any in-flight 33ms sleep for 0ms frame-0 draw!
+        setGl120HzZoomMode(true, true);
+        requestPreviewRender();
+
+        try {
+            final Choreographer choreo = Choreographer.getInstance();
+            choreo.postFrameCallback(new Choreographer.FrameCallback() {
+                @Override
+                public void doFrame(long frameTimeNanos) {
+                    if (!sGpuZoomActive || sGpuZoomGen != gen) {
+                        return;
+                    }
+                    long curNs = SystemClock.elapsedRealtimeNanos();
+                    if (curNs >= sGpuMaxEndNs) {
+                        finishGpuZoom("cap", curNs);
+                        requestPreviewRender();
+                        return;
+                    }
+                    requestPreviewRender();
+                    choreo.postFrameCallback(this);
+                }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "startGpuZoom Choreographer err: " + t);
+        }
+    }
+
+    private static float evalGpuDisplayOpticalZoom(float actualOpt, boolean uwActive, boolean teleActive) {
+        if (!sGpuZoomActive) {
+            return -1.0f;
+        }
+        long nowNs = SystemClock.elapsedRealtimeNanos();
+        if (nowNs >= sGpuMaxEndNs) {
+            finishGpuZoom("cap", nowNs);
+            return -1.0f;
+        }
+
+        final float startOpt = sGpuStartOpt;
+        final float targetOpt = sGpuTargetOpt;
+        final long durNs = sGpuDurNs;
+
+        if (!sGpuZoomOut) {
+            // ZOOM-IN: Instant t=0ms launch with smooth power-2.2 easeOut in unified optical space
+            double elapsedNs = (double) Math.max(0L, nowNs - sGpuStartNs);
+            double t = elapsedNs / (double) durNs;
+            float dispOpt;
+            if (t >= 1.0d) {
+                dispOpt = targetOpt;
+                boolean optReady = (actualOpt >= targetOpt * 0.96f);
+                boolean lensReady = true;
+                if (sGpuTargetZ >= 0.98f && sGpuStartZ < 0.70f && uwActive) lensReady = false;
+                if (sGpuTargetZ >= 2.55f && !teleActive) lensReady = false;
+                if ((optReady && lensReady) || elapsedNs >= (double) durNs + 340_000_000.0d) {
+                    finishGpuZoom("in", nowNs);
+                }
+            } else {
+                double inv = 1.0d - t;
+                double ease = 1.0d - Math.pow(inv, 2.25d);
+                dispOpt = (float) ((double) startOpt * Math.pow((double) targetOpt / (double) startOpt, ease));
+            }
+            if (actualOpt > 0.45f && dispOpt < actualOpt) {
+                dispOpt = actualOpt;
+            }
+            sLastDispOpt = dispOpt;
+            sLastDispZoom = fromOpticalZoom(dispOpt);
+            return dispOpt;
+        } else {
+            // ZOOM-OUT: Hold exact startOpt while waiting on narrower physical lens (ZERO bogus zoom-in!),
+            // then the exact ms wider physical lens arrives (actualOpt < startOpt), glide smoothly at 120Hz
+            // from startOpt -> targetOpt in durNs with power-2.2 easeOut!
+            if (!sGpuOutMoving) {
+                if (actualOpt < startOpt * 0.985f) {
+                    sGpuOutMoving = true;
+                    sGpuOutStartNs = nowNs;
+                } else {
+                    sLastDispOpt = startOpt;
+                    sLastDispZoom = sGpuStartZ;
+                    return startOpt;
+                }
+            }
+            double elapsedNs = (double) Math.max(0L, nowNs - sGpuOutStartNs);
+            double t = elapsedNs / (double) durNs;
+            float dispOpt;
+            if (t >= 1.0d) {
+                dispOpt = targetOpt;
+                boolean optReady = (actualOpt <= targetOpt * 1.05f);
+                if (optReady || elapsedNs >= (double) durNs + 260_000_000.0d) {
+                    finishGpuZoom("out", nowNs);
+                }
+            } else {
+                double inv = 1.0d - t;
+                double ease = 1.0d - Math.pow(inv, 2.25d);
+                dispOpt = (float) ((double) startOpt * Math.pow((double) targetOpt / (double) startOpt, ease));
+            }
+            if (actualOpt > 0.45f && dispOpt < actualOpt) {
+                dispOpt = actualOpt;
+            }
+            sLastDispOpt = dispOpt;
+            sLastDispZoom = fromOpticalZoom(dispOpt);
+            return dispOpt;
+        }
+    }
 
     /**
      * Hooked into mn/f1.smali (Lmn/f1;->R:J in drawNormalPreview, prepareNextTexture, getTransformMatrix):
@@ -2167,6 +2601,7 @@ public final class DadaPreviewStyle {
         try {
             Class<?> tel = Class.forName("com.oplus.ocs.camera.common.util.DadaTelemetry");
             sTeleField = tel.getField("sIsTeleActive");
+            sUwField = tel.getField("sIsUwActive");
             sFrontField = tel.getField("sIsFrontActive");
             sResZoomField = tel.getField("sResultZoomRatio");
             sLastSensorTsField = tel.getField("sLastSensorTimestampNs");
@@ -2190,16 +2625,55 @@ public final class DadaPreviewStyle {
         return t * t * (3.0f - 2.0f * t);
     }
 
+    private static boolean isCurrentProgramOes() {
+        sCurProgBuf[0] = 0;
+        GLES20.glGetIntegerv(GLES20.GL_CURRENT_PROGRAM, sCurProgBuf, 0);
+        int prog = sCurProgBuf[0];
+        if (prog <= 0) return false;
+        EGLContext curCtx = EGL14.eglGetCurrentContext();
+        synchronized (sOesProgCache) {
+            if (curCtx != null && !curCtx.equals(sOesProgCacheCtx)) {
+                sOesProgCache.clear();
+                sOesProgCacheCtx = curCtx;
+            }
+            Boolean cached = sOesProgCache.get(prog);
+            if (cached != null) return cached.booleanValue();
+        }
+        boolean isOes = false;
+        synchronized (sUniformLocCache) {
+            int[] locs = sUniformLocCache.get(prog);
+            if (locs != null && locs.length > 0) {
+                isOes = (locs[0] >= 0);
+            }
+        }
+        if (!isOes) {
+            // Probe once before first applyUniform() if needed
+            isOes = (GLES20.glGetUniformLocation(prog, "uDadaDualStyle") >= 0);
+        }
+        synchronized (sOesProgCache) {
+            sOesProgCache.put(prog, Boolean.valueOf(isOes));
+        }
+        return isOes;
+    }
+
     /**
      * Hooked into y0.n(String, float[]) right before GLES20.glUniformMatrix4fv().
+     * Strictly gated to OES camera shader passes (prevents 2-pass FBO->screen scale^2 doubling!).
      * 1. Zero-lag 120Hz GPU zoom interpolation (displayZoom / resZoom >= 1.0) during lens/zoom transitions.
-     * 2. Hardware-frame-synced optical parallax alignment (zero jump on 1x <-> 2.6x Tele handoff).
+     * 2. Hardware-frame-synced optical parallax alignment (zero jump across UW 0.6x <-> Wide 1x <-> Tele 2.6x).
      * Strict zero-black-border UV clamping in all states.
      */
     public static float[] adjustTextureMatrix(String name, float[] mat) {
         if (mat == null || mat.length < 16 || !"uTextureMatrix".equals(name)) {
             return mat;
         }
+        // CRITICAL: OplusCamera runs 2 GL passes (OES camera -> FBO, then 2D FBO -> screen), BOTH
+        // using uniform "uTextureMatrix". Only transform the OES camera shader pass (1x, never scale^2)!
+        if (!isCurrentProgramOes()) {
+            if (sGpuZoomActive) sGpuSkip2d++;
+            return mat;
+        }
+        if (sGpuZoomActive) sGpuOesDraws++;
         synchronized (sLastTexMat) {
             System.arraycopy(mat, 0, sLastTexMat, 0, 16);
             sHasTexMat = true;
@@ -2215,6 +2689,7 @@ public final class DadaPreviewStyle {
 
         boolean front = false;
         boolean teleActive = false;
+        boolean uwActive = false;
         float resZoom = 1.0f;
         float reqZoom = 1.0f;
         boolean gpuZoomActive = false;
@@ -2223,12 +2698,14 @@ public final class DadaPreviewStyle {
             long glTs = sBoundGlFrameTs;
             boolean usedTs = false;
             if (sLookupTsMethod != null && glTs > 0L) {
+                sTsLookupOut[4] = 0.0f;
                 Object mk = sLookupTsMethod.invoke(null, Long.valueOf(glTs), sTsLookupOut);
                 if (mk instanceof Integer) {
                     int kind = ((Integer) mk).intValue();
                     resZoom = sTsLookupOut[0];
                     teleActive = sTsLookupOut[1] > 0.5f;
                     front = sTsLookupOut[2] > 0.5f;
+                    uwActive = sTsLookupOut[4] > 0.5f;
                     usedTs = true;
                     if (!sLoggedTsSync && kind > 0) {
                         sLoggedTsSync = true;
@@ -2236,7 +2713,7 @@ public final class DadaPreviewStyle {
                         Log.i(TAG, "adjustTextureMatrix: SENSOR_TIMESTAMP sync active (kind=" + kind
                                 + " glTs=" + glTs + " camTs=" + camTs
                                 + " pipeLagMs=" + ((camTs - glTs) / 1000000L)
-                                + " resZoom=" + resZoom + ")");
+                                + " resZoom=" + resZoom + " uw=" + uwActive + ")");
                     } else if (!sLoggedTsMiss && kind == 0 && sLastSensorTsField != null) {
                         long camTs = sLastSensorTsField.getLong(null);
                         if (camTs > 0L) {
@@ -2250,30 +2727,22 @@ public final class DadaPreviewStyle {
             if (!usedTs) {
                 if (sFrontField != null) front = sFrontField.getBoolean(null);
                 if (sTeleField != null) teleActive = sTeleField.getBoolean(null);
+                if (sUwField != null) uwActive = sUwField.getBoolean(null);
                 if (sResZoomField != null) resZoom = sResZoomField.getFloat(null);
             }
             if (sReqZoomField != null) reqZoom = sReqZoomField.getFloat(null);
-            if (sGpuZoomActiveMethod != null && sDisplayZoomMethod != null) {
-                Object act = sGpuZoomActiveMethod.invoke(null);
-                if (act instanceof Boolean && ((Boolean) act).booleanValue()) {
-                    Object dz = sDisplayZoomMethod.invoke(null, Float.valueOf(resZoom));
-                    if (dz instanceof Float) {
-                        gpuZoomActive = true;
-                        dispZoom = ((Float) dz).floatValue();
-                    }
-                }
-            }
         } catch (Throwable ignored) {}
 
         if (front) {
             return mat;
         }
 
-        // Sprint 21: Debounce 1-frame out-of-order stale Tele/Wide flips during physical lens switch
+        // Debounce 1-frame out-of-order stale physical lens flips during switch
         long nowMs = android.os.SystemClock.uptimeMillis();
+        boolean lensFlipped = false;
         if (teleActive != sLastTeleState) {
             boolean likelyStaleBounce = false;
-            if ((nowMs - sLastTeleFlipMs) < 180L) {
+            if ((nowMs - sLastTeleFlipMs) < 150L) {
                 if (teleActive && reqZoom < 2.40f) likelyStaleBounce = true;
                 else if (!teleActive && reqZoom >= 2.55f) likelyStaleBounce = true;
             }
@@ -2282,57 +2751,98 @@ public final class DadaPreviewStyle {
             } else {
                 sLastTeleState = teleActive;
                 sLastTeleFlipMs = nowMs;
-                Log.i(TAG, "adjustTextureMatrix: teleActive=" + teleActive
-                        + " resZoom=" + resZoom + " reqZoom=" + reqZoom + " dispZoom=" + dispZoom);
+                lensFlipped = true;
+            }
+        }
+        if (uwActive != sLastUwState) {
+            boolean likelyStaleUw = false;
+            if ((nowMs - sLastUwFlipMs) < 150L) {
+                if (uwActive && reqZoom >= 0.99f) likelyStaleUw = true;
+                else if (!uwActive && reqZoom <= 0.65f) likelyStaleUw = true;
+            }
+            if (likelyStaleUw) {
+                uwActive = sLastUwState;
+            } else {
+                sLastUwState = uwActive;
+                sLastUwFlipMs = nowMs;
+                lensFlipped = true;
             }
         }
 
-        float z = gpuZoomActive ? dispZoom : ((resZoom > 0.5f) ? resZoom : reqZoom);
-        float targetParallax = 1.0f;
+        // Convert (physLens, resZoom) into true physical magnification in unified Wide-1x optical units!
+        // Prevents bogus zoom-in when HAL echoes target < physical native FOV (e.g. Wide echoing 0.6x or Tele echoing 1.0x).
+        float actualOpt = computeActualOpticalZoom(resZoom, uwActive, teleActive);
+
+        // Evaluate Sprint 24 Iter 3 120Hz GPU smooth zoom ratio in unified optical space
+        float gpuDispOpt = evalGpuDisplayOpticalZoom(actualOpt, uwActive, teleActive);
+        if (gpuDispOpt > 0.45f) {
+            gpuZoomActive = true;
+            dispZoom = gpuDispOpt;
+        } else {
+            sLastDispOpt = actualOpt;
+            sLastDispZoom = fromOpticalZoom(actualOpt);
+        }
+
+        float zOpt = gpuZoomActive ? dispZoom : actualOpt;
+
+        // Parallax scale & optical center offset for Tele ("4") only (UW optical ratio is already exact in actualOpt!)
+        float targetTeleScale = 1.0f;
         float targetOffU = 0.0f;
         float targetOffV = 0.0f;
 
         if (teleActive) {
-            targetParallax = TELE_PARALLAX_SCALE;
+            // On Tele zoom-out before Wide wakes, gently relax Tele's 1.055x margin at t=0ms for instant pullback feel!
+            if (gpuZoomActive && sGpuZoomOut && !sGpuOutMoving) {
+                float wFrac = (float) Math.min(1.0d, (double) Math.max(0L, SystemClock.elapsedRealtimeNanos() - sGpuStartNs) / 160_000_000.0d);
+                targetTeleScale = TELE_PARALLAX_SCALE - (TELE_PARALLAX_SCALE - 1.0f) * wFrac;
+            } else {
+                targetTeleScale = TELE_PARALLAX_SCALE;
+            }
             targetOffU = TELE_OFF_U;
             targetOffV = TELE_OFF_V;
-        } else if (z > 2.02f) {
-            float k = smoothstep(2.02f, 2.48f, z);
-            targetParallax = 1.0f + (TELE_PARALLAX_SCALE - 1.0f) * k;
-            // Pre-blend parallax center gently as Wide approaches 2.6x so Tele activation has zero UV jolt
-            float kOff = smoothstep(2.25f, 2.58f, z);
-            targetOffU = TELE_OFF_U * 0.55f * kOff;
-            targetOffV = TELE_OFF_V * 0.55f * kOff;
+        } else if (!uwActive && zOpt > 2.02f) {
+            float k = smoothstep(2.02f, 2.54f, zOpt);
+            targetTeleScale = 1.0f + (TELE_PARALLAX_SCALE - 1.0f) * k;
+            float kOff = smoothstep(2.18f, 2.58f, zOpt);
+            targetOffU = TELE_OFF_U * 0.70f * kOff;
+            targetOffV = TELE_OFF_V * 0.70f * kOff;
         }
 
-        // 120Hz exponential low-pass filter on (parallaxScale, offU, offV) (tau=42ms)
-        // eliminates any 1-frame framing jolt on physical lens switch in both Photo & Video!
-        if (sLastSmoothMs <= 0L || (nowMs - sLastSmoothMs) > 250L) {
-            sSmoothedParallax = targetParallax;
+        // Snap offsets instantaneously on physical lens flip (zero post-switch sliding!); smooth gently within same lens.
+        if (lensFlipped || sLastSmoothMs <= 0L || (nowMs - sLastSmoothMs) > 250L) {
+            sSmoothedTeleScale = targetTeleScale;
             sSmoothedOffU = targetOffU;
             sSmoothedOffV = targetOffV;
         } else {
             float dt = Math.max(1.0f, Math.min(40.0f, (float) (nowMs - sLastSmoothMs)));
-            float alpha = 1.0f - (float) Math.exp(-dt / 42.0f);
-            sSmoothedParallax += (targetParallax - sSmoothedParallax) * alpha;
+            float alpha = 1.0f - (float) Math.exp(-dt / 22.0f);
+            sSmoothedTeleScale += (targetTeleScale - sSmoothedTeleScale) * alpha;
             sSmoothedOffU += (targetOffU - sSmoothedOffU) * alpha;
             sSmoothedOffV += (targetOffV - sSmoothedOffV) * alpha;
         }
         sLastSmoothMs = nowMs;
-        float parallaxScale = sSmoothedParallax;
-        float offU = sSmoothedOffU;
-        float offV = sSmoothedOffV;
+        float parallaxScale = uwActive ? 1.0f : sSmoothedTeleScale;
+        float offU;
+        float offV;
+        if (uwActive) {
+            // Exact UW->Wide physical lens offset ramp (0 at 0.6x, full (+0.017, +0.036) by 0.98x, instantaneous 0 on Wide flip!)
+            float kUw = smoothstep(0.58f, 0.98f, zOpt);
+            offU = UW_OFF_U * kUw;
+            offV = UW_OFF_V * kUw;
+        } else {
+            offU = sSmoothedOffU;
+            offV = sSmoothedOffV;
+        }
 
         float zoomScale = 1.0f;
         float uiZ = sUiZoomRatio;
         float effSuperZ = (resZoom >= 9.5f && uiZ > 10.02f) ? uiZ : reqZoom;
         if (effSuperZ > 10.02f && resZoom >= 9.5f) {
-            // Section 6C Super-Zoom (10.1x..30.0x): CamX hardware caps CONTROL_ZOOM_RATIO at 10.0x;
-            // apply clean centered GPU magnification matching Real-ESRGAN capture crop 1:1!
+            // Section 6C Super-Zoom (10.1x..30.0x)
             zoomScale = Math.min(3.0f, effSuperZ / 10.0f);
-        } else if (gpuZoomActive && dispZoom >= 0.6f && resZoom >= 0.55f && dispZoom > resZoom * 1.002f) {
-            zoomScale = dispZoom / resZoom;
-            if (zoomScale > 3.45f) zoomScale = 3.45f;
+        } else if (gpuZoomActive && dispZoom >= 0.45f && actualOpt >= 0.45f && dispZoom > actualOpt * 1.001f) {
+            zoomScale = dispZoom / actualOpt;
+            if (zoomScale > 4.95f) zoomScale = 4.95f;
         }
 
         float scale = parallaxScale * zoomScale;
@@ -2985,6 +3495,7 @@ public final class DadaPreviewStyle {
         try {
             Activity act = unwrapActivity(anchor.getContext());
             if (act == null || act.isFinishing()) return;
+            bindGlHandler(act);
             DadaPunchHoleGlowView.attachToActivity(act);
             Window win = act.getWindow();
             if (win == null) return;

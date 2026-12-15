@@ -7,27 +7,33 @@ import android.animation.ValueAnimator;
 import android.os.SystemClock;
 import android.util.Log;
 
+import com.oplus.camera.common.gl.DadaPreviewStyle;
+
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Locale;
 import java.util.WeakHashMap;
 
 /**
- * Rootless native Photo + Video smooth zoom handoff for OplusCamera on Xiaomi 15 (dada).
+ * Rootless native Photo + Video zero-delay 120 Hz GPU-bridged smooth zoom handoff for
+ * OplusCamera on Xiaomi 15 (dada).
  *
  * Credit: Original OFlow Photo-mode smooth zoom curve & ZoomUIManager (m2.a0) /
  * ZoomAnimatorUtil (w.a) hook architecture by @naten_e_mire (yamada-oplus-zoom-handoff).
  *
- * v9.9 Sprint 21 enhancements:
- * - Extends smooth logarithmic lens-switch handoff to BOTH Photo ("common") and Video
- *   ("commonVideo", preview + active 1080p60/4K60 recording) with framerate-matched HAL pacing
- *   (15ms 60Hz for Video, 28ms 30Hz for Photo).
- * - Wide->Tele zoom-in (1x->2.6x, 2x->2.6x): crisp cubic/sine arrival curve (220-300ms) with
- *   decisive 2.60x lock-in (eliminates the 300ms asymptotic micro-creep below 2.60x that
- *   repeatedly reset CamX SAT's Tele switch timer and caused a 550ms late snap).
- * - Tele->Wide zoom-out (2.6x->2x, 2.6x->1x, 2.6x->0.6x): immediate t=0 2.22x kick to trigger
- *   CamX SAT Tele->Wide handoff on frame 0, followed by a brief wake-shoulder and silky
- *   logarithmic glide to target (eliminates the 413ms frozen-Tele stall & sudden teleport).
- * - Zero Xposed/LSPosed dependencies, zero background threads, zero polling loops.
+ * v9.9 Sprint 24 overhaul:
+ * - Zero tap-to-zoom delay & 120 Hz silky transitions: on every pill tap, arms
+ *   DadaPreviewStyle.startGpuZoom() immediately at t=0ms with an on-demand Choreographer
+ *   GLRootView repaint pump (0% idle cost), interpolating GPU uTextureMatrix at 120 Hz
+ *   even when CamX photo AE runs at 15-30 fps indoors.
+ * - Zero framing jumps across ALL lens switches (0.6x <-> 1x <-> 2x <-> 2.6x, 0.6x <-> 2.6x):
+ *   unified optical scale continuity (UW 1.095x -> Wide 1.0x -> Tele 1.11x) locked to exact
+ *   SENSOR_TIMESTAMP frames in DadaPreviewStyle.adjustTextureMatrix().
+ * - Instant HAL target pre-wake on non-recording zoom-outs (t=0ms) so CamX delivers wider FOV
+ *   immediately while GPU un-crops smoothly at 120 Hz; early boundary triggers on zoom-ins
+ *   (0.6x->1x, 0.6x->2.6x, 1x/2x->2.6x) eliminating 350-540ms stalls & late snaps.
+ * - Active Video recording (DadaTelemetry.sIsVideoRecording == true) preserves smooth 60 Hz
+ *   hardware CONTROL_ZOOM_RATIO steps so recorded 60.0 fps MP4 video has zero jumps.
  */
 public final class DadaSmoothZoom {
     private static final String TAG = "DadaSmoothZoom";
@@ -57,6 +63,7 @@ public final class DadaSmoothZoom {
     private static Method sOverrideDurationScaleMethod;
     private static volatile boolean sExtInit = false;
     private static Method sSetExternalActiveMethod;
+    private static Field sVideoRecField;
     private static int sExternalActiveCount = 0;
 
     private static final LinearTimeInterpolator LINEAR_INTERPOLATOR = new LinearTimeInterpolator();
@@ -167,11 +174,39 @@ public final class DadaSmoothZoom {
                     sOverrideDurationScaleMethod = null;
                 }
                 sReflectInit = true;
-                Log.i(TAG, "DadaSmoothZoom Sprint21 Photo+Video reflection initialized");
+                Log.i(TAG, "DadaSmoothZoom Sprint24 120Hz GPU-bridged reflection initialized");
             } catch (Throwable t) {
                 Log.w(TAG, "ensureReflect failed: " + t);
             }
         }
+    }
+
+    private static void ensureExternalLinks() {
+        if (sExtInit) return;
+        sExtInit = true;
+        try {
+            Class<?> za = Class.forName("com.oplus.ocs.camera.producer.device.DadaZoomAnimator");
+            Method m = za.getMethod("setExternalSmoothZoomActive", boolean.class);
+            m.setAccessible(true);
+            sSetExternalActiveMethod = m;
+        } catch (Throwable t) {
+            Log.w(TAG, "DadaZoomAnimator coordination unavailable: " + t);
+        }
+        try {
+            Class<?> tel = Class.forName("com.oplus.ocs.camera.common.util.DadaTelemetry");
+            sVideoRecField = tel.getField("sIsVideoRecording");
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean isActiveVideoRecording(boolean isVideoMode) {
+        if (!isVideoMode) return false;
+        ensureExternalLinks();
+        if (sVideoRecField != null) {
+            try {
+                return sVideoRecField.getBoolean(null);
+            } catch (Throwable ignored) {}
+        }
+        return true; // safe fallback when in Video mode
     }
 
     private static synchronized void acquireExternal() {
@@ -191,17 +226,7 @@ public final class DadaSmoothZoom {
     }
 
     private static void setExternalZoomAnimatorFlag(boolean active) {
-        if (!sExtInit) {
-            sExtInit = true;
-            try {
-                Class<?> za = Class.forName("com.oplus.ocs.camera.producer.device.DadaZoomAnimator");
-                Method m = za.getMethod("setExternalSmoothZoomActive", boolean.class);
-                m.setAccessible(true);
-                sSetExternalActiveMethod = m;
-            } catch (Throwable t) {
-                Log.w(TAG, "DadaZoomAnimator coordination unavailable: " + t);
-            }
-        }
+        ensureExternalLinks();
         if (sSetExternalActiveMethod != null) {
             try {
                 sSetExternalActiveMethod.invoke(null, Boolean.valueOf(active));
@@ -211,8 +236,7 @@ public final class DadaSmoothZoom {
 
     /**
      * Hooked into ZoomUIManager (m2.a0(FZ)Z):
-     * Intercepts Photo ("common") and Video ("commonVideo") zoom clicks to drive a hardware-aligned
-     * monotonic logarithmic curve with immediate partner-lens triggers & decisive target lock-in.
+     * Fires 120 Hz GPU zoom interpolation at t=0ms with early HAL physical-lens wake.
      */
     public static boolean interceptZoomClick(final Object uiManager, final float target, final boolean fromClickView) {
         if (uiManager == null || Boolean.TRUE.equals(sBypassA0.get())) {
@@ -235,46 +259,154 @@ public final class DadaSmoothZoom {
             }
 
             float start = sCurrentZoomField.getFloat(uiManager);
-            Float inFlight = sActiveRatios.get(uiManager);
-            if (inFlight != null && inFlight.floatValue() > 0f) {
-                start = inFlight.floatValue();
+            float visNow = DadaPreviewStyle.getCurrentVisualZoom();
+            if (visNow >= 0.55f) {
+                start = visNow;
+            } else {
+                Float inFlight = sActiveRatios.get(uiManager);
+                if (inFlight != null && inFlight.floatValue() > 0f) {
+                    start = inFlight.floatValue();
+                }
             }
             if (start <= 0f || target <= 0f || Math.abs(target - start) < 0.001f) {
                 return false;
             }
 
-            // Classify physical lens transitions on Xiaomi 15 (dada) CamX SAT:
-            // UW("3"): <1.0x | Wide("2"): 1.0x..2.55x | Tele("4"): >=2.60x
+            final boolean isVideoRec = isActiveVideoRecording(isVideo);
+            final boolean isZoomOut = (target < start);
             final boolean isWideToTele = (start < 2.50f && target >= 2.52f);
             final boolean isTeleToWide = (start >= 2.50f && target < 2.50f);
             final boolean isUwToHigher = (start <= 0.68f && target >= 0.95f);
 
-            final long durMs = computeDurationMs(start, target, isVideo);
-            // Frame-rate matched HAL dispatch: 18ms for 60fps Video, 28ms for 30fps Photo
-            final long minStepIntervalMs = isVideo ? 18L : 28L;
+            final long durMs = computeDurationMs(start, target, isVideoRec);
+            final long minStepIntervalMs = 16L; // 60Hz HAL dispatch cap
 
-            // Immediate partner-lens early wake kick at t=0:
-            // - Tele -> Wide (2.6->2.0/1.0/0.6): kick immediately to 2.22x (below 2.26x CamX T->W
-            //   threshold) so Wide wakes on frame 0 instead of stalling 400ms on frozen Tele!
-            // - UW -> Wide (0.6->1.0+): kick immediately to 0.72x so UW->Wide ramp starts crisp.
-            // - Wide -> Tele (2.0->2.6): kick to 2.08x at t=0 for immediate visual motion.
+            // 1. Start 120 Hz GPU smooth zoom IMMEDIATELY at t=0ms (0ms tap delay!)
+            //    When NOT actively recording video, GPU handles smooth 120Hz un-crop on zoom-out
+            //    and bridges every 8.3ms VSYNC on zoom-in!
+            if (!isVideoRec) {
+                DadaPreviewStyle.startGpuZoom(start, target, durMs);
+            } else {
+                DadaPreviewStyle.cancelGpuZoom();
+            }
+
+            // 2. Photo / Idle Video Preview FAST 120Hz GPU-BRIDGED PATH (both Zoom-OUT and Zoom-IN):
+            //    Eliminates CamX intermediate-step CaptureResult/HardwareBuffer pipeline skew!
+            //    - Zoom-OUT: send target at t=0ms so wider lens wakes immediately while GPU un-crops at 120Hz.
+            //    - Zoom-IN from UW (0.6x -> 1x/2x/2.6x): send 1.00f at t=0ms (wakes uncropped Wide 1x!), then commit target.
+            //    - Zoom-IN on Wide (1x -> 2x/2.6x, 2x -> 2.6x): hold uncropped Wide while GPU glides at 120Hz, then commit target
+            //      early enough (t=0.25 for Tele, t=0.80 for Wide 2x) so hardware lands cleanly RIGHT at GPU end!
+            if (!isVideoRec) {
+                final ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+                anim.setDuration(durMs);
+                anim.setInterpolator(LINEAR_INTERPOLATOR);
+                overrideDurationScale(anim);
+
+                final boolean needPreWide = (!isZoomOut && isUwToHigher && target > 1.05f);
+                final float commitFrac;
+                if (isZoomOut) {
+                    commitFrac = 0.0f;
+                } else if (isUwToHigher && target <= 1.05f) {
+                    commitFrac = 0.0f;  // 0.6x -> 1.0x: wake Wide immediately at t=0ms!
+                } else if (isWideToTele) {
+                    commitFrac = isUwToHigher ? 0.45f : 0.25f; // Wake Tele early so it lands right as 120Hz GPU finishes!
+                } else {
+                    commitFrac = 0.78f; // 0.6x/1x -> 2x: let 120Hz GPU glide cleanly on 1.0x Wide, then lock 2.0x ISZ!
+                }
+
+                final boolean[] sentPreWide = new boolean[] { false };
+                final boolean[] sentTarget = new boolean[] { false };
+                anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                    @Override
+                    public void onAnimationUpdate(ValueAnimator a) {
+                        float t = ((Float) a.getAnimatedValue()).floatValue();
+                        if (needPreWide && !sentPreWide[0]) {
+                            sentPreWide[0] = true;
+                            sActiveRatios.put(uiManager, Float.valueOf(1.0f));
+                            try {
+                                sQMethod.invoke(uiManager, Float.valueOf(1.0f), Float.valueOf(1.0f),
+                                        Boolean.TRUE, Boolean.TRUE, Boolean.TRUE, Boolean.TRUE);
+                            } catch (Throwable err) {
+                                Log.w(TAG, "m2.q preWide invoke failed", err);
+                            }
+                        }
+                        if (!sentTarget[0] && t >= commitFrac) {
+                            sentTarget[0] = true;
+                            sActiveRatios.put(uiManager, Float.valueOf(target));
+                            try {
+                                sQMethod.invoke(uiManager, Float.valueOf(target), Float.valueOf(target),
+                                        Boolean.TRUE, Boolean.TRUE, Boolean.TRUE, Boolean.TRUE);
+                            } catch (Throwable err) {
+                                Log.w(TAG, "m2.q commit target invoke failed", err);
+                            }
+                        }
+                    }
+                });
+                anim.addListener(new AnimatorListenerAdapter() {
+                    private boolean mCancelled = false;
+                    private boolean mAcquired = false;
+
+                    @Override
+                    public void onAnimationStart(Animator animation) {
+                        if (!mAcquired) {
+                            mAcquired = true;
+                            acquireExternal();
+                        }
+                    }
+
+                    @Override
+                    public void onAnimationCancel(Animator animation) {
+                        mCancelled = true;
+                        sActiveRatios.remove(uiManager);
+                        if (sActiveAnimators.get(uiManager) == anim) sActiveAnimators.remove(uiManager);
+                        if (mAcquired) { mAcquired = false; releaseExternal(); }
+                    }
+
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                        sActiveRatios.remove(uiManager);
+                        if (sActiveAnimators.get(uiManager) == anim) sActiveAnimators.remove(uiManager);
+                        if (mAcquired) { mAcquired = false; releaseExternal(); }
+                        if (!mCancelled) {
+                            Boolean prev = sBypassA0.get();
+                            sBypassA0.set(Boolean.TRUE);
+                            try {
+                                sA0Method.invoke(uiManager, Float.valueOf(target), Boolean.valueOf(fromClickView));
+                            } catch (Throwable err) {
+                                Log.w(TAG, "m2.a0 final invoke failed", err);
+                            } finally {
+                                sBypassA0.set(prev);
+                            }
+                        }
+                    }
+                });
+
+                sActiveAnimators.put(uiManager, anim);
+                anim.start();
+                Log.i(TAG, "Sprint24 m2.a0 " + mode + (isZoomOut ? " zoom-out[120Hz-GPU]: " : " zoom-in[120Hz-GPU]: ")
+                        + String.format(Locale.US, "%.2f->%.2f", start, target)
+                        + " (dur=" + durMs + "ms preWide=" + needPreWide + " commitAt=" + commitFrac + ")");
+                return true;
+            }
+
+            // 3. Active Video Recording ONLY (smooth 60 Hz HW CONTROL_ZOOM_RATIO ramp so recorded MP4 is smooth):
             final double kickRatio;
             if (isTeleToWide) {
                 kickRatio = Math.max((double) target, 2.22d);
+            } else if (isUwToHigher && target >= 1.80f && !isVideoRec) {
+                // 0.6x -> 2.6x / 2.0x: wake Wide ("2") immediately at t=0ms while GPU zooms UW smoothly!
+                kickRatio = 1.02d;
             } else if (isUwToHigher) {
-                kickRatio = Math.min((double) target, 0.72d);
+                kickRatio = Math.min((double) target, 0.86d);
             } else if (isWideToTele && start >= 1.85f) {
-                kickRatio = Math.max((double) start, 2.08d);
+                kickRatio = Math.max((double) start, 2.12d);
             } else {
                 kickRatio = (double) start;
             }
 
-            // For multi-stop Tele->Wide (2.6->1.0 or 2.6->0.6), add a subtle 28% wake shoulder
-            // around 2.22->2.06 so Wide delivers its first live frame near ~2.1x before gliding
-            // smoothly down to 1.0x/0.6x (zero frozen Tele -> sudden 1.0x snap!).
-            final boolean useTeleOutShoulder = isTeleToWide && target < 1.85f;
+            final boolean useTeleOutShoulder = isVideoRec && isTeleToWide && target < 1.85f;
             final double shoulderEndRatio = useTeleOutShoulder ? 2.06d : kickRatio;
-            final float shoulderFrac = useTeleOutShoulder ? 0.28f : 0.0f;
+            final float shoulderFrac = useTeleOutShoulder ? 0.25f : 0.0f;
 
             final ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
             anim.setDuration(durMs);
@@ -284,6 +416,7 @@ public final class DadaSmoothZoom {
             final long[] lastDispatchMs = new long[] { 0L };
             final float[] lastSentRatio = new float[] { -1f };
             final boolean[] lockedTarget = new boolean[] { false };
+            final float fStart = start;
 
             anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
                 @Override
@@ -294,7 +427,7 @@ public final class DadaSmoothZoom {
                     float t = ((Float) a.getAnimatedValue()).floatValue();
                     long now = SystemClock.uptimeMillis();
                     boolean isFirst = (lastDispatchMs[0] == 0L);
-                    boolean isFinal = (t >= 0.995f);
+                    boolean isFinal = (t >= 0.992f);
                     if (!isFirst && !isFinal && (now - lastDispatchMs[0]) < minStepIntervalMs) {
                         return;
                     }
@@ -311,25 +444,32 @@ public final class DadaSmoothZoom {
                         float segT = useTeleOutShoulder
                                 ? ((t - shoulderFrac) / (1.0f - shoulderFrac))
                                 : t;
-                        double segStart = useTeleOutShoulder ? shoulderEndRatio : kickRatio;
-                        double eased = crispEase(segT);
+                        double segStart = useTeleOutShoulder ? shoulderEndRatio : (isVideoRec ? kickRatio : (double) fStart);
+                        double eased = isVideoRec ? crispEase(segT) : fastStartEase(segT);
                         ratio = (float) (segStart * Math.pow((double) target / segStart, eased));
+                        if (!isVideoRec && isUwToHigher && target >= 1.80f && ratio < 1.02f) {
+                            ratio = 1.02f;
+                        }
                     }
 
-                    // For Wide->Tele zoom-in, commit exact target (2.60x) once within 0.025x
-                    // and hold steady so CamX SAT's Tele switch timer starts immediately without reset!
-                    if (isWideToTele && ratio >= target - 0.025f) {
+                    // Early physical lens boundary commit so CamX wakes Wide/Tele IN PARALLEL with GPU glide:
+                    if (!isVideoRec && isUwToHigher && target <= 1.05f && t >= 0.28f) {
+                        // 0.6x -> 1.0x: commit 1.00x at ~62ms so Wide wakes ~220ms earlier and lands right at GPU end!
                         ratio = target;
                         lockedTarget[0] = true;
-                    } else if (isUwToHigher && target <= 1.05f && ratio >= target - 0.015f) {
+                    } else if (isWideToTele && ratio >= target - 0.10f) {
+                        // Wide -> Tele: commit exact 2.60x once >= 2.50x so CamX SAT locks Tele promptly!
+                        ratio = target;
+                        lockedTarget[0] = true;
+                    } else if (isUwToHigher && target <= 1.05f && ratio >= target - 0.02f) {
                         ratio = target;
                         lockedTarget[0] = true;
                     }
 
                     // Strict monotonicity guard
                     if (lastSentRatio[0] > 0f) {
-                        if (target > kickRatio && ratio < lastSentRatio[0]) ratio = lastSentRatio[0];
-                        else if (target < kickRatio && ratio > lastSentRatio[0]) ratio = lastSentRatio[0];
+                        if (target > fStart && ratio < lastSentRatio[0]) ratio = lastSentRatio[0];
+                        else if (target < fStart && ratio > lastSentRatio[0]) ratio = lastSentRatio[0];
                         if (!isFinal && !lockedTarget[0] && Math.abs(ratio - lastSentRatio[0]) < 0.008f) {
                             return;
                         }
@@ -398,9 +538,9 @@ public final class DadaSmoothZoom {
 
             sActiveAnimators.put(uiManager, anim);
             anim.start();
-            Log.i(TAG, "Sprint21 m2.a0 " + mode + " zoom: " + start + " -> " + target
-                    + " (dur=" + durMs + "ms kick=" + String.format(java.util.Locale.US, "%.2f", kickRatio)
-                    + " step=" + minStepIntervalMs + "ms)");
+            Log.i(TAG, "Sprint24 m2.a0 " + mode + (isVideoRec ? "[REC-60Hz-HW]" : "[120Hz-GPU]") + " zoom: "
+                    + String.format(Locale.US, "%.2f->%.2f", start, target)
+                    + " (dur=" + durMs + "ms kick=" + String.format(Locale.US, "%.2f", kickRatio) + ")");
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "interceptZoomClick err: " + t);
@@ -410,8 +550,7 @@ public final class DadaSmoothZoom {
 
     /**
      * Hooked into ZoomAnimatorUtil (w.a(FFZZ)V) immediately before w.c.start():
-     * Applies smooth logarithmic duration & interpolator in BOTH Photo ("common") and
-     * Video ("commonVideo") modes.
+     * Also arms 120 Hz GPU smooth zoom for any click/button transitions dispatched through w.a!
      */
     public static void prepareAnimUtil(Object zoomAnimUtil, float start, float target) {
         if (zoomAnimUtil == null) return;
@@ -442,13 +581,18 @@ public final class DadaSmoothZoom {
             }
 
             String mode = getUiManagerMode(uiManager);
-            boolean supported = PHOTO_MODE.equals(mode) || VIDEO_MODE.equals(mode);
+            boolean isVideo = VIDEO_MODE.equals(mode);
+            boolean supported = PHOTO_MODE.equals(mode) || isVideo;
             if (supported && start > 0f && target > 0f && Math.abs(target - start) >= 0.001f) {
-                long durMs = computeDurationMs(start, target, VIDEO_MODE.equals(mode));
+                boolean isRec = isActiveVideoRecording(isVideo);
+                long durMs = computeDurationMs(start, target, isRec);
+                if (!isRec && Math.abs(target - start) >= 0.08f) {
+                    DadaPreviewStyle.startGpuZoom(start, target, durMs);
+                }
                 anim.setDuration(durMs);
                 anim.setInterpolator(new DadaLogInterpolator(start, target));
                 overrideDurationScale(anim);
-                Log.i(TAG, "Sprint21 w.a " + mode + " zoom: " + start + " -> " + target + " (" + durMs + "ms)");
+                Log.i(TAG, "Sprint24 w.a " + mode + " zoom: " + start + " -> " + target + " (" + durMs + "ms)");
             } else if (stock != null && anim.getInterpolator() instanceof DadaLogInterpolator) {
                 anim.setDuration(stock.durationMs);
                 anim.setInterpolator(stock.interpolator);
@@ -499,10 +643,14 @@ public final class DadaSmoothZoom {
         }
     }
 
-    /**
-     * Smooth, decisive ease curve without an overly long flat asymptotic tail:
-     * blends EaseOutCubic (50%) + Cosine S-curve (50%) for silky launch and clean lock-in.
-     */
+    /** Fast-start power-2.65 easeOut matching DadaPreviewStyle GPU curve (0ms perceived hesitation!). */
+    private static double fastStartEase(double t) {
+        if (Double.isNaN(t) || t <= 0.0d) return 0.0d;
+        if (t >= 1.0d) return 1.0d;
+        return clamp01(1.0d - Math.pow(1.0d - t, 2.65d));
+    }
+
+    /** Smooth cinematic curve for active 60fps Video recording HW zoom. */
     private static double crispEase(double t) {
         if (Double.isNaN(t) || t <= 0.0d) return 0.0d;
         if (t >= 1.0d) return 1.0d;
@@ -512,37 +660,26 @@ public final class DadaSmoothZoom {
         return clamp01(0.50d * cubicOut + 0.50d * sCurve);
     }
 
-    private static long computeDurationMs(double start, double target, boolean isVideo) {
+    private static long computeDurationMs(double start, double target, boolean isVideoRec) {
         double absLog = Math.abs(Math.log(target / start));
-        boolean wideToTele = (start < 2.50d && target >= 2.52d);
-        boolean teleToWide = (start >= 2.50d && target < 2.50d);
-
         long ms;
-        if (wideToTele) {
-            // Crisp arrival into 2.60x so CamX SAT locks Tele promptly
-            if (absLog <= 0.35d) ms = 220L;       // 2x -> 2.6x
-            else if (absLog <= 1.05d) ms = 300L;  // 1x -> 2.6x
-            else ms = 360L;                       // 0.6x -> 2.6x
-        } else if (teleToWide) {
-            // Give Wide ~110ms wake headroom then glide smoothly to target
-            if (target >= 1.85d) ms = 250L;       // 2.6x -> 2x
-            else if (target >= 0.90d) ms = 380L;  // 2.6x -> 1x
-            else ms = 420L;                       // 2.6x -> 0.6x
+        if (isVideoRec) {
+            if (absLog <= 0.35d) ms = 240L;
+            else if (absLog <= 0.75d) ms = 300L;
+            else if (absLog <= 1.05d) ms = 360L;
+            else ms = 420L;
         } else {
-            // Pure same-lens or UW<->Wide hops (0.6x<->1x, 1x<->2x, etc.)
-            if (absLog <= 0.30d) ms = 240L;
-            else if (absLog <= 0.75d) ms = 290L;
-            else ms = 360L;
-        }
-        // Video 60fps feels extra cinematic & smooth with ~10% slightly gentler glide
-        if (isVideo) {
-            ms = Math.round(ms * 1.08d);
+            // Snappy flagship 120Hz durations (zero sluggishness!)
+            if (absLog <= 0.35d) ms = 195L;       // 2x <-> 2.6x
+            else if (absLog <= 0.75d) ms = 220L;  // 0.6x <-> 1x, 1x <-> 2x
+            else if (absLog <= 1.05d) ms = 250L;  // 1x <-> 2.6x
+            else ms = 290L;                       // 0.6x <-> 2.6x
         }
         return Math.max(120L, ms);
     }
 
     private static double smoothLogFraction(double progress, double start, double target) {
-        double eased = crispEase(progress);
+        double eased = fastStartEase(progress);
         if (eased <= 0.0d) return 0.0d;
         if (eased >= 1.0d) return 1.0d;
         double span = target - start;

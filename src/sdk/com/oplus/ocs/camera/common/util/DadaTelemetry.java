@@ -26,7 +26,9 @@ public final class DadaTelemetry {
     public static volatile String sActivePhysicalId = "2";
     public static volatile float sResultZoomRatio = 1.0f;
     public static volatile boolean sIsTeleActive = false;
+    public static volatile boolean sIsUwActive = false;
     public static volatile boolean sIsFrontActive = false;
+    public static volatile boolean sIsVideoRecording = false;
     public static volatile boolean sHasLiveResult = false;
     public static volatile int sLastPostRawBoost = 100;
     public static volatile int sLastInSensorZoomState = 0;
@@ -47,11 +49,13 @@ public final class DadaTelemetry {
     private static final float[] sZoomRing = new float[RING_SIZE];
     private static final boolean[] sTeleRing = new boolean[RING_SIZE];
     private static final boolean[] sFrontRing = new boolean[RING_SIZE];
+    private static final boolean[] sUwRing = new boolean[RING_SIZE];
     private static int sRingHead = 0;
 
     private DadaTelemetry() {}
 
     public static void clearRing() {
+        sIsVideoRecording = false;
         synchronized (sRingLock) {
             for (int i = 0; i < RING_SIZE; i++) {
                 sTsRing[i] = 0L;
@@ -71,11 +75,13 @@ public final class DadaTelemetry {
         float fallbackZoom = sResultZoomRatio;
         float fallbackTele = sIsTeleActive ? 1.0f : 0.0f;
         float fallbackFront = sIsFrontActive ? 1.0f : 0.0f;
+        float fallbackUw = sIsUwActive ? 1.0f : 0.0f;
         if (glTsNs <= 0L) {
             out[0] = fallbackZoom;
             out[1] = fallbackTele;
             out[2] = fallbackFront;
             out[3] = 0.0f;
+            if (out.length >= 5) out[4] = fallbackUw;
             return 0;
         }
 
@@ -103,6 +109,7 @@ public final class DadaTelemetry {
                 out[1] = sTeleRing[exactIdx] ? 1.0f : 0.0f;
                 out[2] = sFrontRing[exactIdx] ? 1.0f : 0.0f;
                 out[3] = 1.0f;
+                if (out.length >= 5) out[4] = sUwRing[exactIdx] ? 1.0f : 0.0f;
                 return 1;
             }
             if (prevIdx >= 0 && (glTsNs - prevTs) <= 600_000_000L) {
@@ -110,6 +117,7 @@ public final class DadaTelemetry {
                 out[1] = sTeleRing[prevIdx] ? 1.0f : 0.0f;
                 out[2] = sFrontRing[prevIdx] ? 1.0f : 0.0f;
                 out[3] = 2.0f;
+                if (out.length >= 5) out[4] = sUwRing[prevIdx] ? 1.0f : 0.0f;
                 return 2;
             }
         }
@@ -118,6 +126,7 @@ public final class DadaTelemetry {
         out[1] = fallbackTele;
         out[2] = fallbackFront;
         out[3] = 0.0f;
+        if (out.length >= 5) out[4] = fallbackUw;
         return 0;
     }
 
@@ -160,6 +169,7 @@ public final class DadaTelemetry {
             } catch (Throwable ignored) {}
             boolean isTele;
             boolean isFront;
+            boolean isUw;
             if (pid != null && !pid.isEmpty()) {
                 if (!pid.equals(sActivePhysicalId)) {
                     Log.i(TAG, "lens switch: phys=" + sActivePhysicalId + " -> " + pid
@@ -168,13 +178,16 @@ public final class DadaTelemetry {
                 }
                 isTele = "4".equals(pid);
                 isFront = "1".equals(pid);
+                isUw = "3".equals(pid);
             } else {
                 // Single-camera session fallback (e.g. Front cam 1 or direct Tele/Wide)
                 isFront = (sLastFocalMm > 2.5f && sLastFocalMm < 3.2f);
                 isTele = (sLastFocalMm >= 8.0f);
+                isUw = (!isFront && sLastFocalMm > 0.5f && sLastFocalMm < 2.5f);
             }
             sIsTeleActive = isTele;
             sIsFrontActive = isFront;
+            sIsUwActive = isUw;
 
             try {
                 Integer isz = result.get(KEY_ISZ_STATE);
@@ -190,6 +203,14 @@ public final class DadaTelemetry {
             try {
                 CaptureRequest req = result.getRequest();
                 Integer reqIntent = (req != null) ? req.get(CaptureRequest.CONTROL_CAPTURE_INTENT) : null;
+                if (reqIntent != null) {
+                    int ri = reqIntent.intValue();
+                    if (ri == CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD) {
+                        sIsVideoRecording = true;
+                    } else if (ri == CaptureRequest.CONTROL_CAPTURE_INTENT_PREVIEW) {
+                        sIsVideoRecording = false;
+                    }
+                }
                 if (reqIntent == null || reqIntent.intValue() == CaptureRequest.CONTROL_CAPTURE_INTENT_PREVIEW) {
                     RggbChannelVector gains = result.get(CaptureResult.COLOR_CORRECTION_GAINS);
                     ColorSpaceTransform ccm = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM);
@@ -219,6 +240,7 @@ public final class DadaTelemetry {
                     sZoomRing[idx] = curZoom;
                     sTeleRing[idx] = isTele;
                     sFrontRing[idx] = isFront;
+                    sUwRing[idx] = isUw;
                     sRingHead = (idx + 1) & RING_MASK;
                 }
             }
